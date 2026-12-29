@@ -88,6 +88,26 @@ pub(in crate::app::view) fn drawer_toolbar(search: Div, metrics: Metrics) -> Div
         )
 }
 
+/// One tab told by its icon where its name has no room: a [`components::page_tab`] with
+/// `count` beside the icon, or nothing. The caller names it in a tooltip.
+pub(in crate::app::view) fn icon_tab(
+    icon: Icon,
+    count: impl Into<SharedString>,
+    selected: bool,
+    metrics: Metrics,
+) -> Div {
+    let count = count.into();
+    let ink = theme::swatch(if selected {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_MUTED
+    });
+    components::page_tab("", selected, metrics)
+        .gap(metrics.space(spacing::HALF))
+        .child(icons::icon(icon, metrics.small_icon_size(), ink))
+        .when(!count.is_empty(), |tab| tab.child(count))
+}
+
 /// The pane beside a list with the details of its chosen row: divided by one line, with
 /// no box of its own.
 pub(in crate::app::view) fn drawer_details(metrics: Metrics) -> Div {
@@ -206,8 +226,31 @@ impl ShelluneView {
             .children(self.picker_popover(kind, items, on_pick, cx))
     }
 
-    /// The filter menu of a page. `alert` is what the list holds that needs a look: it
-    /// marks the icon and is named by its tooltip, whatever the list is scrolled to.
+    /// What the list holds that needs a look, whatever it is scrolled to: `label` says it
+    /// in words, and a press narrows the list to it.
+    pub(in crate::app::view) fn drawer_alert(
+        &self,
+        ring: &DialogRing,
+        selector: &'static str,
+        label: String,
+        tone: Tone,
+        cx: &mut Context<Self>,
+        show: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let button = components::compact_button("", Variant::Ghost, metrics)
+            .flex_none()
+            .child(components::status_words(label, tone, metrics))
+            .id(selector)
+            .debug_selector(move || selector.to_owned());
+        ring.control(selector, button, cx)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                show(view, window, cx);
+                cx.notify();
+            }))
+    }
+
+    /// The filter menu of a page.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app::view) fn drawer_filter(
         &self,
@@ -215,7 +258,6 @@ impl ShelluneView {
         tab: BottomDrawerTab,
         selector: &'static str,
         narrowed: bool,
-        alert: Option<(Tone, String)>,
         items: Vec<PickerItem>,
         on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -224,20 +266,8 @@ impl ShelluneView {
         let words = copy::drawer_ux::drawer_ux_for(self.workspace.locale());
         let kind = PickerKind::Drawer(tab, DrawerMenu::Filter);
         let on = narrowed || self.picker_is_open(kind);
-        let hint = match &alert {
-            Some((_, what)) => format!("{} · {what}", words.filter),
-            None => words.filter.to_owned(),
-        };
-        let button = components::toggle_icon_button(Icon::Filter, on, metrics)
-            .relative()
-            .children(alert.map(|(tone, _)| {
-                div()
-                    .debug_selector(move || format!("{selector}.alert"))
-                    .absolute()
-                    .top(metrics.space(spacing::HALF))
-                    .right(metrics.space(spacing::HALF))
-                    .child(components::status_dot(tone, metrics))
-            }));
+        let hint = words.filter.to_owned();
+        let button = components::toggle_icon_button(Icon::Filter, on, metrics);
         self.drawer_menu_button(ring, kind, selector, button, hint, items, on_pick, cx)
     }
 

@@ -37,6 +37,19 @@ impl ShelluneView {
             .as_ref()
             .is_some_and(|dialog| dialog.session() == id);
 
+        // Two whole rows stay in view in the lowest drawer. What gives way does so whether
+        // or not a transfer runs, so that one starting never moves the rows.
+        self.files_bar.head_folded.set(
+            in_drawer && !asking && {
+                let bar = metrics.hit_target() + metrics.space(spacing::HAIRLINE) * 2.0;
+                let around = bar * 2.0
+                    + metrics.compact_control_height()
+                    + metrics.space(spacing::HAIRLINE) * 3.0
+                    + px(components::HAIRLINE_WIDTH) * 3.0;
+                self.drawer_body_height(window) < around + files_entry_height(metrics) * 2.0
+            },
+        );
+
         let mut panes = div()
             .flex()
             .flex_row()
@@ -423,6 +436,7 @@ impl ShelluneView {
         let changing = browser.is_changing();
         let state = browser.state();
         let filter_shown = self.files_filter_shown(id, source);
+        let head_folded = self.files_bar.head_folded.get();
         let asking = question.is_some();
         let body: gpui::AnyElement =
             if let Some(search) = active_search.filter(|_| showing_search_results) {
@@ -553,13 +567,15 @@ impl ShelluneView {
                             .min_h(if asking {
                                 px(0.0)
                             } else {
-                                metrics.compact_control_height()
-                                    + if filter_shown {
-                                        metrics.control_height()
-                                    } else {
-                                        px(0.0)
-                                    }
-                                    + files_entry_height(metrics) * 2.0
+                                (if head_folded {
+                                    px(0.0)
+                                } else {
+                                    metrics.compact_control_height()
+                                }) + if filter_shown {
+                                    metrics.control_height()
+                                } else {
+                                    px(0.0)
+                                } + files_entry_height(metrics) * 2.0
                                     + metrics.space(spacing::HAIRLINE) * 2.0
                             })
                             .overflow_hidden()
@@ -568,7 +584,9 @@ impl ShelluneView {
                                 column.child(self.files_filter_row(id, source, cx))
                             })
                             // The column header stays above the rows it sorts while they turn.
-                            .child(self.files_list_header(id, source, cx))
+                            .when(!head_folded, |column| {
+                                column.child(self.files_list_header(id, source, cx))
+                            })
                             .child(listed)
                             .into_any_element()
                     }
@@ -681,12 +699,16 @@ impl ShelluneView {
                 spacing::TIGHT
             }))
             .px(metrics.space(spacing::SNUG))
-            .pt(metrics.space(if compact {
+            .pt(metrics.space(if head_folded {
+                0.0
+            } else if compact {
                 spacing::HAIRLINE
             } else {
                 spacing::TIGHT
             }))
-            .pb(metrics.space(if compact {
+            .pb(metrics.space(if head_folded {
+                0.0
+            } else if compact {
                 spacing::HAIRLINE
             } else {
                 spacing::SNUG

@@ -8,7 +8,7 @@ pub(super) use rules::Rules;
 
 use gpui::prelude::*;
 use gpui::{
-    App, ClipboardItem, Context, Entity, FontWeight, KeyDownEvent, ScrollStrategy, SharedString,
+    App, ClipboardItem, Context, Entity, KeyDownEvent, ScrollStrategy, SharedString,
     UniformListScrollHandle, Window, div, px,
 };
 use shellune_core::{

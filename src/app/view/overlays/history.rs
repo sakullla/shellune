@@ -819,7 +819,6 @@ impl ShelluneView {
             BottomDrawerTab::History,
             "history.filter",
             modal.current_host_only || modal.failed_only,
-            None,
             items,
             move |view, index, window, cx| {
                 if let Some((filter, ..)) = choices.get(index) {

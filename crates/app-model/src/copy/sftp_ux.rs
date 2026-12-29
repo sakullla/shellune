@@ -113,6 +113,9 @@ locale_table! {
         show_local: "Show local files", "显示本机文件";
         show_remote: "Show remote files", "显示远程文件";
         filter_toggle: "Filter by name (Ctrl+F)", "按名称筛选 (Ctrl+F)";
+        sort_name: "Sort by name", "按名称排序";
+        sort_size: "Sort by size", "按大小排序";
+        sort_modified: "Sort by modified time", "按修改时间排序";
         more_actions: "More file actions", "更多文件操作";
         dock_layout: "Switch dock layout", "切换停靠栏布局";
         close_panel: "Close files", "关闭文件面板";

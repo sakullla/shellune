@@ -970,6 +970,8 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
+            .flex_shrink()
+            .min_h_0()
             .max_h(max_list_h)
             .overflow_y_scroll()
             .gap(metrics.space(spacing::HAIRLINE));
@@ -986,6 +988,7 @@ impl ShelluneView {
 
         let header = div()
             .flex()
+            .flex_none()
             .items_center()
             .justify_between()
             .gap(metrics.space(spacing::TIGHT))
@@ -1019,53 +1022,42 @@ impl ShelluneView {
 
         let scope_bar = div()
             .flex()
+            .flex_none()
             .flex_wrap()
             .items_center()
             .justify_between()
             .gap(metrics.space(spacing::HAIRLINE))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .child(
-                        components::compact_button(
-                            strings.scope_current_tab,
-                            if scope == BroadcastPickerScope::CurrentTab {
-                                Variant::Primary
-                            } else {
-                                Variant::Ghost
-                            },
-                            metrics,
-                        )
-                        .id("broadcast.picker.scope.tab")
-                        .debug_selector(|| "broadcast.picker.scope.tab".to_owned())
-                        .h(metrics.hit_target())
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                if let Some(picker) = this.broadcast_picker.as_mut() {
-                                    picker.scope = BroadcastPickerScope::CurrentTab;
-                                    picker.cursor = 0;
-                                    picker.refused = false;
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    )
-                    .when(has_multiple_tabs, |row| {
-                        row.child(
-                            components::compact_button(
-                                strings.scope_all_tabs,
-                                if scope == BroadcastPickerScope::AllTabs {
-                                    Variant::Primary
-                                } else {
-                                    Variant::Ghost
+                // With one tab there is nothing to choose between.
+                if has_multiple_tabs {
+                    components::page_tabs(metrics)
+                        .child(
+                            components::page_tab(
+                                strings.scope_current_tab,
+                                scope == BroadcastPickerScope::CurrentTab,
+                                metrics,
+                            )
+                            .id("broadcast.picker.scope.tab")
+                            .debug_selector(|| "broadcast.picker.scope.tab".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    if let Some(picker) = this.broadcast_picker.as_mut() {
+                                        picker.scope = BroadcastPickerScope::CurrentTab;
+                                        picker.cursor = 0;
+                                        picker.refused = false;
+                                        cx.notify();
+                                    }
                                 },
+                            )),
+                        )
+                        .child(
+                            components::page_tab(
+                                strings.scope_all_tabs,
+                                scope == BroadcastPickerScope::AllTabs,
                                 metrics,
                             )
                             .id("broadcast.picker.scope.all")
                             .debug_selector(|| "broadcast.picker.scope.all".to_owned())
-                            .h(metrics.hit_target())
                             .on_click(cx.listener(
                                 |this, _event, _window, cx| {
                                     if let Some(picker) = this.broadcast_picker.as_mut() {
@@ -1077,7 +1069,12 @@ impl ShelluneView {
                                 },
                             )),
                         )
-                    }),
+                } else {
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(strings.scope_current_tab)
+                },
             )
             .child(
                 components::compact_button(strings.select_all_live, Variant::Ghost, metrics)
@@ -1091,6 +1088,7 @@ impl ShelluneView {
 
         let footer = div()
             .flex()
+            .flex_none()
             .items_center()
             .justify_between()
             .gap(metrics.space(spacing::TIGHT))
@@ -1147,10 +1145,13 @@ impl ShelluneView {
                 this.broadcast_picker_key(event, window, cx);
             }))
             .child(header)
+            // In a low window the rows give way, never the answers under them.
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_shrink()
+                    .min_h_0()
                     .w_full()
                     .min_w_0()
                     .gap(metrics.space(spacing::TIGHT))

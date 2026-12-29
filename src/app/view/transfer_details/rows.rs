@@ -1,9 +1,10 @@
 use super::*;
 use crate::app::components::ControlState;
 
-const STRIP_ROW_HEIGHT: f32 = 80.0;
-/// The progress bar of a row of the drawer, before zoom.
-const PROGRESS_WIDTH: f32 = 96.0;
+/// A row of the file view's list, which has two lines, before zoom.
+const STRIP_ROW_HEIGHT: f32 = 56.0;
+/// The progress bar of a row, before zoom.
+pub(super) const PROGRESS_WIDTH: f32 = 96.0;
 /// A list narrower than this keeps the name and the state of a task and leaves the rest
 /// to its details, before zoom.
 const ROOMY_LIST_WIDTH: f32 = 700.0;
@@ -18,7 +19,7 @@ impl ShelluneView {
     }
 
     /// Whether the list of the drawer has room for more than names and states.
-    fn transfer_list_roomy(&self) -> bool {
+    pub(super) fn transfer_list_roomy(&self) -> bool {
         let share = if self.inspected_transfer(None).is_some() {
             1.0 - DETAILS_SHARE
         } else {
@@ -150,7 +151,7 @@ impl ShelluneView {
 
     /// What a row says about its task, the whole of it for the tooltip, and whether the
     /// connection a retry needs is gone.
-    fn task_status(&self, task: &Transfer) -> (String, String, bool) {
+    pub(super) fn task_status(&self, task: &Transfer) -> (String, String, bool) {
         let pending = self.transfers.pending_decision(task);
         let conflict = task.state().is_awaiting_overwrite() && pending.is_none();
         let offline = actions::recoverable(task)
@@ -192,65 +193,68 @@ impl ShelluneView {
         (status, description, offline)
     }
 
-    /// One line of the drawer's queue: what, where and how far, then what can be done.
-    /// What a task needs from the user stays in view; removing its record and showing
-    /// its file wait for the pointer or the cursor, and are in the row's menu.
-    fn center_task_row(
+    /// Whether the answers for a whole batch have room on the task's row. Where they do
+    /// not, its details have them.
+    fn transfer_batch_fits(&self, scope: Scope, task: &Transfer) -> bool {
+        if scope.is_none() {
+            return self.transfer_list_roomy();
+        }
+        let metrics = self.metrics();
+        let insets = metrics.space(spacing::TIGHT + spacing::SNUG) * 2.0
+            + px(components::HAIRLINE_WIDTH) * 2.0;
+        let needed = self
+            .task_actions(task, false)
+            .into_iter()
+            .fold(insets, |sum, action| {
+                let label = action.label(task, self.strings(), self.workspace.locale());
+                sum + components::compact_label_reserved_width(label, metrics)
+                    + metrics.space(spacing::HAIRLINE)
+            });
+        needed <= self.files_area_width()
+    }
+
+    /// Which way a task goes and what it moves; `note` is a quiet word after the name.
+    pub(super) fn task_name(
         &self,
+        scope: Scope,
         index: usize,
         task: &Transfer,
-        cx: &mut Context<Self>,
+        note: Option<String>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
-        let prefix = prefix(None);
-        let id = task.id();
-        let tone = Tone::for_transfer_state(task.state());
-        let cursor = self.transfer_inspection.cursor(None, id);
-        let roomy = self.transfer_list_roomy();
-        let conflict =
-            task.state().is_awaiting_overwrite() && self.transfers.pending_decision(task).is_none();
-        let (status, description, offline) = self.task_status(task);
-        let host = self.transfer_host_label(task);
+        let prefix = prefix(scope);
         let title = file_name(task.source()).unwrap_or(task.source()).to_owned();
         let arrow = if task.direction() == TransferDirection::Upload {
             Icon::Upload
         } else {
             Icon::Download
         };
-        let share = matches!(
-            task.state(),
-            TransferState::Running { .. } | TransferState::Paused { .. }
-        )
-        .then(|| task.state().permille())
-        .flatten();
-        let status = match share {
-            Some(permille) if !roomy => format!("{}%", permille / 10),
-            // The file is named beside it; its whole path is in the tooltip and details.
-            _ if conflict => self.strings().transfers_overwrite_question.to_owned(),
-            _ => status,
-        };
-        // The protocol matters only where it is not the usual one.
-        let meta = if task.protocol() == shellune_core::TransferProtocol::Sftp {
-            host.clone()
-        } else {
-            format!("{host} · {}", task.protocol().label())
-        };
-        let name = div()
-            .id(SharedString::from(format!("{prefix}.details.{id}")))
+        div()
+            .id(SharedString::from(format!(
+                "{prefix}.details.{}",
+                task.id()
+            )))
             .debug_selector(move || format!("{prefix}.details.{index}"))
             .flex()
-            .flex_1()
             .min_w_0()
             .items_center()
             .gap(metrics.space(spacing::TIGHT))
             .tooltip(components::tooltip(format!(
-                "{} · {host} · {}\n{} → {}",
+                "{} · {} · {}\n{} → {}",
                 self.direction_label(task.direction()),
+                self.transfer_host_label(task),
                 task.protocol().label(),
                 task.source(),
                 task.destination()
             )))
-            .child(icons::icon(arrow, metrics.small_icon_size(), tone.text()).flex_none())
+            .child(
+                icons::icon(
+                    arrow,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::TEXT_MUTED),
+                )
+                .flex_none(),
+            )
             .child(
                 div()
                     .min_w_0()
@@ -260,35 +264,138 @@ impl ShelluneView {
                     .debug_selector(move || format!("{prefix}.name.{index}"))
                     .child(components::line_text(title)),
             )
-            .when(roomy, |name| {
-                name.child(
-                    div()
-                        .min_w_0()
-                        .max_w(gpui::relative(0.4))
-                        .flex_shrink()
-                        .truncate()
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(move || format!("{prefix}.protocol.{index}"))
-                        .child(components::line_text(meta)),
-                )
-            });
-        let state = div()
-            .id(SharedString::from(format!("{prefix}.line.{id}")))
+            .children(note.map(|note| {
+                div()
+                    .min_w_0()
+                    .max_w(gpui::relative(0.4))
+                    .flex_shrink()
+                    .truncate()
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(move || format!("{prefix}.protocol.{index}"))
+                    .child(components::line_text(note))
+            }))
+    }
+
+    /// How far a task is: the mark of its state, told apart by shape, and `words`.
+    pub(super) fn task_state(
+        &self,
+        scope: Scope,
+        index: usize,
+        task: &Transfer,
+        words: String,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let prefix = prefix(scope);
+        let tone = Tone::for_transfer_state(task.state());
+        let (_, description, _) = self.task_status(task);
+        div()
+            .id(SharedString::from(format!("{prefix}.line.{}", task.id())))
             .flex()
             .items_center()
             .min_w_0()
-            .max_w(gpui::relative(0.46))
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.space(spacing::NARROW))
+            .text_size(metrics.caption_size())
+            .text_color(tone.text())
             .tooltip(components::tooltip(description))
+            .child(components::status_dot(tone, metrics))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(tone.text())
                     .debug_selector(move || format!("{prefix}.state.{index}"))
-                    .child(components::line_text(status)),
+                    .child(components::line_text(words)),
             )
-            .when(offline && roomy, |state| {
+    }
+
+    /// The state of a task in the words one line has room for.
+    pub(super) fn task_words(&self, task: &Transfer, roomy: bool) -> String {
+        let asks =
+            task.state().is_awaiting_overwrite() && self.transfers.pending_decision(task).is_none();
+        match task_share(task) {
+            Some(permille) if !roomy => format!("{}%", permille / 10),
+            // The file is named beside it; its whole path is in the tooltip and details.
+            _ if asks => self.strings().transfers_overwrite_question.to_owned(),
+            _ => self.task_status(task).0,
+        }
+    }
+
+    /// The bar of a task that is part of the way there, `width` before zoom.
+    pub(super) fn task_progress(
+        &self,
+        scope: Scope,
+        index: usize,
+        task: &Transfer,
+        width: f32,
+    ) -> Option<Div> {
+        let metrics = self.metrics();
+        let prefix = prefix(scope);
+        let permille = task_share(task)?;
+        Some(
+            div()
+                .flex_none()
+                .w(metrics.scale(width))
+                .debug_selector(move || format!("{prefix}.progress.{index}"))
+                .child(components::progress_bar(
+                    SharedString::from(format!("{prefix}.progress.bar.{}", task.id())),
+                    components::Progress::Determinate(f32::from(permille) / 1000.0),
+                    metrics,
+                )),
+        )
+    }
+
+    /// One task of a list: what, where and how far, then what can be done.
+    ///
+    /// The drawer's queue has it on one line; the file view's narrow column puts the
+    /// progress, or the answers to a file that is already there, on a second one. What a
+    /// task needs from the user stays in view; removing its record and showing its file
+    /// wait for the pointer or the cursor.
+    pub(super) fn task_row(
+        &self,
+        scope: Scope,
+        index: usize,
+        task: &Transfer,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let prefix = prefix(scope);
+        let id = task.id();
+        let stacked = scope.is_some();
+        let roomy = !stacked && self.transfer_list_roomy();
+        let conflict =
+            task.state().is_awaiting_overwrite() && self.transfers.pending_decision(task).is_none();
+        let (status, _, offline) = self.task_status(task);
+        let status = if stacked {
+            status
+        } else {
+            self.task_words(task, roomy)
+        };
+        // The protocol matters only where it is not the usual one, and the file view
+        // already says which host it shows.
+        let protocol = (task.protocol() != shellune_core::TransferProtocol::Sftp)
+            .then(|| task.protocol().label().to_owned());
+        let note = if stacked {
+            protocol
+        } else {
+            let host = self.transfer_host_label(task);
+            roomy.then(|| match protocol {
+                Some(protocol) => format!("{host} · {protocol}"),
+                None => host,
+            })
+        };
+        let name = self.task_name(scope, index, task, note).flex_1();
+        let progress = self.task_progress(
+            scope,
+            index,
+            task,
+            if roomy || stacked {
+                PROGRESS_WIDTH
+            } else {
+                PROGRESS_WIDTH / 2.0
+            },
+        );
+        let state = self.task_state(scope, index, task, status).when(
+            offline && (roomy || stacked),
+            |state| {
                 state.child(
                     div()
                         .flex_none()
@@ -300,256 +407,96 @@ impl ShelluneView {
                             "Offline"
                         }),
                 )
-            });
+            },
+        );
+        let batch = self.transfer_batch_fits(scope, task);
         let (quiet, kept): (Vec<_>, Vec<_>) = self
             .task_actions(task, false)
             .into_iter()
-            .filter(|action| roomy || !action.whole_batch())
+            .filter(|action| batch || !action.whole_batch())
             .partition(|action| matches!(action, Action::Remove | Action::Reveal));
-        let selected = cursor.is_some();
-        let state_of_row = if selected {
-            ControlState::Selected
-        } else {
-            ControlState::Resting
-        };
-        components::compact_row_frame(state_of_row, false, metrics)
-            .id(SharedString::from(format!("{prefix}.task.{id}")))
-            .debug_selector(move || format!("{prefix}.row.{index}"))
-            .h(self.transfer_row_height(None))
-            .overflow_hidden()
-            .text_size(metrics.caption_size())
-            .cursor_pointer()
-            .when(conflict && !selected, |row| {
-                row.bg(Tone::Warning.chip_background())
-            })
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.toggle_transfer_detail(None, id, window, cx);
-            }))
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    view.open_transfer_menu(id, event.position, window, cx);
-                }),
-            )
-            .child(name)
-            .children(share.map(|permille| {
-                div()
-                    .flex_none()
-                    .w(metrics.scale(if roomy {
-                        PROGRESS_WIDTH
-                    } else {
-                        PROGRESS_WIDTH / 2.0
-                    }))
-                    .debug_selector(move || format!("{prefix}.progress.{index}"))
-                    .child(components::progress_bar(
-                        SharedString::from(format!("{prefix}.progress.bar.{id}")),
-                        components::Progress::Determinate(f32::from(permille) / 1000.0),
-                        metrics,
-                    ))
-            }))
-            .child(state)
-            .when(!kept.is_empty(), |row| {
-                let kept = self.task_buttons(None, index, task, kept, cx);
-                row.child(kept.when(conflict, |kept| {
+        let selected = self.transfer_inspection.cursor(scope, id).is_some();
+        let kept = (!kept.is_empty()).then(|| {
+            self.task_buttons(scope, index, task, kept, cx)
+                .when(conflict, |kept| {
                     kept.debug_selector(move || format!("{prefix}.overwrite.{index}"))
-                }))
-            })
-            .when(!quiet.is_empty(), |row| {
-                row.child(components::RevealedActions::new(
-                    format!("{prefix}.actions.{id}"),
-                    components::ROW_GROUP,
-                    components::Attention {
-                        selected,
-                        ..components::Attention::default()
-                    },
-                    self.task_buttons(None, index, task, quiet, cx),
-                ))
-            })
-    }
-
-    pub(super) fn task_row(
-        &self,
-        scope: Scope,
-        index: usize,
-        task: &Transfer,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        if scope.is_none() {
-            return self.center_task_row(index, task, cx);
-        }
-        let prefix = prefix(scope);
-        let metrics = self.metrics();
-        let id = task.id();
-        let tone = Tone::for_transfer_state(task.state());
-        let selected = self.transfer_inspection.cursor(scope, id);
-        let expanded = selected.is_some_and(|c| c.expanded);
-        let pending = self.transfers.pending_decision(task);
-        let conflict = task.state().is_awaiting_overwrite() && pending.is_none();
-        let host = self.transfer_host_label(task);
-        let title = file_name(task.source()).unwrap_or(task.source()).to_owned();
-        let arrow = if task.direction() == TransferDirection::Upload {
-            Icon::Upload
-        } else {
-            Icon::Download
-        };
-        let route = match task.direction() {
-            TransferDirection::Upload => {
-                format!("{} → {host}:{}", task.source(), task.destination())
-            }
-            TransferDirection::Download => {
-                format!("{host}:{} → {}", task.source(), task.destination())
-            }
-        };
-        let meta = task.protocol().label();
-        let details = div()
-            .id(SharedString::from(format!("{prefix}.details.{id}")))
-            .debug_selector(move || format!("{prefix}.details.{index}"))
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.space(spacing::NARROW))
-            .cursor_pointer()
-            .tooltip(components::tooltip(format!(
-                "{}\n{route}",
-                self.strings().transfer_details
-            )))
-            .child(icons::icon(
-                if expanded {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
+                })
+        });
+        let quiet = (!quiet.is_empty()).then(|| {
+            components::RevealedActions::new(
+                format!("{prefix}.actions.{id}"),
+                components::ROW_GROUP,
+                components::Attention {
+                    selected,
+                    ..components::Attention::default()
                 },
-                metrics.small_icon_size(),
-                theme::swatch(palette::TEXT_MUTED),
-            ))
-            .child(icons::icon(arrow, metrics.small_icon_size(), tone.text()))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(metrics.medium_weight())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .text_size(metrics.label_size())
-                    .debug_selector(move || format!("{prefix}.name.{index}"))
-                    .child(SharedString::from(title)),
+                self.task_buttons(scope, index, task, quiet, cx),
             )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(move || format!("{prefix}.summary.{index}"))
-                    .child(
-                        div()
-                            .debug_selector(move || format!("{prefix}.protocol.{index}"))
-                            .truncate()
-                            .child(SharedString::from(meta)),
-                    ),
-            )
-            .on_click(cx.listener(move |view, _, window, cx| {
-                cx.stop_propagation();
-                view.toggle_transfer_detail(scope, id, window, cx);
-            }));
-        let controls = self.task_controls(scope, index, task, cx);
-        let mut head = div()
-            .flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(details);
-        let mut tail = None;
-        if conflict {
-            tail = Some(controls);
-        } else {
-            head = head.child(controls);
-        }
-        let (status, description, offline) = self.task_status(task);
-        let mut line = div()
-            .id(SharedString::from(format!("{prefix}.line.{id}")))
-            .flex()
-            .items_center()
-            .min_w_0()
-            .w_full()
-            .gap(metrics.space(spacing::TIGHT))
-            .tooltip(components::tooltip(description))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(tone.text())
-                    .debug_selector(move || format!("{prefix}.state.{index}"))
-                    .child(SharedString::from(status)),
-            );
-        if offline && !expanded {
-            let offline_label = if self.workspace.locale() == Locale::Chinese {
-                "连接不可用"
+        });
+        let frame = components::compact_row_frame(
+            if selected {
+                ControlState::Selected
             } else {
-                "Offline"
-            };
-            line = line.child(
-                div()
-                    .flex_none()
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector(move || format!("{prefix}.offline.{index}"))
-                    .child(offline_label),
-            );
+                ControlState::Resting
+            },
+            false,
+            metrics,
+        )
+        .id(SharedString::from(format!("{prefix}.task.{id}")))
+        .debug_selector(move || format!("{prefix}.row.{index}"))
+        .h(self.transfer_row_height(scope))
+        .overflow_hidden()
+        .text_size(metrics.caption_size())
+        .cursor_pointer()
+        .when(conflict && !selected, |row| {
+            row.bg(Tone::Warning.chip_background())
+        })
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.toggle_transfer_detail(scope, id, window, cx);
+        }));
+        if !stacked {
+            return frame
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        view.open_transfer_menu(id, event.position, window, cx);
+                    }),
+                )
+                .child(name)
+                .children(progress)
+                .child(state.max_w(gpui::relative(0.46)))
+                .children(kept)
+                .children(quiet);
         }
-        let progress = if matches!(
-            task.state(),
-            TransferState::Running { .. } | TransferState::Paused { .. }
-        ) {
-            task.state().permille().map(|permille| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .w_full()
-                    .min_w_0()
-                    .debug_selector(move || format!("{prefix}.progress.{index}"))
-                    .child(components::progress_bar(
-                        SharedString::from(format!("{prefix}.progress.bar.{id}")),
-                        components::Progress::Determinate(f32::from(permille) / 1000.0),
-                        metrics,
-                    ))
-            })
-        } else {
-            None
+        let line = || {
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.space(spacing::TIGHT))
         };
-        div()
-            .id(SharedString::from(format!("{prefix}.task.{id}")))
-            .debug_selector(move || format!("{prefix}.row.{index}"))
-            .flex()
+        let (first, second) = if conflict {
+            (
+                line()
+                    .child(name.flex_shrink())
+                    .child(state.max_w(gpui::relative(0.6))),
+                line().children(kept),
+            )
+        } else {
+            (
+                line().child(name).children(kept).children(quiet),
+                line().children(progress).child(state.flex_1()),
+            )
+        };
+        frame
             .flex_col()
-            .flex_none()
+            .items_start()
             .justify_center()
-            .min_w_0()
-            .w_full()
-            .h(self.transfer_row_height(scope))
-            .overflow_hidden()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .px(metrics.space(spacing::TIGHT))
-            .rounded(metrics.radius_medium())
-            .text_size(metrics.caption_size())
-            .border_1()
-            .border_color(theme::clear())
-            .when(conflict, |row| row.bg(Tone::Warning.chip_background()))
-            .when(expanded, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
-            .when(selected.is_some_and(|c| c.action.is_none()), |row| {
-                row.border_color(theme::swatch(palette::ACCENT))
-            })
-            .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.toggle_transfer_detail(scope, id, window, cx);
-            }))
-            .child(head.when(conflict, |head| {
-                head.debug_selector(move || format!("{prefix}.overwrite.{index}"))
-            }))
-            .child(line)
-            .children(progress)
-            .children(tail)
+            .gap(px(0.0))
+            .child(first)
+            .child(second)
     }
 
     /// The whole state of the task over its paths, which a row can only shorten, and the
@@ -561,16 +508,18 @@ impl ShelluneView {
         task: &Transfer,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if scope.is_some() {
-            return None;
-        }
         let metrics = self.metrics();
-        let (status, ..) = self.task_status(task);
+        let fits = self.transfer_batch_fits(scope, task);
         let batch: Vec<_> = self
             .task_actions(task, false)
             .into_iter()
-            .filter(|action| action.whole_batch() && !self.transfer_list_roomy())
+            .filter(|action| action.whole_batch() && !fits)
             .collect();
+        // In the file view the row stands right above, with its state in full width.
+        let status = scope.is_none().then(|| self.task_status(task).0);
+        if status.is_none() && batch.is_empty() {
+            return None;
+        }
         Some(
             div()
                 .flex()
@@ -581,12 +530,12 @@ impl ShelluneView {
                 .px(metrics.space(spacing::TIGHT + spacing::HAIRLINE))
                 .pb(metrics.space(spacing::HAIRLINE))
                 .text_size(metrics.caption_size())
-                .child(
+                .children(status.map(|status| {
                     div()
                         .whitespace_normal()
                         .text_color(Tone::for_transfer_state(task.state()).text())
-                        .child(components::line_text(status)),
-                )
+                        .child(components::line_text(status))
+                }))
                 .when(!batch.is_empty(), |details| {
                     details.child(self.task_buttons(scope, index, task, batch, cx).flex_wrap())
                 }),
@@ -774,4 +723,14 @@ impl ShelluneView {
                 scroll.clone(),
             ))
     }
+}
+
+/// How far a task that is under way has got, in thousandths.
+fn task_share(task: &Transfer) -> Option<u16> {
+    matches!(
+        task.state(),
+        TransferState::Running { .. } | TransferState::Paused { .. }
+    )
+    .then(|| task.state().permille())
+    .flatten()
 }

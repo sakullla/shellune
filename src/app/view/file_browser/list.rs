@@ -216,19 +216,10 @@ impl ShelluneView {
         // The header stands where the rows do: the same inset (the rows' unlit edge
         // and padding) and the exact same column widths and gaps, with column resize
         // handles positioned out-of-flow on the left edge of each resizable column (R4).
-        div()
+        components::table_head(metrics)
             .group(HEADER_GROUP)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
             .h(metrics.compact_control_height())
-            .px(metrics.space(spacing::SNUG) + px(components::HAIRLINE_WIDTH))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .text_size(metrics.caption_size())
-            .font_weight(metrics.medium_weight())
-            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .mb(px(0.0))
             .child(components::RevealedActions::new(
                 files_element_id(source, "mark.all"),
                 HEADER_GROUP,
@@ -414,6 +405,46 @@ impl ShelluneView {
         }
     }
 
+    /// Which way one column is sorted, when it is sorted by `key`.
+    pub(in crate::app::view) fn files_sort_arrow(
+        &self,
+        id: SessionId,
+        source: FileSource,
+        key: SortKey,
+    ) -> Option<&'static str> {
+        let sort = self
+            .files
+            .sort_of(id, source)
+            .unwrap_or_else(FileSort::name);
+        (sort.key() == key).then(|| if sort.descending() { "↓" } else { "↑" })
+    }
+
+    /// Sorts one column by `key`, or turns its order round, and keeps the chosen row in view.
+    pub(in crate::app::view) fn files_sort(
+        &mut self,
+        id: SessionId,
+        source: FileSource,
+        key: SortKey,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.files.sort_by(id, source, key) {
+            return;
+        }
+        let selected = self.files.selected(id, source).and_then(|name| {
+            self.files
+                .rows(id, source)
+                .iter()
+                .position(|row| row.name() == name)
+        });
+        if let Some(index) = selected {
+            self.files_select_row(id, source, index, cx);
+        } else {
+            self.files_list_scroll(source)
+                .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
     /// One sortable key of a column's header (R14).
     fn files_sort_cell(
         &self,
@@ -434,10 +465,10 @@ impl ShelluneView {
             SortKey::Size => ux.files_size,
             SortKey::Modified => ux.files_modified,
         };
-        let arrow = match (sort.key() == key, sort.descending()) {
-            (true, false) => " ↑",
-            (true, true) => " ↓",
-            _ => "",
+        let arrow = match self.files_sort_arrow(id, source, key) {
+            Some("↑") => " ↑",
+            Some(_) => " ↓",
+            None => "",
         };
         let tip = match (key, sort.key() == key && sort.descending()) {
             (SortKey::Name, true) => strings.files_sort_desc,
@@ -477,21 +508,7 @@ impl ShelluneView {
             .hover(move |style| style.bg(hover))
             .tooltip(components::tooltip(SharedString::from(tip)))
             .on_click(cx.listener(move |view, _event, _window, cx| {
-                if view.files.sort_by(id, source, key) {
-                    let selected = view.files.selected(id, source).and_then(|name| {
-                        view.files
-                            .rows(id, source)
-                            .iter()
-                            .position(|row| row.name() == name)
-                    });
-                    if let Some(index) = selected {
-                        view.files_select_row(id, source, index, cx);
-                    } else {
-                        view.files_list_scroll(source)
-                            .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
-                    }
-                    cx.notify();
-                }
+                view.files_sort(id, source, key, cx);
             }))
             .child(div().truncate().child(SharedString::from(label)))
             .child(

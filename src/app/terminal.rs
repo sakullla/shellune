@@ -67,7 +67,9 @@ use crate::app::serial::{
 use crate::app::theme::{self, Metrics, Tone, palette as shell_palette, radius, spacing};
 
 mod blocks;
-pub(super) use blocks::{block_status, duration_label};
+pub(super) use blocks::{
+    BlockRowFace, block_row, block_status, block_status_short, duration_label,
+};
 mod find;
 /// ZMODEM and trzsz in the pane's stream: the detection hook, the input barrier and
 /// the strip above the grid (R8).
@@ -147,7 +149,7 @@ const SEARCH_FOCUS_HALO: f32 = 2.0;
 /// Height of one command block row, in logical pixels before zoom. The row list is
 /// virtualized at this fixed height, so the cost of a frame follows the viewport,
 /// not the block count (R5).
-const BLOCK_ROW_HEIGHT: f32 = 36.0;
+const BLOCK_ROW_HEIGHT: f32 = 32.0;
 
 /// A separate, taller ceiling leaves reading space for retained output.
 const BLOCK_LIST_ROWS: usize = 5;
@@ -689,18 +691,23 @@ pub const SHELL_BAR_HEIGHT: f32 = 28.0;
 
 /// The frame of the bar under a session: its height, insets, chrome and top rule.
 ///
-/// The bar under a terminal and the session bar drawn on its own (file view, a
-/// session without a terminal) both use it, so the two never drift apart (R5). The
-/// height is a minimum: taller when the window's text is larger, so the session's
-/// controls are never cut off at their bottom.
+/// Every bar that names a session uses it: the window's one bar under its panes, the bar
+/// of a terminal on its own and the bar of a session without a terminal (R5). The height
+/// is a minimum: taller when the window's text is larger, so the session's controls are
+/// never cut off at their bottom.
 pub(crate) fn session_bar_style<E: Styled>(element: E, metrics: Metrics) -> E {
     element
+        .flex()
+        .flex_none()
+        .items_center()
+        .w_full()
+        .min_w_0()
         .min_h(metrics.hit_target().max(metrics.scale(SHELL_BAR_HEIGHT)))
-        .pl(metrics.scale(spacing::BASE - 2.0))
-        .pr(metrics.scale(spacing::HAIRLINE))
+        .px(metrics.space(spacing::TIGHT))
+        .gap(metrics.space(spacing::TIGHT))
         .bg(theme::swatch(shell_palette::CHROME))
         .border_t_1()
-        .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
+        .border_color(theme::swatch(shell_palette::BORDER))
 }
 
 /// What the bar's last layout measured: its own width and the width of the session's
@@ -3876,6 +3883,7 @@ struct VisibleBlockRow<'a> {
     command: String,
     selected: bool,
     details_open: bool,
+    face: blocks::BlockRowFace,
 }
 
 /// The height-capped panel's scroll state. Detail sections are direct children of
@@ -13938,12 +13946,6 @@ impl TerminalPane {
             .id("terminal.bar")
             .debug_selector(|| "terminal.bar".to_owned())
             .relative()
-            .flex()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .flex_none()
-            .w_full()
-            .min_w_0()
             .overflow_hidden()
             .text_size(metrics.caption_size())
             .text_color(muted)
@@ -15171,8 +15173,8 @@ impl TerminalPane {
                 .clamp(SEARCH_PANEL_MAX_HEIGHT, SEARCH_PANEL_MAX_HEIGHT_CAP)
         };
         let floor = f32::from(
-            metrics.scale(spacing::TIGHT * 2.0 + spacing::HAIRLINE + BLOCK_ROW_HEIGHT)
-                + metrics.hit_target(),
+            metrics.scale(spacing::HAIRLINE * 3.0 + BLOCK_ROW_HEIGHT)
+                + blocks::block_header_height(metrics),
         );
         cap.min((frame_height / 2.0).max(floor))
     }

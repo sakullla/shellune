@@ -1,5 +1,6 @@
 //! The file drawer shares its task list with the neighbouring Transfers tab.
 //! A download starting or finishing must not move the directory under the pointer.
+use super::rows::PROGRESS_WIDTH;
 use super::*;
 
 impl ShelluneView {
@@ -104,7 +105,9 @@ impl ShelluneView {
             .flex_col()
             .min_w_0()
             .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::HAIRLINE))
+            .when(!self.files_bar.head_folded.get(), |bar| {
+                bar.py(metrics.space(spacing::HAIRLINE))
+            })
             .border_t_1()
             .border_color(theme::swatch(palette::BORDER))
             .bg(theme::swatch(palette::CHROME))
@@ -195,55 +198,37 @@ impl ShelluneView {
         } else {
             words.view_job
         };
-        let title = file_name(task.source()).unwrap_or(task.source()).to_owned();
-        let status = self.transfer_status_text(task);
-        let job = div()
+        let scope = Some(session);
+        let index = row.index;
+        let roomy = self.transfer_list_roomy();
+        // The same row as in the queue, with a way there at its end.
+        let job = components::compact_row_frame(components::ControlState::Resting, false, metrics)
             .id("transfers.drawer.job")
             .debug_selector(|| "transfers.drawer.job".to_owned())
-            .flex()
             .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .h(metrics.hit_target())
-            .px(metrics.space(spacing::HALF))
-            .rounded(metrics.radius_small())
+            .overflow_hidden()
             .cursor_pointer()
-            .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-            .tooltip(components::tooltip(format!(
-                "{}\n{} → {}",
-                label,
-                task.source(),
-                task.destination()
-            )))
-            .child(icons::icon(
-                if task.direction() == TransferDirection::Upload {
-                    Icon::Upload
-                } else {
-                    Icon::Download
-                },
-                metrics.small_icon_size(),
-                tone.text(),
-            ))
             .when(active > 1, |el| {
                 el.child(components::badge(active, tone, metrics))
             })
             .child(
-                div()
-                    .max_w(gpui::relative(0.35))
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .font_weight(metrics.medium_weight())
-                    .child(title),
+                self.task_name(scope, index, task, None)
+                    .flex_none()
+                    .max_w(gpui::relative(0.35)),
             )
+            .children(self.task_progress(
+                scope,
+                index,
+                task,
+                if roomy {
+                    PROGRESS_WIDTH
+                } else {
+                    PROGRESS_WIDTH / 2.0
+                },
+            ))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(tone.text())
-                    .child(status),
+                self.task_state(scope, index, task, self.task_words(task, roomy))
+                    .flex_1(),
             )
             .child(
                 div()

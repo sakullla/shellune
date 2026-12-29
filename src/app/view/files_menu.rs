@@ -12,7 +12,7 @@ use gpui::{Context, Div, FocusHandle, KeyDownEvent, Pixels, Point, Window, div};
 use super::{ShelluneView, overlay_layer};
 use crate::app::components;
 use crate::app::copy;
-use crate::app::files::FileSource;
+use crate::app::files::{FileSource, SortKey};
 use crate::app::icons::Icon;
 use crate::app::theme::{self, Tone, palette, spacing};
 use shellune_core::{FileKind, SessionId};
@@ -28,6 +28,8 @@ pub(super) struct FilesMenu {
     /// Whether the toolbar's "⋯" opened it: it then names its column and also offers
     /// where the files are drawn.
     pub(super) toolbar: bool,
+    /// How far the lines are scrolled where the window is too low for all of them.
+    pub(super) scroll: gpui::ScrollHandle,
     /// The command the mark is on, by its selector: a line that comes or goes while the
     /// menu is open cannot slide another command under it. `None` is the first line.
     pub(super) selected: Option<&'static str>,
@@ -77,6 +79,7 @@ impl ShelluneView {
             self.files.select(session, source, Some(entry.name.clone()));
         }
         self.files_menu = Some(FilesMenu {
+            scroll: gpui::ScrollHandle::new(),
             session,
             source,
             entry,
@@ -721,6 +724,27 @@ impl ShelluneView {
                 );
             }
         }
+        if toolbar && listed && self.files_bar.head_folded.get() {
+            // The head of the columns, which sorts them, has no room.
+            lines.push(None);
+            for (label, key, selector) in [
+                (words.sort_name, SortKey::Name, "files.menu.sort.name"),
+                (words.sort_size, SortKey::Size, "files.menu.sort.size"),
+                (
+                    words.sort_modified,
+                    SortKey::Modified,
+                    "files.menu.sort.modified",
+                ),
+            ] {
+                push(
+                    lines,
+                    label,
+                    Icon::Rows,
+                    selector,
+                    Box::new(move |view, _window, cx| view.files_sort(id, source, key, cx)),
+                );
+            }
+        }
         if toolbar {
             self.files_layout_lines(id, lines);
         }
@@ -875,11 +899,26 @@ impl ShelluneView {
             }
             _ => return false,
         };
+        // The dividers and the name of the column take places in the scrolled list too.
+        let row = self
+            .files_menu_lines(&menu)
+            .iter()
+            .position(|line| line.as_ref().is_some_and(|line| line.3 == actions[next].0));
+        if let Some(row) = row {
+            let named = menu.toolbar && self.files_side_by_side();
+            menu.scroll.scroll_to_item(row + usize::from(named));
+        }
         if let Some(active) = &mut self.files_menu {
             active.selected = Some(actions[next].0);
         }
         cx.notify();
         true
+    }
+
+    /// The line the keyboard is on.
+    #[cfg(test)]
+    pub(in crate::app) fn files_menu_selected_for_test(&self) -> Option<&'static str> {
+        self.files_menu.as_ref()?.selected
     }
 
     /// The menu, when one is open.
@@ -899,6 +938,10 @@ impl ShelluneView {
         // The shared menu card and entries: the file view's menu is the same object as
         // the tab's and the terminal's (R6).
         let mut list = components::menu_card("files.menu", metrics)
+            .id("files.menu")
+            .max_h(viewport.height - metrics.scale(spacing::TIGHT) * 2.0)
+            .overflow_y_scroll()
+            .track_scroll(&menu.scroll)
             .track_focus(&menu.focus)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if view.files_menu_key(event, window, cx) {
@@ -930,10 +973,31 @@ impl ShelluneView {
                 continue;
             };
             let is_selected = selected == Some(selector);
+            // The arrow the head of the columns has beside the key they are sorted by.
+            let arrow = match selector {
+                "files.menu.sort.name" => Some(SortKey::Name),
+                "files.menu.sort.size" => Some(SortKey::Size),
+                "files.menu.sort.modified" => Some(SortKey::Modified),
+                _ => None,
+            }
+            .and_then(|key| self.files_sort_arrow(menu.session, source, key));
             list = list.child(
                 components::menu_entry(label, selector, Some(icon), true, danger, metrics)
+                    .flex_none()
                     .when(is_selected, |el| {
                         el.bg(theme::swatch(palette::SURFACE_HOVER))
+                    })
+                    .when_some(arrow, |el, arrow| {
+                        el.child(components::menu_shortcut(arrow, metrics).debug_selector(
+                            move || {
+                                let way = if arrow == "↑" {
+                                    "ascending"
+                                } else {
+                                    "descending"
+                                };
+                                format!("{selector}.{way}")
+                            },
+                        ))
                     })
                     .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
                         if *hovered

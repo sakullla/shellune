@@ -18,6 +18,11 @@ pub(in crate::app::view) struct Rules {
     pub(in crate::app::view) query: String,
     scroll: UniformListScrollHandle,
     cursor: Option<ForwardId>,
+    /// The rows of the open form, and which of them had the keyboard last.
+    pub(super) form_scroll: gpui::ScrollHandle,
+    /// Whether the drawer is too low for the whole form.
+    pub(in crate::app::view) form_short: std::cell::Cell<bool>,
+    pub(super) form_row: std::rc::Rc<std::cell::Cell<Option<usize>>>,
 }
 
 impl Rules {
@@ -328,34 +333,22 @@ impl ShelluneView {
                 .host(confirm_host)
                 .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
             return list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .p(metrics.space(spacing::SNUG))
-                    .rounded(metrics.radius_medium())
-                    .border_1()
-                    .border_color(theme::swatch(palette::DANGER))
-                    .bg(theme::swatch(palette::DANGER_TINT))
+                components::inline_form(Tone::Danger, metrics)
                     .debug_selector(|| "forwards.stop_all.confirm".to_owned())
+                    .child(components::form_heading(
+                        copy::fill(
+                            wb.fwd_stop_all_confirm_title,
+                            &[
+                                ("host", &host_label),
+                                ("count", &request.count().to_string()),
+                            ],
+                        ),
+                        metrics,
+                    ))
                     .child(
                         div()
                             .whitespace_normal()
                             .text_size(metrics.label_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(copy::fill(
-                                wb.fwd_stop_all_confirm_title,
-                                &[
-                                    ("host", &host_label),
-                                    ("count", &request.count().to_string()),
-                                ],
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .child(wb.fwd_stop_all_confirm_body),
                     )
@@ -569,16 +562,23 @@ impl ShelluneView {
             }
         }
         let failed = counts[ForwardStatusFilter::Failed as usize];
-        let alert = (failed > 0 && status != ForwardStatusFilter::Failed).then(|| {
-            let text = copy::fill(words.failed, &[("count", &failed.to_string())]);
-            (Tone::Danger, text)
-        });
+        if failed > 0 && status != ForwardStatusFilter::Failed {
+            bar = bar.child(self.drawer_alert(
+                ring,
+                "forwards.alert",
+                copy::fill(words.failed, &[("count", &failed.to_string())]),
+                Tone::Danger,
+                cx,
+                |view, window, cx| {
+                    view.narrow_forwards(Narrow::Status(ForwardStatusFilter::Failed), window, cx);
+                },
+            ));
+        }
         bar = bar.child(self.drawer_filter(
             ring,
             BottomDrawerTab::Forwards,
             "forwards.filter",
             status != ForwardStatusFilter::All || scope != ForwardScope::All,
-            alert,
             items,
             move |view, index, window, cx| {
                 if let Some(to) = choices.get(index) {
@@ -876,7 +876,7 @@ impl ShelluneView {
                             .font_weight(metrics.medium_weight())
                             .child(components::line_text(title)),
                     )
-                    .child(phase_words(status, tone, metrics))
+                    .child(components::status_words(status, tone, metrics))
                     .child(
                         components::icon_only_button(Icon::ChevronRight, metrics)
                             .id("forwards.details.close")
@@ -986,7 +986,6 @@ impl ShelluneView {
         let missing = fault.is_some();
         let reason = fault.or(detail);
         let quiet = matches!(row.phase, ForwardPhase::Saved | ForwardPhase::Stopped);
-        let icon_tone = if missing { Tone::Danger } else { tone };
         let mapping = rule_mapping(rule, &row.phase);
         let summary = format!(
             "{} · {}",
@@ -1019,10 +1018,10 @@ impl ShelluneView {
                 icons::icon(
                     Icon::Forward,
                     metrics.small_icon_size(),
-                    if icon_tone == Tone::Neutral {
-                        theme::swatch(palette::TEXT_MUTED)
+                    if missing {
+                        Tone::Danger.text()
                     } else {
-                        icon_tone.text()
+                        theme::swatch(palette::TEXT_MUTED)
                     },
                 )
                 .flex_none(),
@@ -1071,7 +1070,7 @@ impl ShelluneView {
         // "Saved" and "stopped" are what the start button already says.
         if !quiet {
             line = line.child(
-                phase_words(status, tone, metrics).when(listening, move |words| {
+                components::status_words(status, tone, metrics).when(listening, move |words| {
                     words.debug_selector(move || format!("forwards.listening.{index}"))
                 }),
             );
@@ -1132,27 +1131,6 @@ impl ShelluneView {
                 div().flex().child(more),
             ))
     }
-}
-
-/// The state of a tunnel: the mark of its tone, told apart by shape, and its words.
-fn phase_words(words: impl Into<SharedString>, tone: Tone, metrics: theme::Metrics) -> gpui::Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(metrics.space(spacing::NARROW))
-        .text_size(metrics.caption_size())
-        .text_color(match tone {
-            Tone::Neutral | Tone::Positive => theme::swatch(palette::TEXT_SECONDARY),
-            _ => tone.text(),
-        })
-        .when(tone != Tone::Neutral, |state| {
-            state.child(components::status_mark(
-                tone,
-                metrics.text_scale(spacing::NARROW),
-            ))
-        })
-        .child(words.into())
 }
 
 /// The two ends of a tunnel with the side each is on: a local forward listens here and

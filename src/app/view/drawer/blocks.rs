@@ -17,7 +17,10 @@ use crate::app::components::{self, Attention, ButtonSize, ControlState, Variant}
 use crate::app::copy;
 use crate::app::icons::Icon;
 use crate::app::scrollbar;
-use crate::app::terminal::{TerminalPane, block_status, duration_label, monospace_family};
+use crate::app::terminal::{
+    BlockRowFace, TerminalPane, block_row, block_status, block_status_short, duration_label,
+    monospace_family,
+};
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Tone, palette, spacing};
 use crate::app::view::overlays::DialogRing;
@@ -35,11 +38,12 @@ const FILTERS: [BlockFilter; 5] = [
 /// How much of the drawer the list of commands takes.
 const LIST_SHARE: f32 = 0.41;
 /// The same in a drawer whose details have no room for all their words.
-const NARROW_LIST_SHARE: f32 = 0.35;
+const NARROW_LIST_SHARE: f32 = 0.42;
 /// What the status and the time of a command take at the head of its details.
 const HEADER_STATUS_WIDTH: f32 = 100.0;
-/// The width the status words keep, so the commands beside them line up, before zoom.
-const STATUS_WIDTH: f32 = 80.0;
+/// The least height the output of a command is read in under a row of commands, before
+/// zoom. A lower page puts all its commands on one row.
+const READER_MIN_HEIGHT: f32 = 56.0;
 
 type Source = (EntityId, EventTag);
 
@@ -443,7 +447,6 @@ impl ShelluneView {
             BottomDrawerTab::Blocks,
             "drawer.blocks.filter",
             narrowed,
-            None,
             items,
             move |view, index, window, cx| {
                 if let Some((filter, _)) = shown.get(index) {
@@ -489,67 +492,61 @@ impl ShelluneView {
         } else {
             ControlState::Resting
         };
-        components::compact_row_frame(state, false, metrics)
-            .id(SharedString::from(format!(
-                "drawer.block.id.{}",
-                row.id.get()
-            )))
-            .debug_selector(move || format!("drawer.block.{index}"))
-            .h(drawer_row_height(metrics))
-            .overflow_hidden()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.drawer_blocks.source == Some(choice.source)
-                    && let Some(pos) = this
-                        .drawer_blocks
-                        .rows
-                        .iter()
-                        .position(|r| r.id == choice.id)
-                {
-                    this.drawer_blocks.select(pos);
-                    if let Some(search) = &this.drawer_blocks.search {
-                        window.focus(search.read(cx).focus_handle());
-                    }
-                    cx.notify();
+        block_row(
+            state,
+            row,
+            self.drawer_blocks.text(title),
+            if self.drawer_blocks_narrow() {
+                BlockRowFace::Short
+            } else {
+                BlockRowFace::Full
+            },
+            self.strings(),
+            metrics,
+        )
+        .id(SharedString::from(format!(
+            "drawer.block.id.{}",
+            row.id.get()
+        )))
+        .debug_selector(move || format!("drawer.block.{index}"))
+        .h(drawer_row_height(metrics))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if this.drawer_blocks.source == Some(choice.source)
+                && let Some(pos) = this
+                    .drawer_blocks
+                    .rows
+                    .iter()
+                    .position(|r| r.id == choice.id)
+            {
+                this.drawer_blocks.select(pos);
+                if let Some(search) = &this.drawer_blocks.search {
+                    window.focus(search.read(cx).focus_handle());
                 }
-            }))
-            .child(
-                block_status(row.status, self.strings(), metrics)
-                    .min_w(metrics.scale(STATUS_WIDTH))
-                    .debug_selector(move || format!("drawer.block.status.{index}")),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .font_family(monospace_family())
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(self.drawer_blocks.text(title)),
-            )
-            .when(self.ai_enabled, |item| {
-                let ask = components::icon_only_button(Icon::Sparkle, metrics)
-                    .id(SharedString::from(format!(
-                        "drawer.block.ask_ai.{}",
-                        choice.id.get()
-                    )))
-                    .debug_selector(move || format!("drawer.block.ask_ai.{index}"))
-                    .tooltip(components::tooltip(wb.history_ask_ai))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.drawer_block_action(choice, Action::AskAi, window, cx);
-                    }));
-                item.child(components::RevealedActions::new(
-                    format!("drawer.block.actions.{}", choice.id.get()),
-                    components::ROW_GROUP,
-                    Attention {
-                        selected: active,
-                        ..Attention::default()
-                    },
-                    div().flex().child(ask),
-                ))
-            })
+                cx.notify();
+            }
+        }))
+        .when(self.ai_enabled, |item| {
+            let ask = components::icon_only_button(Icon::Sparkle, metrics)
+                .id(SharedString::from(format!(
+                    "drawer.block.ask_ai.{}",
+                    choice.id.get()
+                )))
+                .debug_selector(move || format!("drawer.block.ask_ai.{index}"))
+                .tooltip(components::tooltip(wb.history_ask_ai))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.drawer_block_action(choice, Action::AskAi, window, cx);
+                }));
+            item.child(components::RevealedActions::new(
+                format!("drawer.block.actions.{}", choice.id.get()),
+                components::ROW_GROUP,
+                Attention {
+                    selected: active,
+                    ..Attention::default()
+                },
+                div().flex().child(ask),
+            ))
+        })
     }
 
     /// Whether the three buttons at the head of a command's details do not fit in words
@@ -567,6 +564,16 @@ impl ShelluneView {
             sum + components::segment_reserved_width(label, metrics) + metrics.icon_size()
         });
         self.bottom_drawer_width() * (1.0 - LIST_SHARE) < words
+    }
+
+    /// Whether the page is too low for a second row of commands under the output.
+    fn drawer_blocks_short(&self, window: &Window) -> bool {
+        let metrics = self.metrics();
+        // The toolbar, and the commands over and under the output.
+        let around = metrics.control_height()
+            + (metrics.hit_target() + metrics.space(spacing::HAIRLINE)) * 2.0
+            + metrics.space(spacing::HAIRLINE) * 3.0;
+        self.drawer_body_height(window) < around + metrics.scale(READER_MIN_HEIGHT)
     }
 
     fn drawer_block_list(&self, choice: Choice, cx: &mut Context<Self>) -> Div {
@@ -618,6 +625,7 @@ impl ShelluneView {
         choice: Choice,
         block: CommandBlock,
         rerun_reason: Option<&'static str>,
+        short: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -659,6 +667,27 @@ impl ShelluneView {
         // Here going to the command keeps its icon and tooltip, so that using and running
         // it again stay whole, and the assistant is asked from the chosen row.
         let narrow = self.drawer_blocks_narrow();
+        // Where the page is too low for two rows of commands, all of them are icons on one.
+        let command = |icon: Icon, label: &'static str| {
+            if short {
+                components::icon_only_button(icon, metrics)
+            } else {
+                components::icon_label_button_sized(
+                    icon,
+                    label,
+                    Variant::Ghost,
+                    ButtonSize::Compact,
+                    metrics,
+                )
+            }
+        };
+        let copies = |icon: Icon, label: &'static str| {
+            if short {
+                components::icon_only_button(icon, metrics)
+            } else {
+                components::compact_button(label, Variant::Ghost, metrics)
+            }
+        };
         let header = div()
             .flex()
             .flex_none()
@@ -666,8 +695,17 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "drawer.blocks.detail.actions".to_owned())
-            .child(block_status(block.status, strings, metrics))
-            .when_some(block.duration, |row, duration| {
+            .child(if narrow {
+                // Beside all the commands the time has no room: the mark says it.
+                let time = duration_label(block.duration);
+                block_status_short(block.status, metrics)
+                    .id("drawer.blocks.detail.status")
+                    .when(short, |status| status.tooltip(components::tooltip(time)))
+                    .into_any_element()
+            } else {
+                block_status(block.status, strings, metrics).into_any_element()
+            })
+            .when_some(block.duration.filter(|_| !short), |row, duration| {
                 row.child(
                     div()
                         .flex_none()
@@ -682,10 +720,10 @@ impl ShelluneView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .ml(metrics.space(spacing::HAIRLINE))
+                    .when(!short, |d| d.ml(metrics.space(spacing::HAIRLINE)))
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .when_some(block.cwd, |d, cwd| {
+                    .when_some(block.cwd.filter(|_| !short), |d, cwd| {
                         d.font_family(monospace_family())
                             .child(SharedString::from(cwd))
                     }),
@@ -693,7 +731,7 @@ impl ShelluneView {
             .child(button(
                 "jump",
                 Action::Jump,
-                if narrow {
+                if narrow || short {
                     components::icon_only_button(Icon::ArrowUp, metrics)
                 } else {
                     components::icon_label_button_sized(
@@ -710,28 +748,16 @@ impl ShelluneView {
             .child(button(
                 "edit",
                 Action::Edit,
-                components::icon_label_button_sized(
-                    Icon::Pencil,
-                    linkage.block_edit,
-                    Variant::Ghost,
-                    ButtonSize::Compact,
-                    metrics,
-                ),
+                command(Icon::Pencil, linkage.block_edit),
                 running.or(no_command),
-                None,
+                short.then_some(linkage.block_edit),
             ))
             .child(button(
                 "rerun",
                 Action::Run,
-                components::icon_label_button_sized(
-                    Icon::Play,
-                    strings.terminal_block_rerun,
-                    Variant::Ghost,
-                    ButtonSize::Compact,
-                    metrics,
-                ),
+                command(Icon::Play, strings.terminal_block_rerun),
                 rerun_reason,
-                None,
+                short.then_some(strings.terminal_block_rerun),
             ));
         let mut footer = div()
             .flex()
@@ -742,30 +768,32 @@ impl ShelluneView {
             .child(button(
                 "copy_cmd",
                 Action::Copy(CopyPart::Command),
-                components::compact_button(wb.blocks_copy_command, Variant::Ghost, metrics),
+                copies(Icon::Terminal, wb.blocks_copy_command),
                 no_command,
-                None,
+                short.then_some(wb.blocks_copy_command),
             ))
             .child(button(
                 "copy_out",
                 Action::Copy(CopyPart::Output),
-                components::compact_button(wb.blocks_copy_output, Variant::Ghost, metrics),
+                copies(Icon::Rows, wb.blocks_copy_output),
                 no_output,
                 block
                     .output_omitted
-                    .then_some(strings.terminal_block_copy_output_retained),
+                    .then_some(strings.terminal_block_copy_output_retained)
+                    .or(short.then_some(wb.blocks_copy_output)),
             ))
             .child(button(
                 "copy_both",
                 Action::Copy(CopyPart::Both),
-                components::compact_button(wb.blocks_copy_both, Variant::Ghost, metrics),
+                copies(Icon::Copy, wb.blocks_copy_both),
                 no_command.and(no_output),
                 block
                     .output_omitted
-                    .then_some(strings.terminal_block_copy_both_retained),
+                    .then_some(strings.terminal_block_copy_both_retained)
+                    .or(short.then_some(wb.blocks_copy_both)),
             ))
-            .child(div().flex_1());
-        if self.ai_enabled && !narrow {
+            .when(!short, |footer| footer.child(div().flex_1()));
+        if self.ai_enabled && !narrow && !short {
             footer = footer.child(button(
                 "ask_ai",
                 Action::AskAi,
@@ -791,6 +819,11 @@ impl ShelluneView {
             ));
         }
 
+        let (header, footer) = if short {
+            (header.child(footer), None)
+        } else {
+            (header, Some(footer))
+        };
         let blocks = &self.drawer_blocks;
         let scroll = &blocks.output_scroll;
         let mut reveal = blocks.reveal_match.replace(false)
@@ -906,10 +939,14 @@ impl ShelluneView {
                         scroll.clone(),
                     )),
             )
-            .child(footer)
+            .children(footer)
     }
 
-    pub(super) fn bottom_drawer_blocks_body(&mut self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn bottom_drawer_blocks_body(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
         let pane = self.active.and_then(|id| self.pane_for(id)).cloned();
@@ -981,7 +1018,13 @@ impl ShelluneView {
                 .min_w_0()
                 .overflow_hidden()
                 .child(self.drawer_block_list(choice, cx))
-                .child(self.drawer_block_detail(choice, block, reason, cx)),
+                .child(self.drawer_block_detail(
+                    choice,
+                    block,
+                    reason,
+                    self.drawer_blocks_short(window),
+                    cx,
+                )),
         )
     }
 }

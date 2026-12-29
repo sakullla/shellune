@@ -6,7 +6,7 @@ use shellune_terminal::core::{HistoryCursor, HistoryPattern, SearchLine};
 use std::rc::Rc;
 use std::sync::Arc;
 
-const RESULT_ROW_HEIGHT: f32 = 34.0;
+const RESULT_ROW_HEIGHT: f32 = 32.0;
 const VISIBLE_HITS: usize = 3;
 
 pub(crate) struct SearchSource {
@@ -436,59 +436,53 @@ impl TerminalPane {
                             occurrence.into_iter().collect(),
                         );
                         Some(
-                            div()
-                                .id(("terminal.window.row", index))
-                                .h(height)
-                                .w_full()
-                                .debug_selector(move || format!("terminal.window.row.{index}"))
-                                .flex()
-                                .items_center()
-                                .gap(metrics.scale(spacing::TIGHT))
-                                .px(metrics.scale(spacing::HALF))
-                                .text_size(metrics.caption_size())
-                                .cursor_pointer()
-                                .rounded(metrics.scale(radius::SMALL))
-                                .when(selected, |row| {
-                                    row.bg(theme::swatch(shell_palette::ACCENT_TINT))
-                                })
-                                .hover(|s| s.bg(theme::swatch(shell_palette::ACCENT_TINT)))
-                                .child(
-                                    div()
-                                        .w(gpui::relative(0.30))
-                                        .flex_none()
-                                        .truncate()
-                                        .text_color(theme::swatch(if selected {
-                                            shell_palette::ACCENT_ON_TINT
-                                        } else {
-                                            shell_palette::TEXT_SECONDARY
-                                        }))
-                                        .child(SharedString::from(title.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(monospace_family())
-                                        .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
-                                        .child(display),
-                                )
-                                .tooltip(components::tooltip(SharedString::from(format!(
-                                    "{title} · {preview}"
-                                ))))
-                                .on_click(move |_, window, cx| {
-                                    let _ = pane.update(cx, |pane, cx| {
-                                        if pane
-                                            .window_search
-                                            .as_ref()
-                                            .and_then(|s| s.row(index))
-                                            .is_some_and(|row| Rc::ptr_eq(&row.source, &source))
-                                        {
-                                            pane.jump_to_window_result(index, window, cx);
-                                        }
-                                    });
-                                    cx.stop_propagation();
-                                }),
+                            components::compact_row_frame(
+                                if selected {
+                                    components::ControlState::Selected
+                                } else {
+                                    components::ControlState::Resting
+                                },
+                                false,
+                                metrics,
+                            )
+                            .id(("terminal.window.row", index))
+                            .h(height)
+                            .debug_selector(move || format!("terminal.window.row.{index}"))
+                            .text_size(metrics.caption_size())
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .w(gpui::relative(0.30))
+                                    .flex_none()
+                                    .truncate()
+                                    .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
+                                    .child(SharedString::from(title.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(monospace_family())
+                                    .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
+                                    .child(display),
+                            )
+                            .tooltip(components::tooltip(SharedString::from(format!(
+                                "{title} · {preview}"
+                            ))))
+                            .on_click(move |_, window, cx| {
+                                let _ = pane.update(cx, |pane, cx| {
+                                    if pane
+                                        .window_search
+                                        .as_ref()
+                                        .and_then(|s| s.row(index))
+                                        .is_some_and(|row| Rc::ptr_eq(&row.source, &source))
+                                    {
+                                        pane.jump_to_window_result(index, window, cx);
+                                    }
+                                });
+                                cx.stop_propagation();
+                            }),
                         )
                     })
                     .collect::<Vec<_>>()

@@ -106,17 +106,22 @@ impl ShelluneView {
             (Filter::Failed, Tone::Danger, words.failed),
         ]
         .into_iter()
-        .find(|(filter, ..)| *filter != chosen && count(*filter) > 0)
-        .map(|(filter, tone, text)| {
-            let text = copy::fill(text, &[("count", &count(filter).to_string())]);
-            (tone, text)
-        });
+        .find(|(filter, ..)| *filter != chosen && count(*filter) > 0);
+        if let Some((filter, tone, text)) = alert {
+            bar = bar.child(self.drawer_alert(
+                ring,
+                "transfers.center.alert",
+                copy::fill(text, &[("count", &count(filter).to_string())]),
+                tone,
+                cx,
+                move |view, window, cx| view.choose_transfer_filter(filter, window, cx),
+            ));
+        }
         bar = bar.child(self.drawer_filter(
             ring,
             BottomDrawerTab::Transfers,
             "transfers.center.filter",
             chosen != Filter::All,
-            alert,
             items,
             move |view, index, window, cx| {
                 if let Some(filter) = shown.get(index) {

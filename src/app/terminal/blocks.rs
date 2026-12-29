@@ -4,9 +4,24 @@
 use super::*;
 
 const BLOCK_STATUS_WIDTH: f32 = 80.0;
+/// The same for a status told by its mark and exit code.
+const BLOCK_STATUS_SHORT_WIDTH: f32 = 28.0;
+/// A panel narrower than this gives its room to the commands, before zoom.
+const BLOCK_PANEL_NARROW: f32 = 760.0;
+
+/// How much a row of commands says beside the command itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum BlockRowFace {
+    /// The status in words and the time.
+    Full,
+    /// The status in words. The details beside the list say the time.
+    Untimed,
+    /// The status as its mark and exit code, where the command needs the room.
+    Short,
+}
 
 impl TerminalPane {
-    /// Whether the five filters fold into one drop-down: they do when their chips,
+    /// Whether the five filters fold into one drop-down: they do when their tabs,
     /// measured in the weight the chosen one is drawn in, do not fit on one line of
     /// the panel (R5). No width is assumed per language; the words are measured.
     pub(super) fn filters_fold(
@@ -19,11 +34,14 @@ impl TerminalPane {
             return false;
         };
         let strings = self.locale.strings();
-        let size = metrics.caption_size();
-        let chip_edges =
-            f32::from(metrics.scale(spacing::SNUG) * 2.0 + px(PILL_BORDER_WIDTH * 2.0));
-        let gap = f32::from(metrics.scale(spacing::TIGHT));
-        let chips: f32 = BLOCK_FILTERS
+        let size = metrics.label_size();
+        let tab_edges = f32::from(
+            metrics.space(spacing::TIGHT + spacing::HALF) * 2.0
+                + px(components::HAIRLINE_WIDTH * 2.0),
+        );
+        let gap = f32::from(metrics.space(spacing::HALF));
+        let track = gap * 2.0 + components::HAIRLINE_WIDTH * 2.0;
+        let tabs: f32 = BLOCK_FILTERS
             .iter()
             .map(|filter| {
                 caption_width_weighted(
@@ -31,14 +49,15 @@ impl TerminalPane {
                     filter_name(*filter, strings),
                     size,
                     FontWeight::MEDIUM,
-                ) + chip_edges
+                ) + tab_edges
                     + LAYOUT_SLACK
             })
             .sum::<f32>()
-            + gap * (BLOCK_FILTERS.len() - 1) as f32;
+            + gap * (BLOCK_FILTERS.len() - 1) as f32
+            + track;
         let room =
             panel.width - f32::from(metrics.scale(spacing::TIGHT) * 4.0 + metrics.hit_target());
-        chips > room
+        tabs > room
     }
 
     /// The panel floating over the grid: the find bar and the command blocks (R1).
@@ -86,7 +105,8 @@ impl TerminalPane {
             .id("terminal.blocks")
             .overflow_y_scroll()
             .track_scroll(&self.block_panel_scrolling.panel)
-            .p(metrics.scale(spacing::TIGHT))
+            .px(metrics.scale(spacing::TIGHT))
+            .py(metrics.scale(spacing::HAIRLINE))
             .gap(metrics.scale(spacing::HAIRLINE))
             .bg(theme::swatch(shell_palette::CHROME))
             .border_color(theme::swatch(shell_palette::BORDER))
@@ -110,7 +130,7 @@ impl TerminalPane {
         }
 
         let gap = metrics.scale(spacing::HAIRLINE);
-        let padding = metrics.scale(spacing::TIGHT) * 2.0;
+        let padding = metrics.scale(spacing::HAIRLINE) * 2.0;
         let search_height = if self.search_open {
             metrics.compact_control_height()
                 + metrics.space(spacing::HALF) * 2.0
@@ -119,17 +139,21 @@ impl TerminalPane {
         } else {
             px(0.0)
         };
-        let reserved =
-            padding + metrics.hit_target() + gap + search_height + px(components::HAIRLINE_WIDTH);
+        let reserved = padding
+            + block_header_height(metrics)
+            + gap
+            + search_height
+            + px(components::HAIRLINE_WIDTH);
         let height = (px(frame.height) - reserved).max(metrics.scale(BLOCK_ROW_HEIGHT));
         panel = panel.child(self.block_header(metrics, strings, viewport, cx));
-        let rows = self.block_rows_region(metrics, strings, height, cx);
+        let narrow = px(frame.width) < metrics.scale(BLOCK_PANEL_NARROW);
+        let rows = self.block_rows_region(metrics, strings, height, narrow, cx);
         let Some(id) = self.block_details else {
             return panel.child(rows);
         };
 
         let detail = if let Some(block) = self.core.command_block(id) {
-            self.block_details_view(block, metrics, !at_top, viewport, cx)
+            self.block_details_view(block, metrics, !at_top, narrow, viewport, cx)
         } else {
             self.gone_block_details_view(id, metrics, strings)
         };
@@ -141,7 +165,7 @@ impl TerminalPane {
                 .flex_none()
                 .gap(metrics.space(spacing::TIGHT))
                 .debug_selector(|| "terminal.blocks.split".to_owned())
-                .child(rows.w(gpui::relative(0.37)))
+                .child(rows.w(gpui::relative(if narrow { 0.42 } else { 0.37 })))
                 .child(
                     div()
                         .relative()
@@ -165,6 +189,7 @@ impl TerminalPane {
         metrics: Metrics,
         strings: &'static crate::app::copy::Strings,
         available: Pixels,
+        narrow: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let region = div()
@@ -293,6 +318,11 @@ impl TerminalPane {
                         command,
                         selected: selected == Some(index),
                         details_open: details == Some(row.id),
+                        face: match (details, narrow) {
+                            (None, _) => BlockRowFace::Full,
+                            (Some(_), false) => BlockRowFace::Untimed,
+                            (Some(_), true) => BlockRowFace::Short,
+                        },
                     },
                     row_height,
                     &weak,
@@ -376,13 +406,14 @@ impl TerminalPane {
         block: CommandBlock,
         metrics: Metrics,
         upward: bool,
+        narrow: bool,
         viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let id = block.id;
         let strings = self.locale.strings();
         let ux = crate::app::copy::terminal_pane_ux::terminal_pane_ux_for(self.locale);
-        let header = self.block_detail_actions_row(&block, metrics, upward, viewport, cx);
+        let header = self.block_detail_actions_row(&block, metrics, upward, narrow, viewport, cx);
         let command = if block.command.trim().is_empty() {
             SharedString::from(ux.block_command_missing)
         } else {
@@ -491,6 +522,7 @@ impl TerminalPane {
         block: &CommandBlock,
         metrics: Metrics,
         upward: bool,
+        narrow: bool,
         viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -501,11 +533,15 @@ impl TerminalPane {
         let mut row = div()
             .flex()
             .flex_none()
-            .flex_wrap()
+            .when(!narrow, |row| row.flex_wrap())
             .items_center()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::NARROW))
+            .gap(metrics.space(if narrow {
+                spacing::HAIRLINE
+            } else {
+                spacing::NARROW
+            }))
             .px(metrics.space(spacing::TIGHT))
             .py(metrics.space(spacing::NARROW))
             .border_b_1()
@@ -515,11 +551,22 @@ impl TerminalPane {
                 div()
                     .flex()
                     .items_center()
-                    .flex_none()
+                    .map(|status| {
+                        // A long time gives way to the actions.
+                        if narrow {
+                            status.min_w_0().overflow_hidden().whitespace_nowrap()
+                        } else {
+                            status.flex_none()
+                        }
+                    })
                     .mr_auto()
                     .gap(metrics.space(spacing::TIGHT))
                     .debug_selector(|| "terminal.block.detail.status".to_owned())
-                    .child(block_status(block.status, strings, metrics))
+                    .child(if narrow {
+                        block_status_short(block.status, metrics)
+                    } else {
+                        block_status(block.status, strings, metrics)
+                    })
                     .child(
                         div()
                             .text_size(metrics.caption_size())
@@ -528,6 +575,14 @@ impl TerminalPane {
                             .child(SharedString::from(duration_label(block.duration))),
                     ),
             );
+        // In a narrow panel the actions stay on one line as icons, named by tooltips.
+        let face = |icon: Icon, label: &'static str| {
+            if narrow {
+                components::icon_only_button(icon, metrics)
+            } else {
+                components::compact_button(label, components::Variant::Ghost, metrics)
+            }
+        };
         for (index, action) in self.detail_actions().into_iter().enumerate() {
             let selected = self.blocks_focused && self.blocks_part == BlocksPart::Detail(index);
             let ring = Self::detail_ring(selected);
@@ -552,19 +607,23 @@ impl TerminalPane {
                             rerun_reason.is_some(),
                         )
                     };
-                    components::compact_button_with_state(
-                        label,
-                        variant,
-                        if disabled {
-                            components::ControlState::Disabled
-                        } else {
-                            components::ControlState::Resting
-                        },
-                        metrics,
-                    )
+                    let state = if disabled {
+                        components::ControlState::Disabled
+                    } else {
+                        components::ControlState::Resting
+                    };
+                    if narrow {
+                        let icon = if edit { Icon::Pencil } else { Icon::Play };
+                        components::icon_only_button_with_state(icon, state, metrics)
+                    } else {
+                        components::compact_button_with_state(label, variant, state, metrics)
+                    }
                     .shadow(ring)
                     .id(selector)
                     .debug_selector(move || selector.to_owned())
+                    .when(narrow, |control| {
+                        control.tooltip(components::tooltip(label))
+                    })
                     .when(!disabled, |control| {
                         control.on_click(cx.listener(move |this, _, _, cx| {
                             this.run_detail_action(id, action, cx);
@@ -572,26 +631,32 @@ impl TerminalPane {
                     })
                     .into_any_element()
                 }
-                DetailAction::AskAi => {
-                    components::compact_button(ux.block_ask, components::Variant::Ghost, metrics)
-                        .shadow(ring)
-                        .id("terminal.block.detail.ask_ai")
-                        .tooltip(components::tooltip(
-                            crate::app::copy::ai_for(self.locale).terminal_ask_block,
-                        ))
-                        .debug_selector(|| "terminal.block.detail.ask_ai".to_owned())
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.run_detail_action(id, DetailAction::AskAi, cx);
-                        }))
-                        .into_any_element()
-                }
+                DetailAction::AskAi => face(Icon::Sparkle, ux.block_ask)
+                    .shadow(ring)
+                    .id("terminal.block.detail.ask_ai")
+                    .tooltip(components::tooltip(
+                        crate::app::copy::ai_for(self.locale).terminal_ask_block,
+                    ))
+                    .debug_selector(|| "terminal.block.detail.ask_ai".to_owned())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.run_detail_action(id, DetailAction::AskAi, cx);
+                    }))
+                    .into_any_element(),
                 DetailAction::Explain | DetailAction::Fix => {
-                    let (label, selector) = if action == DetailAction::Explain {
-                        (ux.block_explain_label, "terminal.block.detail.explain")
+                    let (label, icon, selector) = if action == DetailAction::Explain {
+                        (
+                            ux.block_explain_label,
+                            Icon::Info,
+                            "terminal.block.detail.explain",
+                        )
                     } else {
-                        (ux.block_fix_label, "terminal.block.detail.fix")
+                        (
+                            ux.block_fix_label,
+                            Icon::Settings,
+                            "terminal.block.detail.fix",
+                        )
                     };
-                    components::compact_button(label, components::Variant::Ghost, metrics)
+                    face(icon, label)
                         .shadow(ring)
                         .id(selector)
                         .debug_selector(move || selector.to_owned())
@@ -750,8 +815,8 @@ impl TerminalPane {
     /// The block list's own header: the five filters as directly selectable
     /// switches (R2).
     ///
-    /// The active one carries the accent edge, the tint and the heavier weight, so
-    /// the current condition is read off the header itself rather than remembered;
+    /// They are the tabs every other page has, so the current condition is read off the
+    /// header itself rather than remembered;
     /// the keyboard's filter is ringed while the panel holds the keyboard. A panel too
     /// narrow for the five on one line folds them into one drop-down (R5).
     fn block_header(
@@ -766,19 +831,18 @@ impl TerminalPane {
             .flex_none()
             .items_center()
             .gap(metrics.space(spacing::TIGHT))
+            .h(block_header_height(metrics))
             .debug_selector(|| "terminal.blocks.header".to_owned());
         if self.block_filters_folded.get() {
             header = header.child(self.block_filter_dropdown(metrics, strings, viewport, cx));
         } else {
+            let mut tabs = components::page_tabs(metrics);
             for (index, filter) in BLOCK_FILTERS.iter().enumerate() {
                 let filter = *filter;
                 let on = self.block_filter == filter;
                 let ringed = self.blocks_focused
                     && self.blocks_part == BlocksPart::Filters
                     && self.block_filter_cursor == index;
-                let on_bg = theme::swatch(shell_palette::ACCENT_TINT);
-                let on_border = theme::swatch(shell_palette::ACCENT);
-                let on_text = theme::swatch(shell_palette::ACCENT_ON_TINT);
                 let key = match filter {
                     BlockFilter::All => "all",
                     BlockFilter::Running => "running",
@@ -786,58 +850,17 @@ impl TerminalPane {
                     BlockFilter::Failed => "failed",
                     BlockFilter::ExitedZero => "zero",
                 };
-                header = header.child(
-                    div()
+                tabs = tabs.child(
+                    components::page_tab(filter_name(filter, strings), on, metrics)
                         .id(SharedString::from(format!("terminal.blocks.filter.{key}")))
                         .debug_selector(move || format!("terminal.blocks.filter.{key}"))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .min_h(metrics.hit_target())
-                        .px(metrics.scale(spacing::SNUG))
-                        .rounded(px(radius::MEDIUM))
-                        .border_1()
-                        .text_size(metrics.caption_size())
-                        .cursor_pointer()
-                        .when(on, |pill| {
-                            pill.bg(on_bg)
-                                .border_color(theme::faded(on_border, 0.40))
-                                .text_color(on_text)
-                                .font_weight(FontWeight::MEDIUM)
-                        })
-                        .when(!on, |pill| {
-                            pill.border_color(theme::clear())
-                                .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
-                                .hover(|style| {
-                                    style
-                                        .bg(theme::swatch(shell_palette::SURFACE_HOVER))
-                                        .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
-                                })
-                        })
-                        .when(ringed, |pill| {
-                            pill.shadow(vec![BoxShadow {
-                                color: theme::faded(theme::swatch(shell_palette::FOCUS_RING), 0.55)
-                                    .into(),
-                                offset: point(px(0.0), px(0.0)),
-                                blur_radius: px(0.0),
-                                spread_radius: px(SEARCH_FOCUS_HALO),
-                            }])
-                        })
-                        .child(
-                            div()
-                                .debug_selector(move || {
-                                    format!(
-                                        "terminal.blocks.filter.{key}.{}",
-                                        if on { "on" } else { "off" }
-                                    )
-                                })
-                                .child(filter_name(filter, strings)),
-                        )
+                        .when(ringed, |tab| tab.shadow(Self::detail_ring(true)))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.set_block_filter(filter, cx);
                         })),
                 );
             }
+            header = header.child(tabs);
         }
         let ux = crate::app::copy::terminal_pane_ux::terminal_pane_ux_for(self.locale);
         // The number is a result: with no search and no filter it would only be a total.
@@ -1055,80 +1078,37 @@ fn block_row_element(
         command,
         selected,
         details_open,
+        face,
     } = visible;
     let id = row.id;
-    let duration = duration_label(row.duration);
     let command = if command.is_empty() {
         strings.terminal_rerun_empty.to_owned()
     } else {
         command
     };
+    let command = components::line_text(command);
     let weak_row = weak.clone();
     let weak_details = weak.clone();
     let toggle = move |_event: &gpui::ClickEvent, _window: &mut Window, cx: &mut App| {
         let _ = weak_row.update(cx, |pane, cx| pane.toggle_block_details(id, cx));
     };
-    div()
+    let state = if selected || details_open {
+        components::ControlState::Selected
+    } else {
+        components::ControlState::Resting
+    };
+    block_row(state, *row, command, face, strings, metrics)
         .id(SharedString::from(format!(
             "terminal.block.row.{}",
             id.get()
         )))
-        .flex()
-        .items_center()
-        .gap(metrics.scale(spacing::TIGHT))
-        .w_full()
-        .min_w_0()
         .h(row_height)
-        .px(metrics.space(spacing::TIGHT))
-        .rounded(metrics.radius_medium())
-        .overflow_hidden()
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::swatch(shell_palette::SURFACE_HOVER)))
-        .when(selected || details_open, |row| {
-            row.bg(theme::swatch_over(
-                shell_palette::ACCENT_TINT,
-                shell_palette::CHROME,
-            ))
-        })
-        .border_1()
-        .border_color(if selected {
-            theme::swatch(shell_palette::FOCUS_RING)
-        } else {
-            theme::clear()
+        // The keyboard can be on another row than the one whose details are open.
+        .when(selected, |row| {
+            row.border_color(theme::swatch(shell_palette::FOCUS_RING))
         })
         .debug_selector(move || format!("terminal.block.{}", id.get()))
         .on_click(toggle)
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .min_w(metrics.scale(BLOCK_STATUS_WIDTH))
-                .child(block_status(row.status, strings, metrics)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(monospace_family())
-                .text_size(metrics.label_size())
-                .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
-                .child(SharedString::from(command)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                .map(|timing| {
-                    if row.status == BlockStatus::Running {
-                        timing.child(components::loading_indicator(metrics))
-                    } else {
-                        timing.child(SharedString::from(duration))
-                    }
-                }),
-        )
         .child(
             components::icon_only_button(
                 if details_open {
@@ -1161,44 +1141,89 @@ fn block_status_label(status: BlockStatus, strings: &crate::app::copy::Strings) 
     }
 }
 
-/// A command's status as a mark and its words, without a pill round them. The mark differs
-/// in shape as well as in colour, and a non-zero exit is also heavier.
+/// The height of the panel's header: the track its filters stand in.
+pub(super) fn block_header_height(metrics: Metrics) -> Pixels {
+    metrics.compact_control_height()
+        + metrics.space(spacing::HALF) * 2.0
+        + px(components::HAIRLINE_WIDTH * 2.0)
+}
+
+/// One command in a list of them: how it ended, its first line and what `face`
+/// has room for.
+///
+/// The panel over a terminal and the drawer's page both draw it, so a command looks the
+/// same in either. The caller adds the id, the height, the press and its own buttons.
+pub(in crate::app) fn block_row(
+    state: components::ControlState,
+    row: CommandBlockMeta,
+    command: gpui::StyledText,
+    face: BlockRowFace,
+    strings: &crate::app::copy::Strings,
+    metrics: Metrics,
+) -> gpui::Div {
+    components::compact_row_frame(state, false, metrics)
+        .overflow_hidden()
+        .cursor_pointer()
+        .child(if face == BlockRowFace::Short {
+            block_status_short(row.status, metrics)
+        } else {
+            block_status(row.status, strings, metrics).min_w(metrics.scale(BLOCK_STATUS_WIDTH))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(monospace_family())
+                .text_size(metrics.label_size())
+                .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
+                .debug_selector(|| "terminal.block.command".to_owned())
+                .child(command),
+        )
+        .when(face == BlockRowFace::Full, |line| {
+            line.child(
+                div()
+                    .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                    .map(|timing| {
+                        if row.status == BlockStatus::Running {
+                            timing.child(components::loading_indicator(metrics))
+                        } else {
+                            timing.child(SharedString::from(duration_label(row.duration)))
+                        }
+                    }),
+            )
+        })
+}
+
+/// A command's status as every list states one: a mark told apart by its shape, and its
+/// words. A non-zero exit is also heavier.
 pub(in crate::app) fn block_status(
     status: BlockStatus,
     strings: &crate::app::copy::Strings,
     metrics: Metrics,
 ) -> gpui::Div {
     let tone = block_tone(status);
-    let failed = tone == Tone::Danger;
-    let mark = match status {
-        BlockStatus::Running => Icon::Play,
-        BlockStatus::Exited(0) => Icon::Check,
-        BlockStatus::Exited(_) => Icon::Close,
-        BlockStatus::Unknown => Icon::Minimize,
+    components::status_words(block_status_label(status, strings), tone, metrics)
+        .when(tone == Tone::Danger, |words| {
+            words.font_weight(FontWeight::SEMIBOLD)
+        })
+}
+
+/// [`block_status`] without its words: the mark, and the exit code of a command that ended.
+/// The caller has the words in a tooltip or in the details beside it.
+pub(in crate::app) fn block_status_short(status: BlockStatus, metrics: Metrics) -> gpui::Div {
+    let tone = block_tone(status);
+    let code = match status {
+        BlockStatus::Exited(code) => code.to_string(),
+        BlockStatus::Running | BlockStatus::Unknown => String::new(),
     };
-    let ink = if failed || tone == Tone::Warning {
-        tone.text()
-    } else {
-        theme::swatch(shell_palette::TEXT_SECONDARY)
-    };
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(metrics.space(spacing::NARROW))
-        .text_size(metrics.caption_size())
-        .text_color(ink)
-        .when(failed, |words| words.font_weight(FontWeight::SEMIBOLD))
-        .child(crate::app::icons::icon(
-            mark,
-            metrics.small_icon_size(),
-            if status == BlockStatus::Exited(0) {
-                tone.text()
-            } else {
-                ink
-            },
-        ))
-        .child(SharedString::from(block_status_label(status, strings)))
+    components::status_words(code, tone, metrics)
+        .min_w(metrics.scale(BLOCK_STATUS_SHORT_WIDTH))
+        .when(tone == Tone::Danger, |words| {
+            words.font_weight(FontWeight::SEMIBOLD)
+        })
 }
 
 fn block_tone(status: BlockStatus) -> Tone {
@@ -1206,7 +1231,7 @@ fn block_tone(status: BlockStatus) -> Tone {
         BlockStatus::Exited(0) => Tone::Positive,
         BlockStatus::Exited(_) => Tone::Danger,
         BlockStatus::Unknown => Tone::Warning,
-        BlockStatus::Running => Tone::Neutral,
+        BlockStatus::Running => Tone::Accent,
     }
 }
 

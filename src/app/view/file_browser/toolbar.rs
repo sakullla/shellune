@@ -6,13 +6,14 @@
 //! [`BarFit`] to offer exactly what the row left out.
 use super::list::ROW_COMMANDS_MAX;
 use super::*;
+use crate::app::view::drawer::icon_tab;
 use gpui::Pixels;
 use std::cell::Cell;
 
 /// Room kept for the names of the two tools that share one dock column, before scaling.
-const DOCK_TABS_ROOM: f32 = 192.0;
+const DOCK_TABS_ROOM: f32 = 216.0;
 /// The same for a column too narrow to name them.
-const DOCK_ICONS_ROOM: f32 = 56.0;
+const DOCK_ICONS_ROOM: f32 = 84.0;
 /// Room kept for the labelled way back to the terminal, before scaling.
 const BACK_ROOM: f32 = 96.0;
 /// The most a column's source name takes of its path row.
@@ -87,6 +88,8 @@ pub(in crate::app::view) struct BarState {
     /// The commands of the keyboard's row, for this computer's column and the server's.
     row_focus: [[FocusHandle; ROW_COMMANDS_MAX]; 2],
     pub(in crate::app::view) fit: Cell<BarFit>,
+    /// The drawer is too low for the head of the columns: its sorting is in the "⋯" menu.
+    pub(in crate::app::view) head_folded: Cell<bool>,
     /// The column that last held the keyboard: in the dual layout the shared row acts on it.
     column: Cell<Option<(SessionId, FileSource)>>,
     /// The column whose control, menu or question has the keyboard, as of the last frame.
@@ -115,6 +118,7 @@ impl BarState {
             more_focus: cx.focus_handle(),
             row_focus: std::array::from_fn(|_| std::array::from_fn(|_| cx.focus_handle())),
             fit: Cell::default(),
+            head_folded: Cell::default(),
             column: Cell::default(),
             held: None,
             held_by: None,
@@ -486,22 +490,14 @@ impl ShelluneView {
         );
         let segment = |label: &'static str, icon: Icon, selected: bool| {
             if face == SwitchFace::Words {
-                components::segment(label, selected, metrics)
+                components::page_tab(label, selected, metrics)
             } else {
-                components::segment("", selected, metrics).child(icons::icon(
-                    icon,
-                    metrics.small_icon_size(),
-                    theme::swatch(if selected {
-                        palette::TEXT_PRIMARY
-                    } else {
-                        palette::TEXT_MUTED
-                    }),
-                ))
+                icon_tab(icon, "", selected, metrics)
             }
         };
         // With both columns on screen neither is chosen, and either one brings back a
         // single column.
-        let switch = components::segmented(metrics)
+        let switch = components::page_tabs(metrics)
             .child(
                 segment(
                     words.local_source,
@@ -780,7 +776,9 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .px(metrics.space(spacing::SNUG))
-            .py(metrics.space(spacing::HAIRLINE))
+            .when(!self.files_bar.head_folded.get(), |row| {
+                row.py(metrics.space(spacing::HAIRLINE))
+            })
             .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(move || header_id.to_string())
             .when(!unavailable, |row| {
@@ -835,6 +833,11 @@ impl ShelluneView {
             .min_w_0()
             .overflow_hidden()
             .gap(metrics.space(spacing::HALF))
+            // An address field: the path is what the list under it shows.
+            .h(metrics.hit_target())
+            .px(metrics.space(spacing::HAIRLINE))
+            .rounded(metrics.radius_medium())
+            .bg(theme::swatch(palette::SURFACE_SUNKEN))
             .debug_selector(move || path_id.to_string());
         let last = crumbs.len().saturating_sub(1);
         let folded = if crumbs.len() > CRUMBS_SHOWN_WHOLE {

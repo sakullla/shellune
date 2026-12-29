@@ -9,6 +9,7 @@ use gpui::{
 };
 use shellune_core::{HostId, ProtocolKind, SessionId, SplitAxis};
 
+use super::drawer::icon_tab;
 use super::{SessionSidePanel, ShelluneView};
 use crate::app::components::{self, Variant};
 use crate::app::copy;
@@ -16,7 +17,6 @@ use crate::app::copy::workbench_ux::workbench_ux_for;
 use crate::app::hosts::{HomeSection, QuickTarget, parse_quick_target};
 use crate::app::icons::{self, Icon};
 use crate::app::nav::Destination;
-use crate::app::terminal::SHELL_BAR_HEIGHT;
 use crate::app::theme::{self, Elevated as _, Tone, palette, spacing};
 use crate::app::workbench::{
     BottomDrawerTab, DockTool, RightDockLayout, RightDockState, SidebarPlace, WorkbenchLeftMode,
@@ -1361,31 +1361,15 @@ impl ShelluneView {
         let metrics = self.metrics();
         let named = self.dock_tabs_named(active);
 
-        let mut tabs = div()
-            .flex()
-            .when(named, |tabs| tabs.flex_1())
-            .when(!named, |tabs| tabs.flex_none())
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .min_w_0()
-            .overflow_hidden()
-            .debug_selector(|| "right_dock.tabs".to_owned());
+        let mut tabs = components::page_tabs(metrics);
         for &tool in &tools {
             let selected = tool == active;
             let (icon, label) = self.dock_tool_label(tool);
             let selector = format!("right_dock.tab.{}", tool.id());
             let button = if named {
-                components::icon_label_button_sized(
-                    icon,
-                    label,
-                    Variant::Ghost,
-                    components::ButtonSize::Compact,
-                    metrics,
-                )
-                .map(|button| components::marked_choice(button, selected, metrics))
-                .h(metrics.hit_target())
+                components::page_tab(label, selected, metrics)
             } else {
-                components::toggle_icon_button(icon, selected, metrics).flex_none()
+                icon_tab(icon, "", selected, metrics)
             };
             tabs = tabs.child(
                 button
@@ -1404,7 +1388,16 @@ impl ShelluneView {
                     })),
             );
         }
-        Some(tabs)
+        Some(
+            div()
+                .flex()
+                .when(named, |row| row.flex_1())
+                .when(!named, |row| row.flex_none())
+                .min_w_0()
+                .overflow_hidden()
+                .debug_selector(|| "right_dock.tabs".to_owned())
+                .child(tabs),
+        )
     }
 
     /// Whether two tools share the right dock and there is room for another arrangement
@@ -2034,18 +2027,8 @@ impl ShelluneView {
             .children(parts.pinned);
 
         Some(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
+            crate::app::terminal::session_bar_style(div(), metrics)
                 .justify_between()
-                .w_full()
-                .min_h(metrics.hit_target().max(metrics.scale(SHELL_BAR_HEIGHT)))
-                .px(metrics.space(spacing::TIGHT))
-                .gap(metrics.space(spacing::TIGHT))
-                .bg(theme::swatch(palette::CHROME))
-                .border_t_1()
-                .border_color(theme::swatch(palette::BORDER))
                 .debug_selector(|| "terminal.bar".to_owned())
                 .child(
                     div()

@@ -13,11 +13,11 @@ pub(super) use blocks::DrawerBlocks;
 pub(crate) use tools::DrawerMenu;
 pub(super) use tools::{
     DETAILS_SHARE, DrawerTools, RowTarget, drawer_details, drawer_page, drawer_row_height,
-    drawer_status_icon, drawer_toolbar,
+    drawer_status_icon, drawer_toolbar, icon_tab,
 };
 
 use super::ShelluneView;
-use crate::app::components::{self, Variant};
+use crate::app::components;
 use crate::app::copy;
 use crate::app::icons::Icon;
 use crate::app::nav::Destination;
@@ -33,12 +33,14 @@ const DRAWER_SCALE_UNIT: f32 = 1.0;
 const DRAWER_CHROME_RESERVE: f32 = 88.0;
 /// Preferred logical height while a port-forward rule is being written, still clamped so
 /// the terminal keeps at least [`BottomDrawerState::TERMINAL_MIN_HEIGHT`].
-const DRAWER_EDITOR_MIN_HEIGHT: f32 = 640.0;
+const DRAWER_EDITOR_MIN_HEIGHT: f32 = 520.0;
+/// A drawer lower than this leaves out of a port-forward form what can be done without.
+const DRAWER_EDITOR_SHORT_HEIGHT: f32 = 420.0;
 /// The same for a question about a tunnel, whose words and buttons are not to be cut.
 const DRAWER_QUESTION_MIN_HEIGHT: f32 = 400.0;
 /// The same for the forms and questions of the Files page.
 const DRAWER_FILES_FORM_MIN_HEIGHT: f32 = 462.0;
-/// What the terminal keeps while a form of the file view is open under it.
+/// What the terminal keeps while a form or a question is open under it.
 const DRAWER_FORM_TERMINAL_MIN_HEIGHT: f32 = 44.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -47,7 +49,23 @@ pub(super) struct BottomDrawerDrag {
     pub origin_height: f32,
 }
 
+/// The height of the row of tabs, one for every page: what the Files page's switch takes.
+pub(super) fn drawer_header_height(metrics: theme::Metrics) -> Pixels {
+    metrics.compact_control_height()
+        + metrics.space(spacing::HALF) * 2.0
+        + metrics.space(spacing::HAIRLINE) * 2.0
+        + px(DRAWER_HANDLE_LINE) * 3.0
+}
+
 impl ShelluneView {
+    /// What a page of the drawer has under the tabs.
+    pub(super) fn drawer_body_height(&self, window: &Window) -> Pixels {
+        let metrics = self.metrics();
+        self.bottom_drawer_rendered_height(window)
+            - metrics.scale(BottomDrawerState::HANDLE_HEIGHT)
+            - drawer_header_height(metrics)
+    }
+
     /// Whether the collapsible bottom drawer is currently visible on screen.
     ///
     /// Mounted at workspace level across Home, Settings, full-screen tools, and
@@ -236,9 +254,9 @@ impl ShelluneView {
             }
             _ => 0.0,
         };
-        // A form of the file view says what it is about to do. In a short window the
-        // terminal lends it some lines until the form is answered.
-        let terminal = if floor == DRAWER_FILES_FORM_MIN_HEIGHT {
+        // A form says what it is about to do. In a short window the terminal lends it
+        // some lines until the form is answered.
+        let terminal = if floor > 0.0 {
             DRAWER_FORM_TERMINAL_MIN_HEIGHT
         } else {
             BottomDrawerState::TERMINAL_MIN_HEIGHT
@@ -266,11 +284,16 @@ impl ShelluneView {
             return None;
         }
         let active_tab = self.bottom_drawer.tab;
+        self.forward_rules
+            .form_short
+            .set(drawer_height < self.metrics().scale(DRAWER_EDITOR_SHORT_HEIGHT));
 
         let body: gpui::AnyElement = match active_tab {
             BottomDrawerTab::Transfers => self.bottom_drawer_transfers_body(cx).into_any_element(),
             BottomDrawerTab::Forwards => self.bottom_drawer_forwards_body(cx).into_any_element(),
-            BottomDrawerTab::Blocks => self.bottom_drawer_blocks_body(cx).into_any_element(),
+            BottomDrawerTab::Blocks => self
+                .bottom_drawer_blocks_body(window, cx)
+                .into_any_element(),
             BottomDrawerTab::History => self
                 .bottom_drawer_history_body(window, cx)
                 .into_any_element(),
@@ -445,33 +468,27 @@ impl ShelluneView {
             tabs_meta.push((BottomDrawerTab::Files, Icon::Folder, wb.drawer_tab_files, 0));
         }
 
-        // A named page needs no icon beside its name; a page left with its icon alone is
-        // told by it and by its tooltip.
-        let mut tab_strip = div()
-            .flex()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden();
-
         // The Files page puts its commands in this same row. When the names of the pages
         // would not leave room for them, the other pages keep only their icons, so the
         // header stays one row whichever page is open.
         let icon_room = metrics.hit_target() + metrics.space(spacing::HAIRLINE);
-        let gap = metrics.space(spacing::HAIRLINE);
+        let gap = metrics.space(spacing::HALF);
+        // A page left with its icon alone: a segment without a name.
+        let icon_width =
+            components::segment_reserved_width("", metrics) + metrics.small_icon_size();
         let named = |label: &str, badge: usize| {
             let text = if badge > 0 {
                 format!("{label} ({badge})")
             } else {
                 label.to_owned()
             };
-            components::compact_label_reserved_width(&text, metrics) + gap
+            components::segment_reserved_width(&text, metrics) + gap
         };
+        // The two icons at the end, the row's own insets and the track of the tabs.
         let frame = icon_room * 2.0
-            + metrics.space(spacing::TIGHT) * 2.0
-            + metrics.space(spacing::HALF) * 2.0
-            + gap * 2.0;
+            + metrics.space(spacing::TIGHT) * 3.0
+            + metrics.space(spacing::HALF) * 3.0
+            + px(components::HAIRLINE_WIDTH) * 3.0;
         let width = self.bottom_drawer_width() - frame;
         let all_named = tabs_meta.iter().fold(px(0.0), |sum, (_, _, label, badge)| {
             sum + named(label, *badge)
@@ -485,62 +502,43 @@ impl ShelluneView {
                 sum + if icons_only && *tab != active {
                     if *badge > 0 {
                         // Its icon stays beside the number.
-                        super::file_browser::toolbar::compact_button_room(
-                            &badge.to_string(),
-                            metrics,
-                        ) + gap
+                        components::segment_reserved_width(&badge.to_string(), metrics)
+                            + metrics.small_icon_size()
+                            + metrics.space(spacing::HAIRLINE)
+                            + gap
                     } else {
-                        icon_room
+                        icon_width + gap
                     }
                 } else {
                     named(label, *badge)
                 }
             });
 
+        // A named page needs no icon beside its name; a page left with its icon alone is
+        // told by it and by its tooltip.
+        let mut tabs = components::page_tabs(metrics).debug_selector(|| "drawer.tabs".to_owned());
         for (tab, icon, label, badge) in tabs_meta {
             let selected = tab == active;
-            if icons_only && !selected {
-                let selector = format!("drawer.tab.{}", tab.id());
-                let button = if badge > 0 {
-                    components::icon_label_button_sized(
-                        icon,
-                        SharedString::from(badge.to_string()),
-                        Variant::Ghost,
-                        components::ButtonSize::Compact,
-                        metrics,
-                    )
-                } else {
-                    components::icon_only_button(icon, metrics).w(metrics.hit_target())
-                };
-                tab_strip = tab_strip.child(
-                    button
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(move || selector.clone())
-                        .flex_none()
-                        .h(metrics.hit_target())
-                        .tooltip(components::tooltip(label))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_bottom_drawer_tab(tab, cx);
-                        })),
-                );
-                continue;
-            }
-            let text = if badge > 0 {
-                format!("{label} ({badge})")
-            } else {
-                label.to_owned()
+            let bare = icons_only && !selected;
+            let text = match (bare, badge) {
+                (true, 0) => String::new(),
+                (true, _) => badge.to_string(),
+                (false, 0) => label.to_owned(),
+                (false, _) => format!("{label} ({badge})"),
             };
             let selector = format!("drawer.tab.{}", tab.id());
-            tab_strip = tab_strip.child(
-                components::compact_button(text, Variant::Ghost, metrics)
-                    .map(|button| components::marked_choice(button, selected, metrics))
-                    .flex_none()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .h(metrics.hit_target())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_bottom_drawer_tab(tab, cx);
-                    })),
+            tabs = tabs.child(
+                if bare {
+                    icon_tab(icon, text, selected, metrics)
+                } else {
+                    components::page_tab(text, selected, metrics)
+                }
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .when(bare, |tab| tab.tooltip(components::tooltip(label)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_bottom_drawer_tab(tab, cx);
+                })),
             );
         }
 
@@ -564,18 +562,20 @@ impl ShelluneView {
             .items_center()
             .justify_between()
             .w_full()
-            // One height for every page: what the Files page's switch takes, so the row
-            // does not move when that page is opened.
-            .h(metrics.compact_control_height()
-                + metrics.space(spacing::HALF) * 2.0
-                + metrics.space(spacing::HAIRLINE) * 2.0
-                + px(DRAWER_HANDLE_LINE) * 3.0)
+            .h(drawer_header_height(metrics))
             .px(metrics.space(spacing::TIGHT))
             .bg(theme::swatch(palette::CHROME))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "bottom_drawer.header".to_owned())
-            .child(tab_strip)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(tabs),
+            )
             .child(
                 div()
                     .flex()
@@ -710,7 +710,10 @@ impl ShelluneView {
                 )
             });
 
-        let live_list = self.forward_list_active();
+        // A list and a form scroll inside themselves, so what stands around their rows
+        // stays in view.
+        let live_list = self.forward_list_active()
+            || (self.forwards.editor().is_some() && self.forward_host_picker.is_none());
         let body = self.forward_rows(
             div()
                 .flex()

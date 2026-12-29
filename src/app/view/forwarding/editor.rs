@@ -1,6 +1,37 @@
 use super::*;
 
 impl ShelluneView {
+    /// Brings the row of the field the keyboard has just moved to into view.
+    fn follow_forward_field(
+        &self,
+        cx: &App,
+    ) -> impl Fn(Vec<gpui::Bounds<gpui::Pixels>>, &mut Window, &mut App) + 'static {
+        let handle = |field: &Entity<TextField>| field.read(cx).focus_handle().clone();
+        // In a low drawer the heading is the first of the rows.
+        let first = usize::from(self.forward_rules.form_short.get());
+        let fields = [
+            (1, handle(&self.forward_label)),
+            (2, handle(&self.forward_listen_host)),
+            (2, handle(&self.forward_listen_port)),
+            (2, handle(&self.forward_target_host)),
+            (2, handle(&self.forward_target_port)),
+        ];
+        let scroll = self.forward_rules.form_scroll.clone();
+        let last = self.forward_rules.form_row.clone();
+        move |_, window, _| {
+            let row = fields
+                .iter()
+                .find(|(_, field)| field.is_focused(window))
+                .map(|(row, _)| *row + first);
+            if last.replace(row) != row
+                && let Some(row) = row
+            {
+                scroll.scroll_to_item(row);
+                window.on_next_frame(|window, _| window.refresh());
+            }
+        }
+    }
+
     pub(super) fn forward_form(&self, editor: &ForwardEditor, cx: &mut Context<Self>) -> gpui::Div {
         let metrics = self.metrics();
         let strings = self.strings();
@@ -44,6 +75,25 @@ impl ShelluneView {
             ForwardKind::Remote => (ux.fwd_listen_remote, ux.fwd_target_local),
             _ => (ux.fwd_listen_local, ux.fwd_target_remote),
         };
+        // The rows give way to the answers under them: in a low drawer they scroll with
+        // the heading, without the sentence about the type, and the answers stay in view.
+        let short = self.forward_rules.form_short.get();
+        let (gap, inset) = if short {
+            (
+                metrics.space(spacing::NARROW),
+                metrics.space(spacing::TIGHT),
+            )
+        } else {
+            (
+                metrics.roomy(spacing::TIGHT, spacing::BASE),
+                metrics.roomy(spacing::SNUG, spacing::BASE),
+            )
+        };
+        let label_gap = if short {
+            metrics.space(spacing::HALF)
+        } else {
+            metrics.roomy(spacing::NARROW, spacing::TIGHT)
+        };
         let field_label = |text: &'static str| components::form_label(text, metrics);
         let pair = |label: &'static str,
                     address: gpui::Entity<crate::app::text_field::TextField>,
@@ -52,7 +102,7 @@ impl ShelluneView {
             div()
                 .flex()
                 .flex_col()
-                .gap(metrics.roomy(spacing::NARROW, spacing::TIGHT))
+                .gap(label_gap)
                 .debug_selector(move || selector.to_owned())
                 .child(field_label(label))
                 .child(
@@ -76,23 +126,40 @@ impl ShelluneView {
                 )
         };
 
-        let mut form = components::inline_form(Tone::Accent, metrics)
-            .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
-            .p(metrics.roomy(spacing::SNUG, spacing::BASE))
-            .debug_selector(|| "forwards.form".to_owned())
-            .child(components::form_heading(
-                if editor.id.is_some() {
-                    ux.fwd_edit
-                } else {
-                    ux.fwd_new
-                },
-                metrics,
-            ))
+        let heading = components::form_heading(
+            if editor.id.is_some() {
+                ux.fwd_edit
+            } else {
+                ux.fwd_new
+            },
+            metrics,
+        )
+        .flex_none()
+        .when(short, |heading| heading.min_h(px(0.0)));
+        let (above, scrolled) = if short {
+            (None, Some(heading))
+        } else {
+            (Some(heading), None)
+        };
+        let scroll = self.forward_rules.form_scroll.clone();
+        let mut rows = div()
+            .id("forwards.form.rows")
+            .debug_selector(|| "forwards.form.rows".to_owned())
+            .flex()
+            .flex_col()
+            .flex_shrink()
+            .min_h_0()
+            .gap(gap)
+            .px(inset)
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .children(scrolled)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(metrics.roomy(spacing::NARROW, spacing::TIGHT))
+                    .flex_none()
+                    .gap(label_gap)
                     .child(field_label(ux.fwd_type))
                     .child(
                         div()
@@ -124,22 +191,25 @@ impl ShelluneView {
                                 ))
                             }),
                     )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(hint),
-                    ),
+                    .when(!short, |kind| {
+                        kind.child(
+                            div()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .child(hint),
+                        )
+                    }),
             )
             .child(
                 components::form_row(metrics)
+                    .flex_none()
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN))
-                            .gap(metrics.roomy(spacing::NARROW, spacing::TIGHT))
+                            .gap(label_gap)
                             .child(field_label(ux.fwd_through))
                             .child(host_control),
                     )
@@ -149,7 +219,7 @@ impl ShelluneView {
                             .flex_col()
                             .flex_1()
                             .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN))
-                            .gap(metrics.roomy(spacing::NARROW, spacing::TIGHT))
+                            .gap(label_gap)
                             .debug_selector(|| "forwards.label".to_owned())
                             .child(field_label(ux.fwd_label))
                             .child(self.forward_label.clone()),
@@ -172,66 +242,98 @@ impl ShelluneView {
             )
             .flex_1()
             .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN));
-            form = form.child(
+            rows = rows.child(
                 components::form_row(metrics)
+                    .flex_none()
                     .child(listen_field)
                     .child(target_field),
             );
         } else {
-            form = form.child(listen_field);
+            rows = rows.child(div().flex().flex_none().child(listen_field));
         }
-        if let Some(error) = &editor.error {
-            form = form.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "forwards.error".to_owned())
-                    .text_size(metrics.label_size())
-                    .text_color(Tone::Danger.text())
-                    .child(SharedString::from(error.clone())),
-            );
-        } else {
-            form = form.child(self.forward_preview(editor, cx));
+        let error = editor.error.as_ref().map(|error| {
+            components::banner(Tone::Danger, metrics)
+                .flex_none()
+                .debug_selector(|| "forwards.error".to_owned())
+                .when(short, |banner| banner.py(metrics.space(spacing::NARROW)))
+                .text_size(metrics.label_size())
+                .text_color(Tone::Danger.text())
+                .child(SharedString::from(error.clone()))
+        });
+        // In a low drawer what is wrong stays over the answers, whatever row is in view.
+        let (pinned, error) = if short { (error, None) } else { (None, error) };
+        if let Some(error) = error {
+            rows = rows.child(error);
+        } else if pinned.is_none() {
+            rows = rows.child(self.forward_preview(editor, cx));
         }
-        form.child(
-            div()
-                .flex()
-                .justify_end()
-                .flex_wrap()
-                .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
-                .child(
-                    self.text_button(
-                        SharedString::from("forwards.form.close"),
-                        ux.fwd_cancel,
-                        Variant::Ghost,
-                        cx,
-                        |view, cx| {
-                            view.forwards.close_editor();
-                            cx.notify();
-                        },
+        components::inline_form(Tone::Accent, metrics)
+            .flex_shrink()
+            .min_h_0()
+            .gap(gap)
+            .p(inset)
+            .debug_selector(|| "forwards.form".to_owned())
+            .children(above)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink()
+                    .min_h_0()
+                    // As wide as the form with its padding, so the scrollbar stands beside
+                    // the rows and a field's glow is not cut.
+                    .mx(-inset)
+                    .on_children_prepainted(self.follow_forward_field(cx))
+                    .child(rows)
+                    .child(crate::app::scrollbar::bar(
+                        "forwards.form.scrollbar",
+                        scroll,
+                    )),
+            )
+            .children(pinned)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .flex_wrap()
+                    .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
+                    .child(
+                        self.text_button(
+                            SharedString::from("forwards.form.close"),
+                            ux.fwd_cancel,
+                            Variant::Ghost,
+                            cx,
+                            |view, cx| {
+                                view.forwards.close_editor();
+                                cx.notify();
+                            },
+                        )
+                        .h(metrics.control_height()),
                     )
-                    .h(metrics.control_height()),
-                )
-                .child(
-                    self.text_button(
-                        SharedString::from("forwards.save"),
-                        strings.forward_save,
-                        Variant::Ghost,
-                        cx,
-                        |view, cx| view.save_forward(cx),
+                    .child(
+                        self.text_button(
+                            SharedString::from("forwards.save"),
+                            strings.forward_save,
+                            Variant::Ghost,
+                            cx,
+                            |view, cx| view.save_forward(cx),
+                        )
+                        .h(metrics.control_height()),
                     )
-                    .h(metrics.control_height()),
-                )
-                .child(
-                    self.icon_text_button(
-                        SharedString::from("forwards.save_start"),
-                        Icon::Play,
-                        ux.fwd_save_and_start,
-                        Variant::Primary,
-                        cx,
-                        |view, cx| view.save_and_start_forward(cx),
-                    )
-                    .h(metrics.control_height()),
-                ),
-        )
+                    .child(
+                        self.icon_text_button(
+                            SharedString::from("forwards.save_start"),
+                            Icon::Play,
+                            ux.fwd_save_and_start,
+                            Variant::Primary,
+                            cx,
+                            |view, cx| view.save_and_start_forward(cx),
+                        )
+                        .h(metrics.control_height()),
+                    ),
+            )
     }
 }
 
@@ -322,6 +424,15 @@ impl ShelluneView {
             field.update(cx, |field, cx| {
                 field.set_invalid(issue == Some(control), cx)
             });
+        }
+        // The row to put right comes into view. The addresses are the fourth row under the
+        // heading of a low drawer; elsewhere that is the message right under them.
+        if let Some(issue) = issue {
+            let row = match issue {
+                Issue::Host => 1 + usize::from(self.forward_rules.form_short.get()),
+                _ => 3,
+            };
+            self.forward_rules.form_scroll.scroll_to_item(row);
         }
     }
 
