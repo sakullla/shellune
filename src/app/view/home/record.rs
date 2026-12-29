@@ -7,12 +7,24 @@ const ROW_LINE_HEIGHT: f32 = 1.3;
 /// The most of a row's second line that the group or tag a search found may take.
 const FOUND_BY_SHARE: f32 = 0.6;
 
-/// The most of a row's first line that its warnings may take beside the name.
-const WARNING_SHARE: f32 = 0.75;
+/// How much sooner than the name a warning's words give up their room. The name is what
+/// tells one host from the next, so it is cut only once the warning is down to its mark.
+const WARNING_SHRINK: f32 = 1000.0;
+
+/// The height of a row's two lines of text.
+fn row_text_height(metrics: Metrics) -> Pixels {
+    (metrics.body_size() + metrics.caption_size()) * ROW_LINE_HEIGHT + row_line_gap(metrics)
+}
+
+/// The space between the two lines. They sit closer to each other than to the next record's.
+fn row_line_gap(metrics: Metrics) -> Pixels {
+    metrics.roomy(spacing::HALF, spacing::HAIRLINE)
+}
 
 /// The two lines of a row: the name and the address with what is said beside each, both
 /// ending in an ellipsis where the row is too narrow.
 fn row_text(
+    name_selector: String,
     title: SharedString,
     subtitle: SharedString,
     beside_title: Vec<AnyElement>,
@@ -25,9 +37,8 @@ fn row_text(
         .flex_col()
         .flex_1()
         .min_w(metrics.scale(ROW_TEXT_MIN_WIDTH))
-        // The two lines of one record sit closer to each other than to the next record's.
         .line_height(gpui::relative(ROW_LINE_HEIGHT))
-        .gap(metrics.roomy(spacing::HALF, spacing::HAIRLINE))
+        .gap(row_line_gap(metrics))
         .child(
             div()
                 .flex()
@@ -36,6 +47,7 @@ fn row_text(
                 .min_w_0()
                 .child(
                     div()
+                        .debug_selector(move || name_selector)
                         .min_w_0()
                         .truncate()
                         .text_size(metrics.body_size())
@@ -182,9 +194,13 @@ fn row_command(
         })
 }
 
-/// The end of a row: when the record was last reached with the star of a favourite and, in
-/// the same place while the row has the pointer or the keyboard, its commands. The row's
-/// tooltip keeps the time. The end has one width in every row, so nothing else moves.
+/// The end of a row: when the record was last reached with the star of a favourite and,
+/// over the same place while the row has the pointer or the keyboard, its commands. The
+/// row's tooltip keeps the time.
+///
+/// The end is as wide as what it says, so a row with nothing to say there leaves the room
+/// to its name and address. The row under the keyboard keeps the room its commands need;
+/// under the pointer they lie over the end of the text, whose start never moves.
 ///
 /// While records are being picked the row offers its checkbox alone, and only the
 /// keyboard's row keeps its commands.
@@ -195,13 +211,11 @@ fn row_end(
     prefix: &'static str,
     weak: &WeakEntity<ShelluneView>,
     metrics: Metrics,
-) -> Stateful<Div> {
+) -> Div {
     let number = host.number;
     let gap = metrics.space(spacing::HALF);
     let hit = metrics.hit_target();
-    let width = (hit * 3.0 + gap * 2.0).max(
-        metrics.scale(ROW_TIME_WIDTH) + metrics.space(spacing::NARROW) + metrics.small_icon_size(),
-    );
+    let width = hit * 3.0 + gap * 2.0;
     let attention = components::Attention {
         selected: false,
         cursor: host.cursor || host.enter,
@@ -209,8 +223,6 @@ fn row_end(
     };
     let offered = !host.selecting || host.cursor || host.menu_open;
     let facts = div()
-        .absolute()
-        .inset_0()
         .flex()
         .items_center()
         .justify_end()
@@ -222,8 +234,7 @@ fn row_end(
         .children(host.last.clone().map(|last| {
             div()
                 .debug_selector(move || format!("{prefix}.last.{number}"))
-                .min_w_0()
-                .truncate()
+                .whitespace_nowrap()
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_MUTED))
                 .child(components::line_text(last))
@@ -237,41 +248,67 @@ fn row_end(
             )
         });
     let end = div()
-        .id(SharedString::from(format!("{prefix}.commands.{number}")))
         .relative()
         .flex()
         .flex_none()
         .items_center()
         .justify_end()
-        .w(width)
         .h(hit)
+        .when(offered && attention.holds(), |end| end.min_w(width))
         .child(facts);
     if !offered {
         return end;
     }
     let command = |action| row_command(host, action, prefix, weak, metrics);
+    let lead = metrics.space(spacing::TIGHT);
+    let height = hit.max(row_text_height(metrics));
+    // The row's own fill under the pointer, so the text ends where the commands begin.
+    let fill = if host.selected {
+        palette::ACCENT_TINT
+    } else {
+        palette::SURFACE_HOVER
+    };
     let commands = div()
         .flex()
         .items_center()
         .gap(gap)
+        .h(height)
+        .when(!attention.holds(), |commands| {
+            commands
+                .pl(lead)
+                .bg(theme::swatch_over(fill, palette::CARD))
+        })
         .child(command(RowAction::Favorite))
         .child(command(RowAction::Edit))
         .child(command(RowAction::More));
-    end.on_click(|_, _, cx| cx.stop_propagation())
-        .child(components::RevealedActions::new(
-            format!("{prefix}.actions.{number}"),
-            components::ROW_GROUP,
-            attention,
-            commands,
-        ))
+    end.child(
+        div()
+            .id(SharedString::from(format!("{prefix}.commands.{number}")))
+            .absolute()
+            .right_0()
+            .top((hit - height) / 2.0)
+            .w(width + lead)
+            .h(height)
+            .flex()
+            .justify_end()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(components::RevealedActions::new(
+                format!("{prefix}.actions.{number}"),
+                components::ROW_GROUP,
+                attention,
+                commands,
+            )),
+    )
 }
 
-/// What pointing at a row says: who it is in full, when it was reached, whether it will ask
-/// for a password, and what a press does.
+/// What pointing at a row says: who it is in full, when it was reached, which credential is
+/// missing, whether it will ask for a password, and what a press does.
 fn row_tooltip(host: &SnapshotRow) -> String {
     let labels = copy::redesign_ux::redesign_ux_for(copy::Locale::current());
     let mut lines = vec![host.name.to_string(), host.target.to_string()];
     lines.extend(host.last_exact.as_ref().map(ToString::to_string));
+    // Under the pointer the commands may lie over the warning's mark, so the row says it too.
+    lines.extend(authentication_problem(host));
     if host.ask_on_connect {
         lines.push(labels.host_ask_when_connecting.to_owned());
     }
@@ -367,7 +404,7 @@ pub(super) fn saved_record(
     let beside = [
         open_mark(host, prefix, metrics, ux),
         protocol_mark(host, prefix, query, metrics).map(IntoElement::into_any_element),
-        authentication_warnings(host, prefix, metrics).map(IntoElement::into_any_element),
+        authentication_warning(host, prefix, metrics).map(IntoElement::into_any_element),
     ]
     .into_iter()
     .flatten()
@@ -406,6 +443,7 @@ pub(super) fn saved_record(
         },
     );
     let text = row_text(
+        format!("{prefix}.name.{number}"),
         host.name.clone(),
         host.target.clone(),
         beside,
@@ -451,43 +489,66 @@ fn protocol_mark(
     })
 }
 
-fn authentication_warnings(
+/// Which credential of the record is missing and what to do about it.
+fn authentication_problem(record: &SnapshotRow) -> Option<String> {
+    let said: Vec<String> = [&record.key_missing, &record.vault_missing]
+        .into_iter()
+        .flatten()
+        .map(|(label, tip)| format!("{label}\n{tip}"))
+        .collect();
+    (!said.is_empty()).then(|| said.join("\n"))
+}
+
+/// The warning beside the name of a record whose key or password is missing: a mark, and
+/// two words where the whole of them fits. The name keeps its room first; the tooltip says
+/// which credential it is.
+fn authentication_warning(
     record: &SnapshotRow,
     prefix: &'static str,
     metrics: Metrics,
-) -> Option<Div> {
-    if record.key_missing.is_none() && record.vault_missing.is_none() {
-        return None;
-    }
-    // The name gives way first: a broken reference is what changes a press.
-    let mut badges = div()
+) -> Option<Stateful<Div>> {
+    let problem = authentication_problem(record)?;
+    let number = record.number;
+    let id = format!("{prefix}.warning.{number}");
+    let icon = metrics.small_icon_size();
+    let line = (metrics.caption_size() * ROW_LINE_HEIGHT).max(icon);
+    let words = copy::import_for(copy::Locale::current()).credential_missing;
+    let mut warning = div()
+        .id(SharedString::from(id.clone()))
+        .debug_selector(move || id)
+        // One line high: words that do not fit whole wrap under the mark and are clipped,
+        // so they are never cut in the middle.
         .flex()
-        .flex_none()
-        .max_w(gpui::relative(WARNING_SHARE))
-        .items_center()
-        .gap(metrics.space(spacing::HALF));
-    for (kind, issue) in [
-        ("key-missing", &record.key_missing),
-        ("vault-missing", &record.vault_missing),
-    ] {
-        let Some((label, tip)) = issue else {
-            continue;
-        };
-        let id = format!("{prefix}.{kind}.{}", record.number);
-        let badge = div()
-            .id(SharedString::from(id.clone()))
-            .debug_selector(move || id.clone())
-            .min_w_0()
-            .flex_shrink()
-            .tooltip(components::tooltip(tip.clone()))
-            .child(components::chip_within(
-                label.clone(),
-                Tone::Warning,
-                metrics,
-            ));
-        badges = badges.child(badge);
-    }
-    Some(badges)
+        .flex_wrap()
+        .content_start()
+        .gap_x(metrics.space(spacing::HALF))
+        .h(line)
+        .min_w(icon)
+        .overflow_hidden()
+        .tooltip(components::tooltip(problem))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(line)
+                .child(icons::icon(Icon::AlertTriangle, icon, Tone::Warning.text())),
+        )
+        .child(
+            div()
+                .debug_selector(move || format!("{prefix}.warning.words.{number}"))
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(line)
+                .whitespace_nowrap()
+                .text_size(metrics.caption_size())
+                .font_weight(metrics.medium_weight())
+                .text_color(Tone::Warning.text())
+                .child(components::line_text(words)),
+        );
+    warning.style().flex_shrink = Some(WARNING_SHRINK);
+    Some(warning)
 }
 
 /// The keycap a row shows while Enter in the search opens it, named by its tooltip.

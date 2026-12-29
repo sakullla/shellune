@@ -502,6 +502,9 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
         hosts[2]
             .set_tags(["Billing"])
             .expect("a tag the host accepts");
+        for host in &mut hosts[8..] {
+            host.set_identity_file(Some("/nowhere/shellune-missing-key"));
+        }
         seed(&dir.store(), hosts);
         let store = shellune_storage::PreferencesStore::at(dir.path());
         let kept = shellune_storage::Preferences {
@@ -540,6 +543,12 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
     assert_eq!(first.top(), second.top(), "hosts stand side by side");
     assert!(cx.debug_bounds("hosts.actions.0.hidden").is_some());
     assert!(cx.debug_bounds("header.count").is_none(), "nothing narrows");
+    // Under the pointer the commands lie over the end of the text, which stays in place.
+    let name = bounds_of(cx, "hosts.name.0");
+    hover(cx, "hosts.row.0");
+    assert_eq!(bounds_of(cx, "hosts.name.0"), name);
+    assert_inside_bounds(bounds_of(cx, "hosts.more.0"), first, "the commands");
+    hover(cx, "header.title");
 
     // The title stands at one place on the list and in the vault.
     let title = bounds_of(cx, "header.title").origin;
@@ -570,5 +579,58 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
             }
             assert!(cx.debug_bounds("header.count").is_some(), "{phrase}");
         }
+    }
+
+    // Hosts that came without their key say so with a mark, and are still told apart by
+    // their names: eight characters of one fit beside the mark in the narrowest columns.
+    cx.update(|_, app| view.update(app, |view, cx| view.search_hosts("", cx)));
+    cx.run_until_parked();
+    let ids: Vec<HostId> = cx.update(|_, app| {
+        let rows = view.read(app).connectable_host_rows();
+        rows.into_iter().map(|(_, id)| id).collect()
+    });
+    for (window, zoom, locale) in [
+        ((1120.0, 720.0), theme::Zoom::Comfortable, Locale::English),
+        ((1000.0, 720.0), theme::Zoom::Regular, Locale::English),
+        ((720.0, 480.0), theme::Zoom::Regular, Locale::Chinese),
+    ] {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.set_zoom_for_test(zoom, cx);
+                view.set_capture_locale(locale, cx);
+            });
+        });
+        cx.simulate_resize(size(px(window.0), px(window.1)));
+        redraw(cx);
+        // The keyboard goes to the tenth host, which a small window has to scroll to.
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                window.focus(&view.destination_focus(Destination::Hosts).clone());
+                view.point_at_host(ids[8], cx);
+            });
+        });
+        press_key(cx, "right");
+        redraw(cx);
+        let mut warned = Vec::new();
+        for row in 0..12 {
+            let part = |cx: &mut VisualTestContext, name: &str| {
+                let selector = format!("hosts.{name}.{row}");
+                cx.debug_bounds(Box::leak(selector.into_boxed_str()))
+            };
+            let (Some(card), Some(mark)) = (part(cx, "row"), part(cx, "warning")) else {
+                continue;
+            };
+            warned.push(row);
+            let label = format!("{window:?} {locale:?} row {row}");
+            let name = part(cx, "name").expect("a name");
+            let body = cx.update(|_, _| theme::metrics().body_size());
+            // A letter of the interface font is a little over half as wide as it is high.
+            assert!(name.size.width >= body * 0.6 * 8.0, "{label}: {name:?}");
+            assert!(mark.size.width >= px(12.0), "{label}: {mark:?}");
+            assert!(mark.left() >= name.right(), "{label}");
+            assert_inside_bounds(mark, card, &label);
+        }
+        assert!(warned.contains(&9), "{window:?}: {warned:?}");
+        assert!(warned.iter().all(|row| *row >= 8), "{window:?}: {warned:?}");
     }
 }

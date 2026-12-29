@@ -74,10 +74,6 @@ pub(super) const SHORT_HEIGHT: f32 = 320.0;
 /// it is a drag that ended where it began, and nobody asked to connect.
 const PRESS_SLIP: f32 = 6.0;
 
-/// The width of a row's last-connected time, before zoom: room for the longest
-/// relative time ("59 min ago", "29 days ago") in either language.
-const ROW_TIME_WIDTH: f32 = 72.0;
-
 /// The least room a row keeps for its name and address before its tools give way.
 const ROW_TEXT_MIN_WIDTH: f32 = 96.0;
 
