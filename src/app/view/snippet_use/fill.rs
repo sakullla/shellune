@@ -560,7 +560,7 @@ impl ShelluneView {
             &format!("{}-enter", platform.keystroke_modifier()),
             platform,
         );
-        let confirm = components::compact_button_with_state(
+        let confirm = components::dialog_button_with_state(
             action,
             Variant::Primary,
             state(available),
@@ -580,9 +580,9 @@ impl ShelluneView {
                 .on_click(cx.listener(|view, _, _, cx| view.confirm_snippet_fill(cx)))
         });
         let batch = fill.offers_batch().then(|| {
-            components::compact_button_with_state(
+            components::dialog_button_with_state(
                 strings.fill_batch,
-                Variant::Ghost,
+                Variant::Soft,
                 state(complete),
                 metrics,
             )
@@ -614,10 +614,10 @@ impl ShelluneView {
         };
         let footer = components::modal_footer(metrics)
             .child(div().flex_1().min_w_0().truncate().children(note))
-            .child(self.text_button(
+            .child(self.dialog_button(
                 "snippet.fill.cancel".into(),
                 strings.fill_cancel,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
                 Self::close_snippet_fill,
             ))

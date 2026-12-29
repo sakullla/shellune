@@ -1209,10 +1209,10 @@ impl ShelluneView {
         let strings = self.strings();
         let words = copy::import_for(self.workspace.locale());
         let cancel = self.ring_import_action(
-            self.text_button(
+            self.dialog_button(
                 SharedString::from("hosts.import.close"),
                 strings.host_cancel,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
                 |view, cx| view.close_import(cx),
             ),
@@ -1241,7 +1241,7 @@ impl ShelluneView {
                 );
             }
             return actions.child(cancel).child(self.ring_import_action(
-                self.text_button(
+                self.dialog_button(
                     SharedString::from("hosts.import.apply"),
                     SharedString::from(format!("{} · {chosen}", strings.import_apply)),
                     Variant::Primary,

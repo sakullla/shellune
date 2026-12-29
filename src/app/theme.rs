@@ -246,7 +246,7 @@ pub mod dark {
     /// Things that float over content: menus, popovers, tooltips and toasts.
     pub const RAISED: u32 = 0x20242d;
     /// Dialogs, the front-most layer.
-    pub const OVERLAY: u32 = 0x242832;
+    pub const OVERLAY: u32 = 0x242834;
     /// White at 5%, over whatever layer it is on.
     pub const SURFACE_HOVER: (u32, u8) = (0xffffff, 5);
     /// White at 8%.
@@ -269,45 +269,45 @@ pub mod dark {
     /// The hint inside an empty field: a step below muted, so a hint is never read as
     /// a value that was typed.
     pub const TEXT_PLACEHOLDER: u32 = 0x7e838c;
-    pub const ACCENT: u32 = 0x93adff;
-    pub const ACCENT_HOVER: u32 = 0xa6bcff;
-    pub const ACCENT_PRESSED: u32 = 0x7c99fa;
-    pub const ON_ACCENT: u32 = 0x0e1427;
+    pub const ACCENT: u32 = 0xa0abff;
+    pub const ACCENT_HOVER: u32 = 0xb3bcff;
+    pub const ACCENT_PRESSED: u32 = 0x8a96f8;
+    pub const ON_ACCENT: u32 = 0x10142b;
     /// Selected item and active tool background.
-    pub const ACCENT_TINT: u32 = 0x273354;
-    pub const ACCENT_ON_TINT: u32 = 0xccd8ff;
-    pub const POSITIVE: u32 = 0x6fd3a0;
-    pub const WARNING: u32 = 0xe6bb69;
-    pub const DANGER: u32 = 0xfaa59f;
+    pub const ACCENT_TINT: u32 = 0x2d3364;
+    pub const ACCENT_ON_TINT: u32 = 0xd3d8ff;
+    pub const POSITIVE: u32 = 0x67dba3;
+    pub const WARNING: u32 = 0xf2c063;
+    pub const DANGER: u32 = 0xffa3a3;
     pub const INFO: u32 = 0x86bdf8;
     pub const PLANNED: u32 = 0xb1b6bf;
     /// Low-emphasis backgrounds for status information.
-    pub const POSITIVE_TINT: u32 = 0x22322f;
-    pub const WARNING_TINT: u32 = 0x332f28;
-    pub const DANGER_TINT: u32 = 0x362a2d;
-    pub const INFO_TINT: u32 = 0x252f3c;
-    pub const DANGER_SOLID: u32 = 0xc42b1c;
+    pub const POSITIVE_TINT: u32 = 0x19382d;
+    pub const WARNING_TINT: u32 = 0x3b3120;
+    pub const DANGER_TINT: u32 = 0x43262d;
+    pub const INFO_TINT: u32 = 0x1d3350;
+    pub const DANGER_SOLID: u32 = 0xd0293f;
     pub const ON_DANGER: u32 = 0xf7f8fa;
     pub const TRACK_OFF: u32 = 0x555b66;
     pub const TRACK_OFF_HOVER: u32 = 0x626873;
-    pub const TRACK_ON: u32 = 0x506ce0;
-    pub const TRACK_ON_HOVER: u32 = 0x5575e7;
+    pub const TRACK_ON: u32 = 0x5b67e8;
+    pub const TRACK_ON_HOVER: u32 = 0x6470ee;
     pub const KNOB: u32 = 0xf2f4f8;
-    pub const FOCUS_RING: u32 = 0x92afff;
+    pub const FOCUS_RING: u32 = 0x98a4ff;
     pub const DISABLED_SURFACE: u32 = 0x1e222c;
     pub const DISABLED_TEXT: u32 = 0x858b93;
     pub const LOADING_TRACK: u32 = 0x2b3039;
-    pub const LOADING_FILL: u32 = 0x93adff;
+    pub const LOADING_FILL: u32 = 0xa0abff;
     pub const SCRIM: u32 = 0x000000;
     pub const SHADOW: u32 = 0x000000;
     /// The terminal's selection: the accent 32% over the terminal's background.
-    pub const SELECTION: u32 = 0x39425f;
+    pub const SELECTION: u32 = 0x3d4263;
     /// Syntax highlighting tokens for Markdown code blocks (WCAG AA >= 4.5 on canvas/surface).
     pub const SYNTAX_KEYWORD: u32 = 0xc5a8fa;
-    pub const SYNTAX_STRING: u32 = 0x6fd3a0;
+    pub const SYNTAX_STRING: u32 = 0x67dba3;
     pub const SYNTAX_COMMENT: u32 = 0xb1b6bf;
-    pub const SYNTAX_NUMBER: u32 = 0xe6bb69;
-    pub const SYNTAX_VARIABLE: u32 = 0x93adff;
+    pub const SYNTAX_NUMBER: u32 = 0xf2c063;
+    pub const SYNTAX_VARIABLE: u32 = 0xa0abff;
     pub const SYNTAX_KEY: u32 = 0x67d4dc;
     pub const SYNTAX_FLAG: u32 = 0xf5a97f;
     /// The ink of a host tile's letters or system mark, one hue every 30 degrees,
@@ -331,9 +331,9 @@ pub mod dark {
 /// pressed 8%) over whichever layer they are on, and the hairlines are black over the
 /// panel (border 8%, strong border 14%).
 pub mod light {
-    pub const CANVAS: u32 = 0xfbfcfe;
-    pub const CHROME: u32 = 0xf0f3f8;
-    pub const SURFACE: u32 = 0xf0f3f8;
+    pub const CANVAS: u32 = 0xfcfcff;
+    pub const CHROME: u32 = 0xf3f4fa;
+    pub const SURFACE: u32 = 0xf3f4fa;
     /// Cards and resting controls are white sheets on light paper, not grey slabs.
     pub const CARD: u32 = 0xffffff;
     pub const RAISED: u32 = 0xffffff;
@@ -341,58 +341,57 @@ pub mod light {
     pub const SURFACE_HOVER: (u32, u8) = (0x000000, 4);
     pub const SURFACE_SELECTED: (u32, u8) = (0x000000, 6);
     pub const SURFACE_PRESSED: (u32, u8) = (0x000000, 8);
-    pub const BORDER: u32 = 0xdde0e4;
-    pub const BORDER_STRONG: u32 = 0xced1d5;
-    pub const BORDER_SUBTLE: u32 = 0xe9edf3;
-    pub const SURFACE_SUNKEN: u32 = 0xf5f7fb;
-    pub const SEGMENT_TRACK: u32 = 0xe5e9f1;
+    pub const BORDER: u32 = 0xdcdee8;
+    pub const BORDER_STRONG: u32 = 0xcbcedb;
+    pub const BORDER_SUBTLE: u32 = 0xe9ebf3;
+    pub const SURFACE_SUNKEN: u32 = 0xf5f6fc;
+    pub const SEGMENT_TRACK: u32 = 0xe8eaf4;
     pub const SEGMENT_THUMB: u32 = 0xffffff;
-    pub const TEXT_PRIMARY: u32 = 0x171c25;
-    pub const TEXT_SECONDARY: u32 = 0x3b4149;
-    pub const TEXT_MUTED: u32 = 0x575d65;
-    pub const TEXT_PLACEHOLDER: u32 = 0x7d828b;
-    pub const ACCENT: u32 = 0x3154c9;
-    pub const ACCENT_HOVER: u32 = 0x2748b8;
-    pub const ACCENT_PRESSED: u32 = 0x1d389f;
+    pub const TEXT_PRIMARY: u32 = 0x191b28;
+    pub const TEXT_SECONDARY: u32 = 0x3d4051;
+    pub const TEXT_MUTED: u32 = 0x585c6b;
+    pub const TEXT_PLACEHOLDER: u32 = 0x7a7f8f;
+    pub const ACCENT: u32 = 0x4450e0;
+    pub const ACCENT_HOVER: u32 = 0x3842cc;
+    pub const ACCENT_PRESSED: u32 = 0x2d36b2;
     pub const ON_ACCENT: u32 = 0xffffff;
     /// Selected item and active tool background.
-    pub const ACCENT_TINT: u32 = 0xe2eafe;
-    pub const ACCENT_ON_TINT: u32 = 0x233fab;
-    pub const POSITIVE: u32 = 0x136c41;
-    pub const WARNING: u32 = 0x7f5200;
-    pub const DANGER: u32 = 0xb42a34;
-    pub const INFO: u32 = 0x1c5dac;
-    pub const PLANNED: u32 = 0x575d65;
+    pub const ACCENT_TINT: u32 = 0xe9ebff;
+    pub const ACCENT_ON_TINT: u32 = 0x3038b0;
+    pub const POSITIVE: u32 = 0x0b6b43;
+    pub const WARNING: u32 = 0x855000;
+    pub const DANGER: u32 = 0xb81f36;
+    pub const INFO: u32 = 0x1a5bb8;
+    pub const PLANNED: u32 = 0x585c6b;
     /// Low-emphasis backgrounds for status information.
-    pub const POSITIVE_TINT: u32 = 0xe7f0ec;
-    // ADR-1 (UI/UX redesign): the light warning and danger tints are cool, nearly
-    // neutral washes. A whole block in a warm beige or pink read as an alarm; the tone
-    // is carried by its bar, icon and text, and the tint only lifts the block off.
-    pub const WARNING_TINT: u32 = 0xf1f2f5;
-    pub const DANGER_TINT: u32 = 0xf4f2f5;
-    pub const INFO_TINT: u32 = 0xe8eff7;
-    pub const DANGER_SOLID: u32 = 0xc42b1c;
+    pub const POSITIVE_TINT: u32 = 0xe2f6ea;
+    // Each tint is a light wash of its own tone, so a warning, a failure and a success are
+    // told apart before a word is read. The words on it keep the body floor.
+    pub const WARNING_TINT: u32 = 0xfff3d6;
+    pub const DANGER_TINT: u32 = 0xffecee;
+    pub const INFO_TINT: u32 = 0xe5f0ff;
+    pub const DANGER_SOLID: u32 = 0xd0293f;
     pub const ON_DANGER: u32 = 0xffffff;
     pub const TRACK_OFF: u32 = 0x848a93;
     pub const TRACK_OFF_HOVER: u32 = 0x757b84;
-    pub const TRACK_ON: u32 = 0x3154c9;
-    pub const TRACK_ON_HOVER: u32 = 0x2748b8;
+    pub const TRACK_ON: u32 = 0x4450e0;
+    pub const TRACK_ON_HOVER: u32 = 0x3842cc;
     pub const KNOB: u32 = 0xffffff;
-    pub const FOCUS_RING: u32 = 0x365dd8;
-    pub const DISABLED_SURFACE: u32 = 0xe9edf4;
-    pub const DISABLED_TEXT: u32 = 0x747b82;
-    pub const LOADING_TRACK: u32 = 0xdee3ec;
-    pub const LOADING_FILL: u32 = 0x3154c9;
-    pub const SCRIM: u32 = 0x12192a;
-    pub const SHADOW: u32 = 0x1a2947;
+    pub const FOCUS_RING: u32 = 0x5562f0;
+    pub const DISABLED_SURFACE: u32 = 0xeceef6;
+    pub const DISABLED_TEXT: u32 = 0x757a89;
+    pub const LOADING_TRACK: u32 = 0xe0e3f0;
+    pub const LOADING_FILL: u32 = 0x4450e0;
+    pub const SCRIM: u32 = 0x232748;
+    pub const SHADOW: u32 = 0x1f2450;
     /// The terminal's selection: the accent 22% over the light terminal's background.
-    pub const SELECTION: u32 = 0xd0d8f2;
+    pub const SELECTION: u32 = 0xd4d7f8;
     /// Syntax highlighting tokens for Markdown code blocks (WCAG AA >= 4.5 on canvas/surface).
     pub const SYNTAX_KEYWORD: u32 = 0x6d28d9;
-    pub const SYNTAX_STRING: u32 = 0x136c41;
-    pub const SYNTAX_COMMENT: u32 = 0x575d65;
-    pub const SYNTAX_NUMBER: u32 = 0x7f5200;
-    pub const SYNTAX_VARIABLE: u32 = 0x3154c9;
+    pub const SYNTAX_STRING: u32 = 0x0b6b43;
+    pub const SYNTAX_COMMENT: u32 = 0x585c6b;
+    pub const SYNTAX_NUMBER: u32 = 0x855000;
+    pub const SYNTAX_VARIABLE: u32 = 0x4450e0;
     pub const SYNTAX_KEY: u32 = 0x0e6471;
     pub const SYNTAX_FLAG: u32 = 0x9f2c3f;
     /// The same twelve hues as the dark inks, deep enough for light paper
@@ -2349,8 +2348,8 @@ impl Elevation {
         let layers: &[(f32, f32, f32, f32)] = match (self, dark) {
             (Self::Raised, false) => &[(1.0, 2.0, 0.0, 0.05)],
             (Self::Raised, true) => &[(1.0, 2.0, 0.0, 0.18)],
-            (Self::Overlay, false) => &[(2.0, 6.0, 0.0, 0.055), (16.0, 40.0, -6.0, 0.14)],
-            (Self::Overlay, true) => &[(2.0, 6.0, 0.0, 0.19), (16.0, 40.0, -6.0, 0.36)],
+            (Self::Overlay, false) => &[(2.0, 8.0, 0.0, 0.07), (24.0, 56.0, -8.0, 0.24)],
+            (Self::Overlay, true) => &[(2.0, 8.0, 0.0, 0.24), (24.0, 56.0, -8.0, 0.5)],
         };
         let ink = swatch(palette::SHADOW);
         layers
@@ -2461,11 +2460,11 @@ pub fn clear() -> Rgba {
 }
 
 /// How much of the page a dialog hides behind itself in the dark palette.
-pub const SCRIM_ALPHA_DARK: f32 = 0.48;
+pub const SCRIM_ALPHA_DARK: f32 = 0.5;
 
 /// How much of the page a dialog hides behind itself in the light palette: gentler than
 /// dark mode so opening a sheet never slams a bright window to dark grey.
-pub const SCRIM_ALPHA_LIGHT: f32 = 0.26;
+pub const SCRIM_ALPHA_LIGHT: f32 = 0.24;
 
 /// The scrim opacity for the active palette.
 #[must_use]
@@ -3508,32 +3507,21 @@ mod guard {
     /// answers to something the user has to decide, and how many stand alone under a
     /// message. A command that shares its row with others is a quiet button without one.
     const BORDERED_BUTTONS: &[(&str, usize, usize)] = &[
-        ("view.rs", 2, 0),
         ("view/ai.rs", 0, 2),
         ("view/ai/history.rs", 0, 1),
-        ("view/ai/history_question.rs", 1, 0),
         ("view/ai/inspector.rs", 0, 1),
-        ("view/ai/review.rs", 3, 0),
-        ("view/ai/review/files.rs", 2, 0),
         ("view/automation.rs", 0, 1),
         ("view/batch.rs", 2, 3),
         ("view/batch/library.rs", 1, 1),
-        ("view/batch/maintenance.rs", 2, 0),
         ("view/batch/results.rs", 0, 1),
-        ("view/batch/templates/dialog.rs", 1, 0),
-        ("view/connection/actions.rs", 4, 0),
         ("view/data_guard.rs", 0, 1),
         ("view/desktop.rs", 0, 1),
-        ("view/desktop/certificate.rs", 1, 0),
         ("view/desktop/status.rs", 0, 1),
         ("view/drawer/blocks.rs", 0, 1),
         ("view/file_browser/list.rs", 0, 3),
-        ("view/file_browser/question.rs", 1, 0),
-        ("view/forwarding.rs", 2, 0),
         ("view/forwarding/rules.rs", 1, 1),
         ("view/home.rs", 0, 2),
         ("view/host_dialog.rs", 0, 7),
-        ("view/host_dialog/chrome.rs", 1, 0),
         ("view/import.rs", 0, 1),
         ("view/mcp.rs", 2, 1),
         ("view/monitor.rs", 1, 2),
@@ -3541,24 +3529,18 @@ mod guard {
         ("view/monitor/processes.rs", 0, 1),
         ("view/monitor/runtime.rs", 0, 1),
         ("view/notes.rs", 1, 3),
-        ("view/overlays.rs", 1, 0),
         ("view/overlays/command_palette.rs", 0, 1),
         ("view/overlays/history.rs", 0, 2),
         ("view/overlays/rename.rs", 0, 1),
         ("view/overlays/tabs.rs", 0, 1),
         ("view/proxy_form.rs", 0, 1),
         ("view/security.rs", 0, 2),
-        ("view/security/inspector.rs", 1, 0),
         ("view/security/library.rs", 0, 1),
         ("view/security/trust/table.rs", 0, 1),
         ("view/settings/shortcuts.rs", 0, 1),
-        ("view/shell.rs", 1, 0),
         ("view/shell/commands.rs", 0, 1),
-        ("view/shell/commands/editor.rs", 1, 0),
         ("view/snippet_use/picker.rs", 0, 2),
-        ("view/sync.rs", 4, 0),
         ("view/transfer_details/center.rs", 0, 1),
-        ("view/transfer_details/rows.rs", 1, 0),
     ];
 
     /// The bordered buttons the views draw, by file.

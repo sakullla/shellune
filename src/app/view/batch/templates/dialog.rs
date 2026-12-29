@@ -80,6 +80,19 @@ impl Browser {
         self.command(button, id.into(), action, cx)
     }
 
+    /// [`Self::button`] as an answer in the dialog's foot.
+    fn foot_button(
+        &self,
+        id: impl Into<String>,
+        label: &'static str,
+        action: Action,
+        variant: Variant,
+        m: Metrics,
+        cx: &mut Context<ShelluneView>,
+    ) -> Stateful<Div> {
+        components::dialog_action(self.button(id, label, action, variant, m, cx), m)
+    }
+
     /// A choice that stays on, marked the way every other one is.
     fn toggle(
         &self,
@@ -236,22 +249,22 @@ impl ShelluneView {
             .min_w_0()
             .text_size(m.label_size())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-            .px(m.scale(spacing::LOOSE))
-            .pb(m.scale(spacing::LOOSE))
+            .px(m.space(spacing::LOOSE))
+            .pb(m.space(spacing::LOOSE))
             .gap(m.scale(spacing::SNUG));
         let mut footer = components::modal_footer(m);
         if let Some(editor) = &b.editor {
             body = self.template_editor_body(b, editor, body, cx);
             footer = footer
-                .child(b.button(
+                .child(b.foot_button(
                     "batch.templates.back",
                     l("Cancel", "取消"),
                     Back,
-                    Ghost,
+                    Variant::Soft,
                     m,
                     cx,
                 ))
-                .child(b.button(
+                .child(b.foot_button(
                     "batch.templates.save",
                     l("Save template", "保存模板"),
                     Save,
@@ -278,29 +291,29 @@ impl ShelluneView {
                     m,
                 ));
                 footer = footer
-                    .child(b.button(
+                    .child(b.foot_button(
                         "batch.templates.back",
                         l("Keep", "保留"),
                         Back,
-                        Variant::Secondary,
+                        Variant::Soft,
                         m,
                         cx,
                     ))
-                    .child(b.button(
+                    .child(b.foot_button(
                         "batch.templates.delete.yes",
                         l("Delete", "删除"),
                         ConfirmDelete,
-                        Danger,
+                        Variant::Destructive,
                         m,
                         cx,
                     ));
             } else {
                 body = self.template_preview_body(b, p, entry, body, cx);
-                footer = footer.child(b.button(
+                footer = footer.child(b.foot_button(
                     "batch.templates.back",
                     l("Back", "返回"),
                     Back,
-                    Ghost,
+                    Variant::Soft,
                     m,
                     cx,
                 ));
@@ -309,30 +322,36 @@ impl ShelluneView {
                 } else {
                     l("Create draft", "创建草稿")
                 };
-                footer =
-                    footer.child(b.button("batch.templates.apply", label, Apply, Primary, m, cx));
+                footer = footer.child(b.foot_button(
+                    "batch.templates.apply",
+                    label,
+                    Apply,
+                    Primary,
+                    m,
+                    cx,
+                ));
             }
         } else {
             body = self.template_list_body(b, body, cx);
-            footer = footer.child(b.button(
+            footer = footer.child(b.foot_button(
                 "batch.templates.back",
                 l("Back", "返回"),
                 Back,
-                Ghost,
+                Variant::Soft,
                 m,
                 cx,
             ));
             if b.origin.is_draft() {
-                footer = footer.child(b.button(
+                footer = footer.child(b.foot_button(
                     "batch.templates.from_draft",
                     l("Save draft as template", "将草稿另存为模板"),
                     FromDraft,
-                    Ghost,
+                    Variant::Soft,
                     m,
                     cx,
                 ));
             } else {
-                footer = footer.child(b.button(
+                footer = footer.child(b.foot_button(
                     "batch.templates.blank",
                     l("Blank task", "空白任务"),
                     Blank,

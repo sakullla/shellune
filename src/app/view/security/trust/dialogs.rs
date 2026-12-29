@@ -109,7 +109,7 @@ impl ShelluneView {
             body = body.child(arts);
         }
         let footer = components::modal_footer(metrics).child(
-            self.text_button(
+            self.dialog_button(
                 "security.dialog.submit".into(),
                 strings.close,
                 Variant::Primary,
@@ -284,7 +284,8 @@ impl ShelluneView {
                     scroll,
                 )),
         );
-        let footer = self.security_dialog_footer(strings.trust_delete_action, Variant::Danger, cx);
+        let footer =
+            self.security_dialog_footer(strings.trust_delete_action, Variant::Destructive, cx);
         (title, None, body, footer)
     }
 }

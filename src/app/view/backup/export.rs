@@ -106,7 +106,7 @@ impl ShelluneView {
                 .backup_body("backup.export.body", cx)
                 .child(self.export_report(report));
             self.backup_footer().child(
-                self.text_button(
+                self.dialog_button(
                     "backup.export.cancel".into(),
                     strings.close,
                     Variant::Primary,
@@ -119,10 +119,10 @@ impl ShelluneView {
         } else {
             self.backup_footer()
                 .child(
-                    self.text_button(
+                    self.dialog_button(
                         "backup.export.cancel".into(),
                         strings.cancel,
-                        Variant::Ghost,
+                        Variant::Soft,
                         cx,
                         |view, cx| view.close_backup(cx),
                     )

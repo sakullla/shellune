@@ -182,11 +182,11 @@ impl ShelluneView {
             } else {
                 metrics.space(spacing::TIGHT)
             })
-            .min_h(metrics.scale(if data.fullscreen {
-                PAGE_SUMMARY_HEIGHT
+            .min_h(if data.fullscreen {
+                metrics.scale(SPARK_HEIGHT) + metrics.roomy(0.0, PAGE_SUMMARY_HEIGHT - SPARK_HEIGHT)
             } else {
-                SPARK_HEIGHT
-            }))
+                metrics.scale(SPARK_HEIGHT)
+            })
             .child(
                 div()
                     .flex()

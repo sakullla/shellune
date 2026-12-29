@@ -173,17 +173,17 @@ impl ShelluneView {
             );
         let mut footer = components::modal_footer(metrics)
             .flex_wrap()
-            .child(self.text_button(
+            .child(self.dialog_button(
                 SharedString::from("block.draft.cancel"),
                 strings.host_cancel,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
                 Self::close_block_draft,
             ))
-            .child(self.text_button(
+            .child(self.dialog_button(
                 SharedString::from("block.draft.copy"),
                 strings.terminal_copy,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
                 |view, cx| {
                     if let Some(draft) = &view.block_draft {
@@ -204,7 +204,7 @@ impl ShelluneView {
                     .text_size(metrics.caption_size())
                     .child(labels.block_edit_confirm),
             );
-            footer = footer.child(self.text_button(
+            footer = footer.child(self.dialog_button(
                 SharedString::from("block.draft.confirm"),
                 if run {
                     strings.terminal_paste_run_confirm
@@ -217,7 +217,7 @@ impl ShelluneView {
             ));
         } else if has_text {
             if insertable {
-                footer = footer.child(self.text_button(
+                footer = footer.child(self.dialog_button(
                     SharedString::from("block.draft.insert"),
                     labels.block_edit_insert,
                     Variant::Primary,
@@ -231,10 +231,10 @@ impl ShelluneView {
                         .child(labels.block_edit_run_only),
                 );
             }
-            footer = footer.child(self.text_button(
+            footer = footer.child(self.dialog_button(
                 SharedString::from("block.draft.run"),
                 ux.snippet_run,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
                 |view, cx| view.apply_block_draft(true, false, cx),
             ));

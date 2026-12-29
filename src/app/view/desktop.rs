@@ -3737,9 +3737,9 @@ impl DesktopPane {
             stops.push(connect_focus.clone());
         }
         let connect = if ready {
-            components::button(strings.remote_connect, Variant::Primary, metrics)
+            components::dialog_button(strings.remote_connect, Variant::Primary, metrics)
         } else {
-            components::button_with_state(
+            components::dialog_button_with_state(
                 strings.remote_connect,
                 Variant::Primary,
                 components::ControlState::Disabled,
@@ -3800,7 +3800,7 @@ impl DesktopPane {
                 .justify_end()
                 .gap(metrics.scale(spacing::TIGHT))
                 .child(
-                    components::button(strings.host_cancel, Variant::Ghost, metrics)
+                    components::dialog_button(strings.host_cancel, Variant::Soft, metrics)
                         .id("desktop.signin.cancel")
                         .track_focus(&cancel_focus)
                         .focus(|s| {
@@ -3842,12 +3842,22 @@ impl DesktopPane {
             .child(
                 div()
                     .id("desktop.signin.scroll")
-                    .w_full()
-                    .min_h_0()
-                    .max_h_full()
+                    .flex()
+                    .flex_col()
+                    .size_full()
                     .overflow_y_scroll()
-                    .p(metrics.scale(spacing::BASE))
-                    .child(components::status_card_slot(card, metrics)),
+                    // As tall as the pane, so the card's shadow is not cut at its edge.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_grow()
+                            .flex_shrink_0()
+                            .justify_center()
+                            .w_full()
+                            .p(metrics.scale(spacing::BASE))
+                            .child(components::status_card_slot(card, metrics)),
+                    ),
             )
             .capture_key_down(cx.listener(move |pane, event: &KeyDownEvent, window, cx| {
                 if crate::app::text_field::composing_key(window, &event.keystroke.key)

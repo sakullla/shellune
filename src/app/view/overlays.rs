@@ -4015,8 +4015,7 @@ impl ShelluneView {
         let cancel_button = ring
             .control(
                 cancel,
-                components::compact_button(ops.highlights_cancel, Variant::Secondary, metrics)
-                    .id(cancel),
+                components::dialog_button(ops.highlights_cancel, Variant::Soft, metrics).id(cancel),
                 cx,
             )
             .debug_selector(move || cancel.to_owned())
@@ -4024,7 +4023,7 @@ impl ShelluneView {
         let confirm_button = ring
             .control(
                 confirm,
-                components::compact_button(label, Variant::Danger, metrics).id(confirm),
+                components::dialog_button(label, Variant::Destructive, metrics).id(confirm),
                 cx,
             )
             .debug_selector(move || confirm.to_owned())
@@ -5171,7 +5170,7 @@ impl ShelluneView {
         let button = |id: &'static str, label: &'static str, variant: Variant, cx: &App| {
             ring.control(
                 id,
-                components::compact_button(label, variant, metrics).id(id),
+                components::dialog_button(label, variant, metrics).id(id),
                 cx,
             )
             .debug_selector(move || id.to_owned())
@@ -5210,15 +5209,11 @@ impl ShelluneView {
         } else if in_list {
             components::modal_footer(metrics)
                 .child(
-                    button(
-                        "highlights.close",
-                        copy::ux().tool_close,
-                        Variant::Ghost,
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.close_custom_highlights_modal(cx);
-                    })),
+                    button("highlights.close", copy::ux().tool_close, Variant::Soft, cx).on_click(
+                        cx.listener(|this, _event, _window, cx| {
+                            this.close_custom_highlights_modal(cx);
+                        }),
+                    ),
                 )
                 .child(
                     button("highlights.add", ops.highlights_add, Variant::Primary, cx).on_click(
@@ -5232,7 +5227,7 @@ impl ShelluneView {
             let back = button(
                 "highlights.cancel",
                 ops.highlights_cancel,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
             )
             .on_click(cx.listener(|this, _event, _window, cx| this.show_highlight_list(cx)));
@@ -5247,7 +5242,7 @@ impl ShelluneView {
                     this.review_highlight_import(cx);
                 }))
             } else if draft_problem.is_some() {
-                components::compact_button_with_state(
+                components::dialog_button_with_state(
                     ops.highlights_save,
                     Variant::Primary,
                     components::ControlState::Disabled,

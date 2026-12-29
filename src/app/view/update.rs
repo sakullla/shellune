@@ -1155,9 +1155,10 @@ impl ShelluneView {
             ConfirmPurpose::Install => strings.confirm_title,
             ConfirmPurpose::Restart => strings.confirm_restart_title,
         };
-        let (header, subtitle) = self.modal_header(
+        let (header, subtitle) = self.modal_header_asking(
             title.to_owned(),
             None,
+            (crate::app::icons::Icon::Refresh, Tone::Info),
             "update.confirm.close",
             cx,
             |this, cx| this.cancel_update_confirm(cx),
@@ -1193,8 +1194,8 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::LOOSE))
-            .pb(metrics.scale(spacing::LOOSE))
+            .px(metrics.space(spacing::LOOSE))
+            .pb(metrics.space(spacing::LOOSE))
             .debug_selector(|| "update.confirm.body".to_owned())
             .child(
                 components::banner(Tone::Warning, metrics)
@@ -1213,20 +1214,20 @@ impl ShelluneView {
                 }),
             );
         let footer = components::modal_footer(metrics)
-            .child(self.text_button(
+            .child(self.dialog_button(
                 SharedString::from("update.confirm.cancel"),
                 strings.later,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
                 |this, cx| this.cancel_update_confirm(cx),
             ))
-            .child(self.text_button(
+            .child(self.dialog_button(
                 SharedString::from("update.confirm.ok"),
                 match purpose {
                     ConfirmPurpose::Install => strings.confirm_install,
                     ConfirmPurpose::Restart => strings.confirm_restart,
                 },
-                Variant::Danger,
+                Variant::Primary,
                 cx,
                 |this, cx| this.confirm_update(cx),
             ));

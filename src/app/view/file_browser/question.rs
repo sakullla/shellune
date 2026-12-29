@@ -262,7 +262,7 @@ impl ShelluneView {
                     strings.files_cancel,
                     // A deletion waits for a decision, and both answers are drawn as one.
                     if danger {
-                        Variant::Secondary
+                        Variant::Soft
                     } else {
                         Variant::Ghost
                     },
@@ -277,7 +277,7 @@ impl ShelluneView {
                     SharedString::from("files.question.confirm"),
                     confirm,
                     if danger {
-                        Variant::Danger
+                        Variant::Destructive
                     } else {
                         Variant::Primary
                     },

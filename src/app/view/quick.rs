@@ -563,14 +563,14 @@ impl ShelluneView {
                     .child(copy::ux().quick_hint),
             )
             .child(components::tab_button(
-                components::button(strings.host_cancel, Variant::Ghost, metrics)
+                components::dialog_button(strings.host_cancel, Variant::Soft, metrics)
                     .id("quick.cancel")
                     .tab_index(2)
                     .debug_selector(|| "quick.cancel".to_owned())
                     .on_click(cx.listener(|view, _, _, cx| view.cancel_quick_connect(cx))),
             ))
             .child(components::tab_button(
-                components::button(strings.remote_connect, Variant::Primary, metrics)
+                components::dialog_button(strings.remote_connect, Variant::Primary, metrics)
                     .id("quick.connect")
                     .tab_index(2)
                     .debug_selector(|| "quick.connect".to_owned())

@@ -2002,7 +2002,7 @@ impl ShelluneView {
             )
             .into_any_element();
         let footer = footer.child(
-            components::compact_button(ux.keys_capture_cancel, Variant::Ghost, metrics)
+            components::dialog_button(ux.keys_capture_cancel, Variant::Soft, metrics)
                 .h(metrics.control_height())
                 .id("keys.capture.cancel")
                 .debug_selector(|| "keys.capture.cancel".to_owned())
@@ -2256,6 +2256,21 @@ impl ShelluneView {
         self.modal_header_with_trailing(title, subtitle, None, close_id, cx, close)
     }
 
+    /// [`Self::modal_header`] of a dialog that asks before something is removed,
+    /// overwritten or sent unprotected: `icon` in `tone` stands before the title.
+    pub(super) fn modal_header_asking(
+        &self,
+        title: String,
+        subtitle: Option<String>,
+        (icon, tone): (Icon, Tone),
+        close_id: &'static str,
+        cx: &mut Context<Self>,
+        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> (Div, Option<Div>) {
+        let badge = components::dialog_badge(icon, tone, self.metrics());
+        self.modal_header_parts(title, subtitle, Some(badge), None, close_id, cx, close)
+    }
+
     /// [`Self::modal_header`] with an optional trailing action placed before Close.
     ///
     /// Keep the subtitle in the scrolling body so a long description cannot
@@ -2264,6 +2279,20 @@ impl ShelluneView {
         &self,
         title: String,
         subtitle: Option<String>,
+        trailing: Option<AnyElement>,
+        close_id: &'static str,
+        cx: &mut Context<Self>,
+        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> (Div, Option<Div>) {
+        self.modal_header_parts(title, subtitle, None, trailing, close_id, cx, close)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn modal_header_parts(
+        &self,
+        title: String,
+        subtitle: Option<String>,
+        badge: Option<Div>,
         trailing: Option<AnyElement>,
         close_id: &'static str,
         cx: &mut Context<Self>,
@@ -2294,11 +2323,12 @@ impl ShelluneView {
             .pl(metrics.space(spacing::LOOSE))
             .pr(metrics.space(spacing::BASE))
             .pt(metrics.roomy(spacing::BASE, spacing::WIDE))
-            .pb(metrics.space(if has_subtitle {
-                spacing::HAIRLINE
+            .pb(if has_subtitle {
+                metrics.space(spacing::HAIRLINE)
             } else {
-                spacing::TIGHT
-            }))
+                metrics.roomy(spacing::TIGHT, spacing::SNUG)
+            })
+            .children(badge)
             .child(column)
             .children(trailing)
             .child(
@@ -2755,17 +2785,17 @@ impl ShelluneView {
             .into_any_element();
         let can_run = !self.shell_path.read(cx).text().trim().is_empty();
         let footer = components::modal_footer(metrics)
-            .child(self.text_button(
+            .child(self.dialog_button(
                 SharedString::from("shell.custom.cancel"),
                 ux.fwd_cancel,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
                 |this, cx| {
                     this.cancel_custom_shell(cx);
                 },
             ))
             .child(
-                components::button(ux.custom_shell_run, Variant::Primary, metrics)
+                components::dialog_button(ux.custom_shell_run, Variant::Primary, metrics)
                     .id("shell.custom.run")
                     .debug_selector(|| "shell.custom.run".to_owned())
                     .when(!can_run, |button| button.opacity(0.5))
@@ -3994,7 +4024,7 @@ impl ShelluneView {
                             self.text_button(
                                 SharedString::from("snippet.delete.no"),
                                 ux.snippet_delete_no,
-                                Variant::Secondary,
+                                Variant::Soft,
                                 cx,
                                 Self::cancel_command_delete,
                             )

@@ -194,7 +194,7 @@ impl ShelluneView {
             let (suffix, variant, focus) = if accepting {
                 ("confirm", Variant::Danger, &question.accept)
             } else {
-                ("cancel", Variant::Secondary, &question.cancel)
+                ("cancel", Variant::Soft, &question.cancel)
             };
             let id = format!("{prefix}.{suffix}");
             components::compact_button(label, variant, metrics)

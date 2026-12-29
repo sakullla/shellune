@@ -334,23 +334,22 @@ impl ShelluneView {
             "Ctrl+Enter"
         };
         let cancel = self
-            .text_button(
+            .dialog_button(
                 SharedString::from(format!("{prefix}.cancel")),
                 strings.host_cancel,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
                 move |this, cx| this.host_editor_action(ssh, 1, cx),
             )
             .h(metrics.control_height());
         let save = self
-            .text_button(
+            .dialog_button(
                 SharedString::from(format!("{prefix}.save")),
                 strings.host_save,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
                 move |this, cx| this.host_editor_action(ssh, controls::SAVE_ACTION, cx),
             )
-            .h(metrics.control_height())
             .tooltip(components::tooltip(if ssh {
                 format!("{} (Enter)", strings.host_save)
             } else {
@@ -381,7 +380,7 @@ impl ShelluneView {
             .child(div().flex_1().min_w_0())
             .child(ring(cancel, 1))
             .child(ring(save, controls::SAVE_ACTION))
-            .child(ring(connect, 3))
+            .child(ring(components::dialog_action(connect, metrics), 3))
     }
 
     /// A long diagnostic or unreadable file path can scroll without pushing the
@@ -472,7 +471,7 @@ impl ShelluneView {
                     .child(ux.host_discard_prompt),
             )
             .child(
-                components::compact_button(ux.host_discard_keep, Variant::Secondary, metrics)
+                components::dialog_button(ux.host_discard_keep, Variant::Soft, metrics)
                     .id(SharedString::from(format!("{prefix}.discard.keep")))
                     .debug_selector(move || format!("{prefix}.discard.keep"))
                     .when(!discard, |b| b.border_color(theme::swatch(palette::ACCENT)))
@@ -482,7 +481,7 @@ impl ShelluneView {
                     })),
             )
             .child(
-                components::compact_button(ux.host_discard_confirm, Variant::Danger, metrics)
+                components::dialog_button(ux.host_discard_confirm, Variant::Destructive, metrics)
                     .id(SharedString::from(format!("{prefix}.discard.ok")))
                     .debug_selector(move || format!("{prefix}.discard.ok"))
                     .when(discard, |b| b.border_color(theme::swatch(palette::DANGER)))

@@ -661,7 +661,7 @@ impl ShelluneView {
         let confirm = if enabled {
             let recipients = editor.recipients.clone();
             components::tab_button(
-                components::button(label, Variant::Primary, metrics)
+                components::dialog_button(label, Variant::Primary, metrics)
                     .id("terminal.paste.confirm")
                     .tab_index(2)
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -673,13 +673,18 @@ impl ShelluneView {
                     })),
             )
         } else {
-            components::button_with_state(label, Variant::Primary, ControlState::Disabled, metrics)
-                .id("terminal.paste.confirm")
+            components::dialog_button_with_state(
+                label,
+                Variant::Primary,
+                ControlState::Disabled,
+                metrics,
+            )
+            .id("terminal.paste.confirm")
         };
         let footer = components::modal_footer(metrics)
             .debug_selector(|| "terminal.paste.footer".to_owned())
             .child(components::tab_button(
-                components::button(strings.terminal_paste_cancel, Variant::Ghost, metrics)
+                components::dialog_button(strings.terminal_paste_cancel, Variant::Soft, metrics)
                     .id("terminal.paste.cancel")
                     .tab_index(2)
                     .tooltip(components::tooltip(format!(

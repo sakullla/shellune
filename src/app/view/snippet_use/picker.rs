@@ -376,15 +376,15 @@ impl ShelluneView {
         let footer = components::modal_footer(metrics)
             .debug_selector(|| "snippet.picker.footer".to_owned())
             .child(if step || (total == 0 && self.snippets.can_write()) {
-                self.text_button(
+                self.dialog_button(
                     "snippet.picker.cancel".into(),
                     labels.fill_cancel,
-                    Variant::Ghost,
+                    Variant::Soft,
                     cx,
                     Self::close_snippet_picker,
                 )
             } else {
-                self.text_button(
+                self.dialog_button(
                     "snippet.picker.manage".into(),
                     labels.picker_manage,
                     Variant::Ghost,

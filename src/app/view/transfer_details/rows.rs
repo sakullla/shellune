@@ -123,7 +123,7 @@ impl ShelluneView {
                         Action::Replace | Action::ReplaceAll => Variant::Danger,
                         Action::KeepAll => Variant::Ghost,
                         // The other answers to a file that is already there.
-                        Action::Keep | Action::Rename => Variant::Secondary,
+                        Action::Keep | Action::Rename => Variant::Soft,
                         _ => Variant::Ghost,
                     };
                     components::compact_button(label, variant, metrics)

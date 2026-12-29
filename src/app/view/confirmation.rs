@@ -289,13 +289,13 @@ impl ShelluneView {
         };
         let mut footer = components::modal_footer(metrics);
         for (i, (key, text, variant)) in [
-            ("cancel", cancel, Variant::Ghost),
-            (positive, confirm, Variant::Danger),
+            ("cancel", cancel, Variant::Soft),
+            (positive, confirm, Variant::Destructive),
         ]
         .into_iter()
         .enumerate()
         {
-            let button = components::compact_button(text, variant, metrics)
+            let button = components::dialog_button(text, variant, metrics)
                 .id(SharedString::from(format!("{prefix}.{key}")))
                 .debug_selector(move || format!("{prefix}.{key}"))
                 .h(metrics.control_height())

@@ -2733,9 +2733,10 @@ impl ShelluneView {
         }
         let strings = self.sync_strings();
         let metrics = self.metrics();
-        let (header, subtitle) = self.modal_header(
+        let (header, subtitle) = self.modal_header_asking(
             strings.conflict_title.to_owned(),
             None,
+            (Icon::AlertTriangle, Tone::Warning),
             "sync.conflict.close",
             cx,
             |this, cx| this.resolve_sync_conflict(Resolution::Cancel, cx),
@@ -2823,7 +2824,7 @@ impl ShelluneView {
                     }
                 }),
             );
-        let mut footer = components::modal_footer(metrics).child(self.text_button(
+        let mut footer = components::modal_footer(metrics).child(self.dialog_button(
             SharedString::from("sync.conflict.cancel"),
             strings.cancel,
             Variant::Ghost,
@@ -2833,17 +2834,17 @@ impl ShelluneView {
         if !newer {
             // Either side overwrites the other's data, so neither is put forward.
             footer = footer
-                .child(self.text_button(
+                .child(self.dialog_button(
                     SharedString::from("sync.conflict.local"),
                     strings.use_local,
-                    Variant::Secondary,
+                    Variant::Soft,
                     cx,
                     |this, cx| this.resolve_sync_conflict(Resolution::UseLocal, cx),
                 ))
-                .child(self.text_button(
+                .child(self.dialog_button(
                     SharedString::from("sync.conflict.remote"),
                     strings.use_remote,
-                    Variant::Secondary,
+                    Variant::Soft,
                     cx,
                     |this, cx| this.resolve_sync_conflict(Resolution::UseRemote, cx),
                 ));
@@ -3375,7 +3376,7 @@ impl ShelluneView {
         };
         let footer = components::modal_footer(metrics)
             .child(
-                self.text_button(
+                self.dialog_button(
                     SharedString::from(cancel_selector),
                     strings.cancel,
                     Variant::Ghost,
@@ -3386,17 +3387,17 @@ impl ShelluneView {
             )
             .when(only_document, |footer| {
                 footer
-                    .child(self.text_button(
+                    .child(self.dialog_button(
                         SharedString::from("sync.conflict.local"),
                         strings.use_local,
-                        Variant::Secondary,
+                        Variant::Soft,
                         cx,
                         |this, cx| this.resolve_sync_conflict(Resolution::UseLocal, cx),
                     ))
-                    .child(self.text_button(
+                    .child(self.dialog_button(
                         SharedString::from("sync.conflict.remote"),
                         strings.use_remote,
-                        Variant::Secondary,
+                        Variant::Soft,
                         cx,
                         |this, cx| this.resolve_sync_conflict(Resolution::UseRemote, cx),
                     ))

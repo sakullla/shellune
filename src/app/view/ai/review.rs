@@ -285,11 +285,7 @@ impl ShelluneView {
                     .child(
                         button(
                             "ai.approval.allow_session",
-                            components::compact_button(
-                                words.approval_chat,
-                                Variant::Secondary,
-                                metrics,
-                            ),
+                            components::compact_button(words.approval_chat, Variant::Soft, metrics),
                         )
                         .flex_none()
                         .tooltip(components::tooltip(strings.approval_allow_session))
@@ -303,7 +299,7 @@ impl ShelluneView {
                             "ai.approval.always_allow",
                             components::compact_button(
                                 words.approval_always_allow,
-                                Variant::Secondary,
+                                Variant::Soft,
                                 metrics,
                             ),
                         )
@@ -459,7 +455,7 @@ impl ShelluneView {
             .child(
                 button(
                     "ai.approval.deny",
-                    components::compact_button(strings.approval_deny, Variant::Secondary, metrics),
+                    components::compact_button(strings.approval_deny, Variant::Soft, metrics),
                 )
                 .track_focus(&pending.deny_focus)
                 .on_click(cx.listener(move |view, _, _, cx| {

@@ -1841,7 +1841,7 @@ impl ShelluneView {
         } else {
             components::ControlState::Disabled
         };
-        let button = components::compact_button_with_state(label, variant, state, self.metrics())
+        let button = components::dialog_button_with_state(label, variant, state, self.metrics())
             .id(id)
             .debug_selector(move || id.to_owned());
         if enabled {
@@ -1860,8 +1860,8 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::LOOSE))
-            .pb(metrics.scale(spacing::LOOSE))
+            .px(metrics.space(spacing::LOOSE))
+            .pb(metrics.space(spacing::LOOSE))
             .debug_selector(move || selector.to_owned())
             .capture_key_down(
                 cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {

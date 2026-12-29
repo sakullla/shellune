@@ -599,7 +599,7 @@ impl ShelluneView {
             .child(
                 components::compact_button(
                     self.batch_label("Reject", "拒绝登录"),
-                    Variant::Secondary,
+                    Variant::Soft,
                     metrics,
                 )
                 .id(request.button_id("batch.key.reject"))
@@ -611,7 +611,7 @@ impl ShelluneView {
             .child(
                 components::compact_button(
                     self.batch_label("Verified · sign in", "已核对，继续登录"),
-                    Variant::Secondary,
+                    Variant::Soft,
                     metrics,
                 )
                 .id(request.button_id("batch.key.accept"))

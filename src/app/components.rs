@@ -39,21 +39,29 @@ pub enum Variant {
     Secondary,
     /// A quiet command that only shows its surface under the pointer.
     Ghost,
+    /// The quiet answer of a dialog - "Cancel", "Keep" - on a soft neutral fill, so it reads
+    /// as a button beside the solid one without competing with it.
+    Soft,
     /// An action that removes or replaces something.
     Danger,
+    /// The last step of removing something: the solid danger fill, for the confirming
+    /// button of a dialog only.
+    Destructive,
     /// A square button that holds only an icon: quiet like [`Variant::Ghost`] until it is
     /// pointed at, and always named by a tooltip.
     Icon,
 }
 
 impl Variant {
-    /// The five weights, in the order the catalogue shows them.
+    /// The seven weights, in the order the catalogue shows them.
     #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Primary,
         Self::Secondary,
         Self::Ghost,
+        Self::Soft,
         Self::Danger,
+        Self::Destructive,
         Self::Icon,
     ];
 }
@@ -285,6 +293,14 @@ pub fn button_face(variant: Variant, state: ControlState) -> ControlFace {
             palette::TEXT_PRIMARY,
         ),
         Variant::Ghost | Variant::Icon => ControlFace::new(None, None, palette::TEXT_SECONDARY),
+        Variant::Soft => {
+            ControlFace::new(Some(palette::SURFACE_SELECTED), None, palette::TEXT_PRIMARY)
+        }
+        Variant::Destructive => ControlFace::new(
+            Some(palette::DANGER_SOLID),
+            Some(palette::DANGER_SOLID),
+            palette::ON_DANGER,
+        ),
         Variant::Danger => ControlFace::new(
             Some(palette::DANGER_TINT),
             Some(palette::DANGER_TINT),
@@ -297,7 +313,8 @@ pub fn button_face(variant: Variant, state: ControlState) -> ControlFace {
             Some(palette::ACCENT_HOVER),
             palette::ON_ACCENT,
         ),
-        Variant::Danger => resting.with_border(palette::DANGER),
+        Variant::Danger | Variant::Destructive => resting.with_border(palette::DANGER),
+        Variant::Soft => resting.with_fill(palette::SURFACE_PRESSED),
         Variant::Secondary => resting
             .with_fill(palette::SURFACE_HOVER)
             .with_border(palette::BORDER_STRONG),
@@ -318,11 +335,11 @@ pub fn button_face(variant: Variant, state: ControlState) -> ControlFace {
                 palette::ON_ACCENT,
             )
             .pressed(),
-            Variant::Ghost | Variant::Icon | Variant::Secondary => resting
+            Variant::Ghost | Variant::Icon | Variant::Soft | Variant::Secondary => resting
                 .with_fill(palette::SURFACE_PRESSED)
                 .with_text(palette::TEXT_PRIMARY)
                 .pressed(),
-            Variant::Danger => hovered.pressed(),
+            Variant::Danger | Variant::Destructive => hovered.pressed(),
         },
         ControlState::Selected => match variant {
             Variant::Primary => ControlFace::new(
@@ -335,13 +352,14 @@ pub fn button_face(variant: Variant, state: ControlState) -> ControlFace {
                 .with_fill(palette::SURFACE_SELECTED)
                 .with_border(palette::BORDER_STRONG)
                 .with_mark(palette::ACCENT),
-            Variant::Ghost | Variant::Icon => resting
+            Variant::Ghost | Variant::Icon | Variant::Soft => resting
                 .with_fill(palette::SURFACE_SELECTED)
                 .with_text(palette::TEXT_PRIMARY)
                 .with_mark(palette::ACCENT),
             Variant::Danger => resting
                 .with_border(palette::DANGER)
                 .with_mark(palette::DANGER),
+            Variant::Destructive => resting.with_mark(palette::ON_DANGER),
         },
         ControlState::Focused => match variant {
             // The focus ring has to be seen against the page and against the fill. On a
@@ -349,9 +367,12 @@ pub fn button_face(variant: Variant, state: ControlState) -> ControlFace {
             // takes the label's ink instead - the same focus, in the colour that
             // contrasts there.
             Variant::Primary => resting.ringed(palette::ON_ACCENT),
-            Variant::Secondary | Variant::Ghost | Variant::Icon | Variant::Danger => {
-                resting.ringed(palette::FOCUS_RING)
-            }
+            Variant::Destructive => resting.ringed(palette::ON_DANGER),
+            Variant::Secondary
+            | Variant::Ghost
+            | Variant::Soft
+            | Variant::Icon
+            | Variant::Danger => resting.ringed(palette::FOCUS_RING),
         },
         ControlState::Invalid => match variant {
             // A rejected form makes its primary action unusable, so the action itself
@@ -362,9 +383,12 @@ pub fn button_face(variant: Variant, state: ControlState) -> ControlFace {
                 palette::DANGER,
             )
             .ringed(palette::DANGER),
-            Variant::Secondary | Variant::Ghost | Variant::Icon | Variant::Danger => {
-                resting.ringed(palette::DANGER)
-            }
+            Variant::Secondary
+            | Variant::Ghost
+            | Variant::Soft
+            | Variant::Icon
+            | Variant::Danger
+            | Variant::Destructive => resting.ringed(palette::DANGER),
         },
         ControlState::Disabled => match variant {
             // A quiet button stays without an edge: the faded word says it is unusable.
@@ -882,8 +906,10 @@ pub fn button_sized(
 /// lies flat and is told by its edge.
 fn lifted(base: Div, variant: Variant) -> Div {
     match variant {
-        Variant::Primary => base.elevation(Elevation::Raised),
-        Variant::Secondary | Variant::Ghost | Variant::Danger | Variant::Icon => base,
+        Variant::Primary | Variant::Destructive => base.elevation(Elevation::Raised),
+        Variant::Secondary | Variant::Ghost | Variant::Soft | Variant::Danger | Variant::Icon => {
+            base
+        }
     }
 }
 
@@ -1462,9 +1488,9 @@ pub fn field_state(focused: bool, invalid: bool) -> ControlState {
     }
 }
 
-/// The face of a search box in one state: a [`field_face`] on the fill where its hint
-/// reads best, the window's floor in a dark palette and the card in a light one. An
-/// unavailable one keeps the disabled fill.
+/// The face of an editable field in one state: a [`field_face`] on a sunken fill, so a
+/// field is seen as a place to type before its edge is. In a light palette the one being
+/// typed in turns into a white sheet. An unavailable one keeps the disabled fill.
 #[must_use]
 pub fn search_face(state: ControlState) -> ControlFace {
     let face = field_face(state);
@@ -1472,7 +1498,8 @@ pub fn search_face(state: ControlState) -> ControlFace {
         face
     } else {
         face.with_fill(match theme::appearance() {
-            theme::Appearance::Dark => palette::CANVAS,
+            theme::Appearance::Dark => palette::SURFACE_SUNKEN,
+            theme::Appearance::Light if state == ControlState::Resting => palette::SURFACE_SUNKEN,
             theme::Appearance::Light => palette::CARD,
         })
     }
@@ -2001,7 +2028,7 @@ pub fn menu_divider(metrics: Metrics) -> Div {
 pub fn dialog_face() -> ControlFace {
     ControlFace::new(
         Some(palette::OVERLAY),
-        Some(palette::BORDER_STRONG),
+        Some(palette::BORDER),
         palette::TEXT_PRIMARY,
     )
 }
@@ -2835,8 +2862,72 @@ pub fn modal_footer(metrics: Metrics) -> Div {
         .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
         .px(metrics.space(spacing::LOOSE))
         .py(metrics.roomy(spacing::SNUG, spacing::BASE))
+        // A band of its own under the content, one step off the dialog in either palette.
+        .bg(theme::swatch(match theme::appearance() {
+            theme::Appearance::Dark => palette::CARD,
+            theme::Appearance::Light => palette::SURFACE_SUNKEN,
+        }))
         .border_t_1()
-        .border_color(theme::swatch(palette::BORDER))
+        .border_color(theme::swatch(palette::BORDER_SUBTLE))
+}
+
+/// The narrowest an answer in a dialog's foot is drawn, before zoom: "OK" and "Cancel"
+/// are targets of one size.
+const DIALOG_ACTION_MIN_WIDTH: f32 = 76.0;
+
+/// Gives a button in a [`modal_footer`] the size every answer of a dialog has, whatever
+/// size it was made at.
+pub fn dialog_action<E: Styled>(button: E, metrics: Metrics) -> E {
+    button
+        .h(metrics.control_height())
+        .min_w(metrics.scale(DIALOG_ACTION_MIN_WIDTH))
+        .px(metrics.space(spacing::BASE))
+        .text_size(metrics.label_size())
+}
+
+/// [`button`] as an answer in a dialog's foot.
+pub fn dialog_button(label: impl Into<SharedString>, variant: Variant, metrics: Metrics) -> Div {
+    dialog_action(button(label, variant, metrics), metrics)
+}
+
+/// [`button_with_state`] as an answer in a dialog's foot.
+pub fn dialog_button_with_state(
+    label: impl Into<SharedString>,
+    variant: Variant,
+    state: ControlState,
+    metrics: Metrics,
+) -> Div {
+    dialog_action(button_with_state(label, variant, state, metrics), metrics)
+}
+
+/// The edge of a [`dialog_badge`], before zoom.
+const DIALOG_BADGE: f32 = 36.0;
+
+/// The tinted sign in front of the title of a dialog that asks before something is
+/// removed, overwritten or sent unprotected: the risk is seen before the words are read.
+pub fn dialog_badge(icon: Icon, tone: Tone, metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(metrics.scale(DIALOG_BADGE))
+        .rounded(metrics.radius_medium())
+        .bg(tone.chip_background())
+        .child(icons::icon(icon, metrics.icon_size(), tone.text()))
+}
+
+/// The box that names what a dialog is about to act on.
+pub fn dialog_subject(metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .p(metrics.space(spacing::SNUG))
+        .rounded(metrics.radius_large())
+        .bg(theme::swatch(palette::SURFACE_SUNKEN))
 }
 
 /// The space between a full page's title or content and the page's edges, before density
@@ -3206,7 +3297,7 @@ pub fn select_trigger(
     } else if quiet && state == ControlState::Disabled {
         ControlFace::new(None, None, palette::DISABLED_TEXT)
     } else {
-        field_face(state)
+        search_face(state)
     };
     let hover_fill = theme::swatch(palette::SURFACE_HOVER);
     let hover_border = theme::swatch(palette::BORDER_STRONG);
@@ -5130,7 +5221,7 @@ mod tests {
     /// Minimum contrast for an edge, a mark or an inactive control.
     const GRAPHIC: f64 = 3.0;
 
-    const VARIANTS: [Variant; 5] = Variant::ALL;
+    const VARIANTS: [Variant; 7] = Variant::ALL;
 
     /// The layers a control can be drawn on.
     const LAYERS: [Token; 5] = [

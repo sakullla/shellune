@@ -4255,13 +4255,13 @@ impl ShelluneView {
         // answer last. Deleting a group cannot be taken back, so that answer is the
         // danger button rather than the primary one (R5, R6).
         let confirm_variant = if matches!(action, GroupAction::Delete(_)) {
-            Variant::Danger
+            Variant::Destructive
         } else {
             Variant::Primary
         };
         let footer = components::modal_footer(metrics)
             .child(
-                components::compact_button(strings.host_cancel, Variant::Ghost, metrics)
+                components::dialog_button(strings.host_cancel, Variant::Soft, metrics)
                     .h(metrics.control_height())
                     .id("hosts.group.cancel")
                     .debug_selector(|| "hosts.group.cancel".to_owned())
@@ -4270,7 +4270,7 @@ impl ShelluneView {
                     })),
             )
             .child(
-                components::compact_button(confirm, confirm_variant, metrics)
+                components::dialog_button(confirm, confirm_variant, metrics)
                     .h(metrics.control_height())
                     .id("hosts.group.confirm")
                     .debug_selector(|| "hosts.group.confirm".to_owned())

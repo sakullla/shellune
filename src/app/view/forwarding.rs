@@ -1249,7 +1249,7 @@ impl ShelluneView {
                     .child(self.text_button(
                         SharedString::from("forwards.confirm.no"),
                         strings.files_cancel,
-                        Variant::Secondary,
+                        Variant::Soft,
                         cx,
                         |view, cx| view.cancel_forward_confirm(cx),
                     ))
@@ -1320,7 +1320,7 @@ impl ShelluneView {
                     .child(self.text_button(
                         SharedString::from("forwards.exposure.cancel"),
                         strings.forward_exposure_cancel,
-                        Variant::Secondary,
+                        Variant::Soft,
                         cx,
                         |view, cx| view.cancel_forward_exposure(cx),
                     ))

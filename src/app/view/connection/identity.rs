@@ -90,8 +90,6 @@ impl ShelluneView {
             .child(
                 div()
                     .p(metrics.space(spacing::HALF))
-                    .rounded(metrics.radius_medium())
-                    .bg(theme::swatch(palette::CANVAS))
                     .font_family(terminal::monospace_family())
                     .line_height(gpui::relative(1.1))
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))

@@ -6129,7 +6129,7 @@ impl ShelluneView {
                 let footer = self.security_dialog_footer(
                     strings.export_choose,
                     if *plain {
-                        Variant::Danger
+                        Variant::Destructive
                     } else {
                         Variant::Primary
                     },
@@ -6171,7 +6171,7 @@ impl ShelluneView {
                         strings.rotate_submit
                     },
                     if *retire {
-                        Variant::Danger
+                        Variant::Destructive
                     } else {
                         Variant::Primary
                     },
@@ -6197,7 +6197,7 @@ impl ShelluneView {
                 refusal,
             } => {
                 let (title, body) = self.security_delete_body(impact, scroll, refusal.as_ref(), cx);
-                let footer = self.security_dialog_footer(strings.delete, Variant::Danger, cx);
+                let footer = self.security_dialog_footer(strings.delete, Variant::Destructive, cx);
                 (title.to_owned(), None, body, footer)
             }
             SecurityDialog::Credential(form) => {
@@ -6317,8 +6317,11 @@ impl ShelluneView {
                             .clone()
                             .map(|reason| security_refusal_banner(reason, metrics)),
                     );
-                let footer =
-                    self.security_dialog_footer(strings.master_disable_action, Variant::Danger, cx);
+                let footer = self.security_dialog_footer(
+                    strings.master_disable_action,
+                    Variant::Destructive,
+                    cx,
+                );
                 (
                     strings.master_disable_title.to_owned(),
                     Some(strings.master_disable_intro.to_owned()),
@@ -6356,7 +6359,7 @@ impl ShelluneView {
                             .clone()
                             .map(|reason| security_refusal_banner(reason, metrics)),
                     );
-                let footer = self.security_dialog_footer(strings.delete, Variant::Danger, cx);
+                let footer = self.security_dialog_footer(strings.delete, Variant::Destructive, cx);
                 (strings.master_reset_title.to_owned(), None, body, footer)
             }
             SecurityDialog::BiometricRisk => {
@@ -6383,9 +6386,22 @@ impl ShelluneView {
         };
 
         let (header, subtitle) =
-            self.modal_header(title, intro, "security.dialog.close", cx, |this, cx| {
-                this.security_close_dialog(cx)
-            });
+            if let Some(SecurityDialog::DeleteRecord { .. } | SecurityDialog::DeleteTrust { .. }) =
+                &self.security.dialog
+            {
+                self.modal_header_asking(
+                    title,
+                    intro,
+                    (Icon::Trash, Tone::Danger),
+                    "security.dialog.close",
+                    cx,
+                    |this, cx| this.security_close_dialog(cx),
+                )
+            } else {
+                self.modal_header(title, intro, "security.dialog.close", cx, |this, cx| {
+                    this.security_close_dialog(cx)
+                })
+            };
         Some(self.modal_with(
             window,
             "security.dialog",
@@ -6598,7 +6614,7 @@ impl ShelluneView {
             )
             || (matches!(self.security.dialog, Some(SecurityDialog::ExportKey { .. }))
                 && self.security.lock.verifying);
-        let submit_button = components::button_with_state(
+        let submit_button = components::dialog_button_with_state(
             primary,
             variant,
             if busy {
@@ -6617,10 +6633,10 @@ impl ShelluneView {
         });
         components::modal_footer(metrics)
             .child(
-                self.text_button(
+                self.dialog_button(
                     SharedString::from("security.dialog.cancel"),
                     strings.cancel,
-                    Variant::Ghost,
+                    Variant::Soft,
                     cx,
                     |this, cx| this.security_close_dialog(cx),
                 )

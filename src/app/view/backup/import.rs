@@ -70,10 +70,10 @@ impl ShelluneView {
                     body,
                     footer
                         .child(
-                            self.text_button(
+                            self.dialog_button(
                                 SharedString::from("backup.import.cancel"),
                                 strings.cancel,
-                                Variant::Ghost,
+                                Variant::Soft,
                                 cx,
                                 |this, cx| this.close_backup(cx),
                             )
@@ -81,10 +81,10 @@ impl ShelluneView {
                             .focus(super::super::files_focus_ring),
                         )
                         .child(
-                            self.text_button(
+                            self.dialog_button(
                                 SharedString::from("backup.import.skip"),
                                 strings.import_skip_secrets,
-                                Variant::Ghost,
+                                Variant::Soft,
                                 cx,
                                 |this, cx| this.skip_backup_secrets(cx),
                             )
@@ -139,10 +139,10 @@ impl ShelluneView {
                     body,
                     footer
                         .child(
-                            self.text_button(
+                            self.dialog_button(
                                 SharedString::from("backup.import.cancel"),
                                 strings.cancel,
-                                Variant::Ghost,
+                                Variant::Soft,
                                 cx,
                                 |this, cx| this.close_backup(cx),
                             )
@@ -644,8 +644,8 @@ impl ShelluneView {
         }
         let (label, variant) = match (mode, preview.confirm_replace) {
             (ApplyMode::Merge, _) => (strings.apply_merge, Variant::Primary),
-            (ApplyMode::Replace, false) => (strings.apply_replace, Variant::Danger),
-            (ApplyMode::Replace, true) => (strings.apply_replace_confirm, Variant::Danger),
+            (ApplyMode::Replace, false) => (strings.apply_replace, Variant::Destructive),
+            (ApplyMode::Replace, true) => (strings.apply_replace_confirm, Variant::Destructive),
         };
         let footer = footer.child(
             div()
@@ -657,10 +657,10 @@ impl ShelluneView {
                 .child(choice)
                 .child(div().flex_1())
                 .child(
-                    self.text_button(
+                    self.dialog_button(
                         SharedString::from("backup.import.cancel"),
                         strings.cancel,
-                        Variant::Ghost,
+                        Variant::Soft,
                         cx,
                         |this, cx| this.close_backup(cx),
                     )
@@ -668,7 +668,7 @@ impl ShelluneView {
                     .focus(super::super::files_focus_ring),
                 )
                 .child(
-                    components::compact_button(label, variant, metrics)
+                    components::dialog_button(label, variant, metrics)
                         .id(if preview.confirm_replace {
                             "backup.import.confirm-replace"
                         } else {

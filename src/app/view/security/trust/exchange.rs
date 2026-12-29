@@ -408,7 +408,7 @@ impl ShelluneView {
             );
         let footer = if added == 0 {
             components::modal_footer(metrics).child(
-                self.text_button(
+                self.dialog_button(
                     "security.dialog.submit".into(),
                     strings.close,
                     Variant::Primary,

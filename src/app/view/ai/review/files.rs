@@ -628,7 +628,7 @@ impl ShelluneView {
             row = row.child(
                 key.button(
                     "ai.diff_review.deny_all",
-                    components::compact_button(strings.approval_deny, Variant::Secondary, metrics),
+                    components::compact_button(strings.approval_deny, Variant::Soft, metrics),
                 )
                 .track_focus(&batch.deny_focus)
                 .tooltip(components::tooltip(wb.ai_diff_reject_batch))
@@ -646,7 +646,7 @@ impl ShelluneView {
                 && i.recheck.as_deref() != Some(i.payload_editor.read(cx).text())
         });
         let (label, variant) = if count == 0 {
-            (wb.ai_diff_reject_batch.to_owned(), Variant::Secondary)
+            (wb.ai_diff_reject_batch.to_owned(), Variant::Soft)
         } else if requires_review {
             (
                 copy::tool_policy_ux::tool_policy_for(locale)

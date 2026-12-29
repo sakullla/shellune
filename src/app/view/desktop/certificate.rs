@@ -279,9 +279,9 @@ impl DesktopPane {
                 .children(remember)
                 .child(div().flex_1())
                 .child(
-                    components::compact_button(
+                    components::dialog_button(
                         strings.desktop_certificate_reject,
-                        Variant::Secondary,
+                        Variant::Soft,
                         metrics,
                     )
                     .id(SharedString::from("desktop.certificate.reject"))
@@ -299,7 +299,7 @@ impl DesktopPane {
                     })),
                 )
                 .child(
-                    components::compact_button(
+                    components::dialog_button(
                         strings.desktop_certificate_trust,
                         Variant::Primary,
                         metrics,

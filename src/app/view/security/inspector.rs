@@ -474,7 +474,7 @@ impl ShelluneView {
                     .child(self.text_button(
                         "security.unbind.cancel".into(),
                         strings.cancel,
-                        Variant::Secondary,
+                        Variant::Soft,
                         cx,
                         |view, cx| {
                             view.security.pending_unbind = None;

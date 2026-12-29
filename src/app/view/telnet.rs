@@ -707,9 +707,10 @@ impl ShelluneView {
         };
         let metrics = self.metrics();
         let strings = copy::telnet_for(self.workspace.locale());
-        let (header, subtitle) = self.modal_header(
+        let (header, subtitle) = self.modal_header_asking(
             strings.confirm_title.to_owned(),
             None,
+            (crate::app::icons::Icon::AlertTriangle, Tone::Warning),
             "telnet.confirm.close",
             cx,
             |this, cx| this.cancel_telnet_plaintext(cx),
@@ -755,17 +756,17 @@ impl ShelluneView {
             .into_any_element();
         let footer = components::modal_footer(metrics)
             .child(
-                self.text_button(
+                self.dialog_button(
                     SharedString::from("telnet.confirm.cancel"),
                     self.strings().host_cancel,
-                    Variant::Ghost,
+                    Variant::Soft,
                     cx,
                     |view, cx| view.cancel_telnet_plaintext(cx),
                 )
                 .h(metrics.control_height()),
             )
             .child(
-                self.text_button(
+                self.dialog_button(
                     SharedString::from("telnet.confirm.connect"),
                     strings.confirm_connect,
                     Variant::Primary,

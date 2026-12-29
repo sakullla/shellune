@@ -7,6 +7,9 @@ use crate::app::view::shell::{PickerItem, PickerKind};
 use gpui::{Pixels, ScrollStrategy};
 
 const MIN_LIST_HEIGHT: f32 = 260.0;
+/// The same with a record's details beside the list. Both scroll on their own, and the
+/// commands under the details stay in view in the shortest window.
+const MIN_DETAIL_HEIGHT: f32 = 200.0;
 const SEARCH_MIN_WIDTH: f32 = 196.0;
 const USAGE_WIDTH: f32 = 157.0;
 const DATE_WIDTH: f32 = 88.0;
@@ -326,7 +329,11 @@ impl ShelluneView {
             .gap(metrics.roomy(spacing::BASE, spacing::LOOSE))
             .debug_selector(|| "security.split".to_owned())
             .flex_1()
-            .min_h(metrics.scale(MIN_LIST_HEIGHT))
+            .min_h(metrics.scale(if inspector {
+                MIN_DETAIL_HEIGHT
+            } else {
+                MIN_LIST_HEIGHT
+            }))
             .when(independent, |el| el.min_h_0().overflow_hidden())
             .child(list);
         if let Some(card) = detail {

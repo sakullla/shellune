@@ -72,6 +72,8 @@ fn buttons(metrics: Metrics) -> Div {
             Variant::Primary => "Primary",
             Variant::Secondary => "Secondary",
             Variant::Ghost => "Ghost",
+            Variant::Soft => "Soft",
+            Variant::Destructive => "Destructive",
             Variant::Danger => "Danger",
             Variant::Icon => "Icon",
         };

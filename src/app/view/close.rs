@@ -295,8 +295,14 @@ impl ShelluneView {
             CloseScope::Application => view.cancel_close_app(cx),
             CloseScope::Session(_) => view.cancel_close_session(cx),
         };
-        let (header, subtitle) =
-            self.modal_header(headline.to_owned(), None, dismiss, cx, cancel_action);
+        let (header, subtitle) = self.modal_header_asking(
+            headline.to_owned(),
+            None,
+            (Icon::AlertTriangle, Tone::Warning),
+            dismiss,
+            cx,
+            cancel_action,
+        );
         let body = list
             .px(metrics.space(spacing::LOOSE))
             .pt(metrics.space(spacing::TIGHT))

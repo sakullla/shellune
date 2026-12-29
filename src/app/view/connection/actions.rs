@@ -16,7 +16,7 @@ impl ShelluneView {
         let state = self.remote.as_ref().map(|panel| panel.status().clone());
         let metrics = self.metrics();
         components::tab_button(
-            components::button(label, variant, metrics)
+            components::dialog_button(label, variant, metrics)
                 .id(id)
                 .debug_selector(move || id.to_owned())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -59,14 +59,14 @@ impl ShelluneView {
             RemoteStatus::Connecting => row.child(button(
                 "remote.cancel",
                 strings.remote_cancel_attempt,
-                Variant::Ghost,
+                Variant::Soft,
                 Self::close_remote,
             )),
             RemoteStatus::VerifyingHost(_) => row
                 .child(button(
                     "remote.trust.reject",
                     strings.trust_reject,
-                    Variant::Secondary,
+                    Variant::Soft,
                     |view, cx| view.answer_trust(false, cx),
                 ))
                 .child(button(
@@ -79,7 +79,7 @@ impl ShelluneView {
                 .child(button(
                     "remote.proxy.refuse",
                     strings.remote_proxy_refuse,
-                    Variant::Secondary,
+                    Variant::Soft,
                     |view, cx| view.answer_proxy(false, cx),
                 ))
                 .child(button(
@@ -92,7 +92,7 @@ impl ShelluneView {
                 .child(button(
                     "remote.challenge.cancel",
                     strings.remote_challenge_cancel,
-                    Variant::Ghost,
+                    Variant::Soft,
                     Self::cancel_auth_challenge,
                 ))
                 .child(button(
@@ -105,7 +105,7 @@ impl ShelluneView {
                 .child(button(
                     "remote.x11.answer.cancel",
                     strings.x11_trusted_cancel,
-                    Variant::Ghost,
+                    Variant::Soft,
                     |view, cx| view.answer_x11(X11Answer::Cancel, cx),
                 ))
                 .child(button(
@@ -122,9 +122,9 @@ impl ShelluneView {
                 )),
             RemoteStatus::Failed(failure) if failure.identity_change().is_some() => {
                 if self.replacing_current_identity() {
-                    row.child(components::button_with_state(
+                    row.child(components::dialog_button_with_state(
                         wb.remote_replace_confirm,
-                        Variant::Danger,
+                        Variant::Destructive,
                         ControlState::Loading,
                         metrics,
                     ))
@@ -132,7 +132,7 @@ impl ShelluneView {
                     row.child(button(
                         "remote.identity.keep",
                         wb.remote_replace_cancel,
-                        Variant::Secondary,
+                        Variant::Soft,
                         |view, cx| {
                             view.cancel_identity_review(cx);
                         },
@@ -140,20 +140,20 @@ impl ShelluneView {
                     .child(button(
                         "remote.identity.confirm",
                         wb.remote_replace_confirm,
-                        Variant::Danger,
+                        Variant::Destructive,
                         Self::confirm_identity_review,
                     ))
                 } else {
                     row.child(button(
                         "remote.dismiss",
                         strings.palette_key_close,
-                        Variant::Secondary,
+                        Variant::Soft,
                         Self::close_remote,
                     ))
                     .child(button(
                         "remote.identity.replace",
                         copy::ux().identity_replace,
-                        Variant::Danger,
+                        Variant::Destructive,
                         Self::begin_identity_review,
                     ))
                 }
@@ -161,7 +161,7 @@ impl ShelluneView {
             RemoteStatus::Failed(failure) if !failure.retryable() => row.child(button(
                 "remote.dismiss",
                 strings.palette_key_close,
-                Variant::Ghost,
+                Variant::Soft,
                 Self::close_remote,
             )),
             RemoteStatus::Failed(failure) if !failure.sign_in() && !self.remote_edit_auth => row
@@ -204,7 +204,7 @@ impl ShelluneView {
                             .child(self.security_strings().lock_state_verifying),
                     )
                     .child(
-                        components::button_with_state(
+                        components::dialog_button_with_state(
                             label,
                             Variant::Primary,
                             ControlState::Loading,
@@ -230,7 +230,7 @@ impl ShelluneView {
                     row.child(button(
                         "remote.cancel",
                         strings.host_cancel,
-                        Variant::Ghost,
+                        Variant::Soft,
                         Self::close_remote,
                     ))
                     .child(button(selector, label, Variant::Primary, run))

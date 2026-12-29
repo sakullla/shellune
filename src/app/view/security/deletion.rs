@@ -151,11 +151,7 @@ impl ShelluneView {
                 el.child(security_refusal_banner(reason.clone(), metrics))
             })
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .min_w_0()
+                components::dialog_subject(metrics)
                     .gap(metrics.space(spacing::HALF))
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(

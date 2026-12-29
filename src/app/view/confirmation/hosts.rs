@@ -61,9 +61,14 @@ impl ShelluneView {
         };
 
         let prefix = subject.prefix();
-        let (header, subtitle) = self.modal_header(title, None, close, cx, move |view, cx| {
-            view.cancel_question(subject, cx)
-        });
+        let (header, subtitle) = self.modal_header_asking(
+            title,
+            None,
+            (Icon::Trash, Tone::Danger),
+            close,
+            cx,
+            move |view, cx| view.cancel_question(subject, cx),
+        );
         let body = div()
             .flex()
             .flex_col()
@@ -74,7 +79,8 @@ impl ShelluneView {
             .px(metrics.space(spacing::LOOSE))
             .pt(metrics.space(spacing::TIGHT))
             .pb(metrics.space(spacing::BASE))
-            .child(records)
+            // What is lost is said before the records: a long list scrolls, the consequence
+            // stays in view.
             .child(
                 div()
                     .w_full()
@@ -84,6 +90,7 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
                     .child(explanation),
             )
+            .child(components::dialog_subject(metrics).child(records))
             .when(notes > 0, |body| {
                 body.child(
                     components::banner(Tone::Warning, metrics)

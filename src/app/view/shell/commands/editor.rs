@@ -387,9 +387,10 @@ impl ShelluneView {
         let metrics = self.metrics();
         let name = editor.name.read(cx).text().trim().to_owned();
         let destructive = self.snippet_panel.destructive;
-        let (header, subtitle) = self.modal_header(
+        let (header, subtitle) = self.modal_header_asking(
             labels.discard_title.to_owned(),
             None,
+            (Icon::AlertTriangle, Tone::Warning),
             "snippet.discard.close",
             cx,
             Self::resume_command,
@@ -413,10 +414,10 @@ impl ShelluneView {
             .into_any_element();
         let footer = components::modal_footer(metrics)
             .child(
-                self.text_button(
+                self.dialog_button(
                     "snippet.discard.keep".into(),
                     labels.continue_editing,
-                    Variant::Secondary,
+                    Variant::Soft,
                     cx,
                     Self::resume_command,
                 )
@@ -427,10 +428,10 @@ impl ShelluneView {
                 }),
             )
             .child(
-                self.text_button(
+                self.dialog_button(
                     "snippet.discard.confirm".into(),
                     labels.discard,
-                    Variant::Danger,
+                    Variant::Destructive,
                     cx,
                     Self::abandon_command,
                 )
@@ -699,7 +700,7 @@ impl ShelluneView {
             } else {
                 ux.snippet_save
             };
-            self.text_button(
+            self.dialog_button(
                 "snippet.editor.save".into(),
                 label,
                 Variant::Primary,
@@ -708,7 +709,7 @@ impl ShelluneView {
             )
             .tooltip(components::tooltip(format!("{label} ({save_key})")))
         } else {
-            components::compact_button_with_state(
+            components::dialog_button_with_state(
                 ux.snippet_save,
                 Variant::Primary,
                 components::ControlState::Disabled,
@@ -719,10 +720,10 @@ impl ShelluneView {
         };
         components::modal_footer(metrics)
             .child(div().flex_1().min_w_0().children(problem))
-            .child(self.text_button(
+            .child(self.dialog_button(
                 "snippet.editor.cancel".into(),
                 ux.fwd_cancel,
-                Variant::Ghost,
+                Variant::Soft,
                 cx,
                 Self::close_snippet_editor,
             ))

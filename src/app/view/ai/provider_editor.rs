@@ -792,9 +792,9 @@ impl ShelluneView {
                             .child(strings.provider_discard_prompt),
                     )
                     .child(
-                        components::compact_button(
+                        components::dialog_button(
                             strings.provider_keep_editing,
-                            Variant::Ghost,
+                            Variant::Soft,
                             metrics,
                         )
                         .id("settings.ai.editor.keep")
@@ -808,9 +808,9 @@ impl ShelluneView {
                         )),
                     )
                     .child(
-                        components::compact_button(
+                        components::dialog_button(
                             strings.provider_discard_confirm,
-                            Variant::Danger,
+                            Variant::Destructive,
                             metrics,
                         )
                         .id("settings.ai.editor.discard")
@@ -974,9 +974,9 @@ impl ShelluneView {
                     .items_center()
                     .gap(metrics.scale(spacing::TIGHT))
                     .child(
-                        components::compact_button_with_state(
+                        components::dialog_button_with_state(
                             strings.cancel,
-                            Variant::Ghost,
+                            Variant::Soft,
                             if save_pending {
                                 ControlState::Disabled
                             } else {
@@ -1002,7 +1002,7 @@ impl ShelluneView {
                         }),
                     )
                     .child(
-                        components::compact_button_with_state(
+                        components::dialog_button_with_state(
                             if save_pending {
                                 strings.saving_provider
                             } else {

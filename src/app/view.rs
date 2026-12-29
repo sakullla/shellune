@@ -18486,6 +18486,21 @@ impl ShelluneView {
             .on_click(cx.listener(move |this, _event, _window, cx| click(this, cx)))
     }
 
+    /// [`Self::text_button`] at the size of an answer in a dialog's foot.
+    fn dialog_button(
+        &self,
+        id: SharedString,
+        label: impl Into<SharedString>,
+        variant: Variant,
+        cx: &mut Context<Self>,
+        click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        components::dialog_action(
+            self.text_button(id, label, variant, cx, click),
+            self.metrics(),
+        )
+    }
+
     /// A secondary row action as a square icon with its name in a tooltip, so the
     /// row's one labelled button is the action people come for. A destructive
     /// action turns the danger colour under the pointer.
@@ -25342,7 +25357,7 @@ impl ShelluneView {
                         .child(
                             components::compact_button(
                                 sftp_ux.edit_conflict_reload,
-                                Variant::Secondary,
+                                Variant::Soft,
                                 metrics,
                             )
                             .id("files.edit.reconnect_reload")
@@ -25418,7 +25433,7 @@ impl ShelluneView {
                                 .child(
                                     components::compact_button(
                                         sftp_ux.edit_conflict_reload,
-                                        Variant::Secondary,
+                                        Variant::Soft,
                                         metrics,
                                     )
                                     .id("files.edit.reload_remote")

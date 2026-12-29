@@ -285,14 +285,14 @@ impl ShelluneView {
         };
         let save = if !over {
             components::tab_button(
-                components::button(strings.tab_rename_save, Variant::Primary, metrics)
+                components::dialog_button(strings.tab_rename_save, Variant::Primary, metrics)
                     .id("tab.rename.save")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.submit_tab_rename(tab, window, cx)
                     })),
             )
         } else {
-            components::button_with_state(
+            components::dialog_button_with_state(
                 strings.tab_rename_save,
                 Variant::Primary,
                 components::ControlState::Disabled,
@@ -304,7 +304,7 @@ impl ShelluneView {
             .child(restore.debug_selector(|| "tab.rename.auto".to_owned()))
             .child(div().flex_1())
             .child(components::tab_button(
-                components::button(copy::ux().fwd_cancel, Variant::Ghost, metrics)
+                components::dialog_button(copy::ux().fwd_cancel, Variant::Soft, metrics)
                     .id("tab.rename.cancel")
                     .debug_selector(|| "tab.rename.cancel".to_owned())
                     .on_click(cx.listener(|view, _, window, cx| view.close_tab_rename(window, cx))),
