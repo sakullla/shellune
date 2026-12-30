@@ -291,8 +291,15 @@ impl ApplyPlan {
                 next.hosts.records().into_iter().map(|r| (r.id(), r)),
             ),
             groups: diff(
-                local.groups.paths().iter().map(|path| (path.clone(), ())),
-                next.groups.paths().iter().map(|path| (path.clone(), ())),
+                local
+                    .groups
+                    .paths()
+                    .iter()
+                    .map(|path| (path.clone(), local.groups.defaults_for(path).cloned())),
+                next.groups
+                    .paths()
+                    .iter()
+                    .map(|path| (path.clone(), next.groups.defaults_for(path).cloned())),
             ),
             forwards: diff(
                 local.forwards.rules().iter().map(|rule| (rule.id(), rule)),
@@ -480,7 +487,7 @@ impl ApplyPlan {
         self.hosts
     }
 
-    /// Groups (only added or removed; a group has nothing to update).
+    /// Groups (added, removed, or whose group defaults changed).
     #[must_use]
     pub fn groups(&self) -> Change {
         self.groups
@@ -1130,6 +1137,13 @@ fn plan_groups(
                 })?;
         }
     }
+    for (path, defaults) in incoming.defaults() {
+        groups
+            .set_defaults(path, Some(defaults.clone()))
+            .map_err(|error| PortableError::Corrupt {
+                reason: error.to_string(),
+            })?;
+    }
     Ok(groups)
 }
 
@@ -1578,6 +1592,155 @@ mod tests {
         );
         assert_eq!(data.load().expect("loads"), local);
         let _ = std::fs::remove_dir_all(root);
+
+        // Group defaults export/import via ApplyPlan (Merge & Replace) and Vault reference scanning (R5).
+        let prod = shellune_core::GroupPath::parse("Prod").expect("path");
+        let dev = shellune_core::GroupPath::parse("Dev").expect("path");
+        let mut local_groups = GroupBook::from_paths([prod.clone(), dev.clone()]).expect("groups");
+        let mut dev_defaults = shellune_core::GroupDefaults::new();
+        dev_defaults.set_user(Some("devuser")).expect("user");
+        local_groups
+            .set_defaults(&dev, Some(dev_defaults.clone()))
+            .expect("dev defaults");
+
+        let mut incoming_groups = GroupBook::from_paths([prod.clone()]).expect("groups");
+        let key_id = shellune_core::KeyId::new();
+        let cred_id = shellune_core::CredentialId::new();
+        let mut prod_defaults = shellune_core::GroupDefaults::new();
+        prod_defaults.set_user(Some("ops")).expect("user");
+        prod_defaults.set_auth(Some(shellune_core::AuthMethodKind::ManagedKey));
+        prod_defaults.set_managed_key_id(Some(key_id));
+        prod_defaults
+            .set_proxy(Some(
+                shellune_core::ProxyConfig::new(
+                    shellune_core::ProxyKind::Socks5,
+                    "proxy.corp",
+                    1080,
+                )
+                .expect("proxy")
+                .with_sign_in("px", Some(cred_id))
+                .expect("sign-in"),
+            ))
+            .expect("proxy");
+        incoming_groups
+            .set_defaults(&prod, Some(prod_defaults.clone()))
+            .expect("prod defaults");
+
+        let local_state = LocalState {
+            groups: local_groups,
+            ..LocalState::default()
+        };
+        let incoming_state = LocalState {
+            groups: incoming_groups,
+            ..LocalState::default()
+        };
+        let doc = ShelluneData::export_from_vault(
+            &incoming_state,
+            &ExportOptions::new(Platform::Linux),
+            None,
+            None,
+        )
+        .expect("export")
+        .document;
+        let round_tripped = ShelluneData::from_json(&doc.to_json().expect("json")).expect("parse");
+        assert_eq!(
+            round_tripped.shared().groups().defaults_for(&prod),
+            Some(&prod_defaults)
+        );
+        let merge_plan = round_tripped
+            .plan(&local_state, Platform::Linux, ApplyMode::Merge, None)
+            .expect("merge plan");
+        assert_eq!(merge_plan.groups().updated, 1);
+        assert_eq!(
+            merge_plan.result().groups.defaults_for(&prod),
+            Some(&prod_defaults)
+        );
+        assert_eq!(
+            merge_plan.result().groups.defaults_for(&dev),
+            Some(&dev_defaults)
+        );
+
+        let replace_plan = round_tripped
+            .plan(&local_state, Platform::Linux, ApplyMode::Replace, None)
+            .expect("replace plan");
+        assert_eq!(replace_plan.groups().removed, 1);
+        assert!(replace_plan.result().groups.defaults_for(&dev).is_none());
+
+        // VaultContent reference scanning covers group default keys and credentials.
+        assert_eq!(
+            VaultContent::group_key_references(&merge_plan.result().groups, key_id),
+            vec![prod.clone()]
+        );
+        assert_eq!(
+            VaultContent::group_credential_references(&merge_plan.result().groups, cred_id),
+            vec![prod.clone()]
+        );
+        let empty_vault = VaultContent::new();
+        assert!(
+            empty_vault
+                .validate_group_references(&merge_plan.result().groups)
+                .is_err(),
+            "missing vault key referenced by group default must fail validation"
+        );
+
+        // GroupStore & GroupService disk compatibility: v1 stays v1, v2 with defaults
+        // loads/saves, rename migrates defaults, delete materializes inherited user so
+        // hosts.json remains loadable, and v3 is refused.
+        let g_root = scratch("group-defaults-disk");
+        let service = crate::GroupService::at(&g_root);
+        let v1_bytes = "{\n  \"version\": 1,\n  \"groups\": [\n    \"Prod\"\n  ]\n}";
+        std::fs::create_dir_all(&g_root).expect("dir");
+        std::fs::write(service.groups().path(), v1_bytes).expect("write v1");
+        let loaded_v1 = service.groups().load().expect("loads v1");
+        assert_eq!(loaded_v1.effective_version(), 1);
+        service.groups().save(&loaded_v1).expect("save v1");
+        assert_eq!(
+            std::fs::read_to_string(service.groups().path()).expect("read v1"),
+            v1_bytes,
+            "v1 groups.json without defaults must remain byte-for-byte identical"
+        );
+
+        let saved_v2 = service
+            .set_group_defaults(&loaded_v1, &prod, Some(prod_defaults.clone()))
+            .expect("save v2");
+        assert_eq!(saved_v2.effective_version(), 2);
+        let reloaded_v2 = service.groups().load().expect("reloads v2");
+        assert_eq!(reloaded_v2.defaults_for(&prod), Some(&prod_defaults));
+
+        // Deleting Prod while moving an inheriting host to ungrouped materializes "ops"
+        // onto the host so hosts.json reloads cleanly.
+        let inherited_host =
+            HostConfig::new_in_group("db-01", "10.0.2.10", 22, None::<String>, prod.clone())
+                .expect("host");
+        let host_id = inherited_host.id();
+        let hosts_before = HostBook::from_hosts(vec![inherited_host]).expect("book");
+        service.hosts().save(&hosts_before).expect("save hosts");
+        let (deleted_update, _) = service
+            .delete_group(&hosts_before, &reloaded_v2, &prod, None)
+            .expect("delete group");
+        assert_eq!(
+            deleted_update.hosts.host(host_id).expect("host").user(),
+            "ops"
+        );
+        let (disk_hosts, disk_groups) = service.load().expect("reloads after delete");
+        assert_eq!(disk_hosts.host(host_id).expect("host").user(), "ops");
+        assert!(disk_groups.is_empty());
+
+        // Newer format version (v3) is refused cleanly.
+        std::fs::write(
+            service.groups().path(),
+            r#"{"version": 3, "groups": ["Prod"]}"#,
+        )
+        .expect("write v3");
+        assert!(matches!(
+            service.groups().load(),
+            Err(crate::PersistError::UnsupportedVersion {
+                found: 3,
+                supported: 2,
+                ..
+            })
+        ));
+        let _ = std::fs::remove_dir_all(g_root);
     }
 
     #[test]

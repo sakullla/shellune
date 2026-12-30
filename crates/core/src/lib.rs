@@ -94,7 +94,8 @@ pub use forward::{
     ForwardBookError, ForwardBuildError, ForwardFault, ForwardKind, ForwardRule,
 };
 pub use group::{
-    GROUP_SEPARATOR, GROUPS_FORMAT_VERSION, GroupBook, GroupBookError, GroupPath, GroupPathError,
+    GROUP_SEPARATOR, GROUPS_FORMAT_VERSION, GROUPS_MAX_FORMAT_VERSION, GROUPS_V2_FORMAT_VERSION,
+    GroupBook, GroupBookError, GroupDefaults, GroupDefaultsError, GroupPath, GroupPathError,
     MAX_GROUP_DEPTH, MAX_GROUP_SEGMENT_CHARS,
 };
 pub use highlight::{
@@ -108,13 +109,15 @@ pub use host::{
     AutoReconnectConfig, ConnectionRecord, ConnectionValidationError,
     DEFAULT_AUTO_RECONNECT_INITIAL_DELAY_SECS, DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS,
     DEFAULT_AUTO_RECONNECT_MAX_DELAY_SECS, DEFAULT_RDP_PORT, DEFAULT_SERIAL_BAUD, DEFAULT_SSH_PORT,
-    DEFAULT_TELNET_PORT, DEFAULT_VNC_PORT, HostConfig, HostValidationError, JumpFault,
-    MAX_AUTO_RECONNECT_INITIAL_DELAY_SECS, MAX_AUTO_RECONNECT_MAX_ATTEMPTS,
-    MAX_AUTO_RECONNECT_MAX_DELAY_SECS, MAX_HOST_TAG_CHARS, MAX_HOST_TAGS, MAX_SERIAL_BAUD,
-    MAX_SERIAL_DATA_BITS, MIN_SERIAL_BAUD, MIN_SERIAL_DATA_BITS, Port, ProtocolKind,
-    RdpCertificatePolicy, RdpConfig, SerialConfig, SerialFlow, SerialNewline, SerialParity,
-    SerialStopBits, SshSecurityProfile, TelnetConfig, VncConfig, VncSecurity, X11Forwarding,
-    connection_jump_fault, jump_faults, normalize_host_tags,
+    DEFAULT_TELNET_PORT, DEFAULT_VNC_PORT, EffectiveHost, FieldSource, GlobalHostDefaults,
+    HostConfig, HostValidationError, JumpFault, MAX_AUTO_RECONNECT_INITIAL_DELAY_SECS,
+    MAX_AUTO_RECONNECT_MAX_ATTEMPTS, MAX_AUTO_RECONNECT_MAX_DELAY_SECS, MAX_HOST_TAG_CHARS,
+    MAX_HOST_TAGS, MAX_SERIAL_BAUD, MAX_SERIAL_DATA_BITS, MIN_SERIAL_BAUD, MIN_SERIAL_DATA_BITS,
+    Port, ProtocolKind, RdpCertificatePolicy, RdpConfig, SerialConfig, SerialFlow, SerialNewline,
+    SerialParity, SerialStopBits, SshSecurityProfile, TelnetConfig, VncConfig, VncSecurity,
+    X11Forwarding, connection_jump_fault, connection_jump_fault_with_groups, effective_jumps,
+    jump_faults, jump_faults_with_groups, normalize_host_tags, resolve_effective_host,
+    resolve_group_defaults, validate_group_jumps,
 };
 pub use ids::{
     AiProviderId, CredentialId, ExternalMcpServerId, ForwardId, HostId, KeyId, NoteId, PaneId,

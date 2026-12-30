@@ -24,8 +24,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shellune_core::{
     AiProviderConfig, AiProviderId, AiSecretMeta, AuthMethodKind, ConnectionRecord, CredentialId,
-    CredentialMeta, ExternalMcpServerId, HostConfig, HostId, HostSecretMeta, KeyId, ManagedKeyMeta,
-    SecretString, VaultCatalog, VaultRecordVersion, VaultTombstone,
+    CredentialMeta, ExternalMcpServerId, GroupBook, GroupPath, HostConfig, HostId, HostSecretMeta,
+    KeyId, ManagedKeyMeta, SecretString, VaultCatalog, VaultRecordVersion, VaultTombstone,
 };
 use zeroize::Zeroize as _;
 use zeroize::Zeroizing;
@@ -1047,6 +1047,97 @@ impl VaultContent {
             ));
         }
         self.trust.validate().map_err(invalid)?;
+        Ok(())
+    }
+
+    /// Every group whose default configuration references the given managed key (R5).
+    #[must_use]
+    pub fn group_key_references(groups: &GroupBook, key_id: KeyId) -> Vec<GroupPath> {
+        groups.groups_using_key(key_id)
+    }
+
+    /// Every group whose default configuration references the given shared credential
+    /// (directly or via a group default proxy) (R5).
+    #[must_use]
+    pub fn group_credential_references(
+        groups: &GroupBook,
+        credential_id: CredentialId,
+    ) -> Vec<GroupPath> {
+        groups.groups_using_credential(credential_id)
+    }
+
+    /// Validates that every Vault key and shared credential referenced by group defaults
+    /// in `groups` exists and is live in this vault (R5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultStoreError::Invalid`] naming the first missing, deleted, or
+    /// auth-incompatible group reference.
+    pub fn validate_group_references(&self, groups: &GroupBook) -> Result<(), VaultStoreError> {
+        let invalid = |reason: String| VaultStoreError::Invalid { reason };
+        for (path, defaults) in groups.defaults() {
+            if let Some(key_id) = defaults.managed_key_id() {
+                match self.keys.get(&key_id) {
+                    None => {
+                        return Err(invalid(format!(
+                            "the group {path} references missing managed key {key_id}"
+                        )));
+                    }
+                    Some(record) if !record.meta.is_live() => {
+                        return Err(invalid(format!(
+                            "the group {path} references deleted managed key {key_id}"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+                if let Some(auth) = defaults.auth()
+                    && !auth.supports_managed_key()
+                {
+                    return Err(invalid(format!(
+                        "the group {path} keeps a managed key reference without a sign-in method that reads it"
+                    )));
+                }
+            }
+            for credential_id in defaults.vault_credentials() {
+                match self.credentials.get(&credential_id) {
+                    None => {
+                        return Err(invalid(format!(
+                            "the group {path} references missing shared credential {credential_id}"
+                        )));
+                    }
+                    Some(record) if !record.meta.is_live() => {
+                        return Err(invalid(format!(
+                            "the group {path} references deleted shared credential {credential_id}"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if defaults.credential_id().is_some()
+                && let Some(auth) = defaults.auth()
+                && !matches!(auth, AuthMethodKind::Password | AuthMethodKind::Auto)
+            {
+                return Err(invalid(format!(
+                    "the group {path} keeps a shared credential reference without a sign-in method that reads it"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates both connection-record references and group-default references against
+    /// this vault (R5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultStoreError::Invalid`] naming the first invalid reference.
+    pub fn validate_for_records_and_groups(
+        &self,
+        records: &[ConnectionRecord],
+        groups: &GroupBook,
+    ) -> Result<(), VaultStoreError> {
+        self.validate_for_records(records)?;
+        self.validate_group_references(groups)?;
         Ok(())
     }
 }

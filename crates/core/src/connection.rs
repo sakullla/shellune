@@ -216,6 +216,23 @@ impl HostConnection {
             && self.connect_timeout_secs.is_none()
     }
 
+    /// Combines this record over a lower-priority fallback (for example a host override
+    /// over a group default, or a child group over its parent group) (R5).
+    ///
+    /// Each field stated in `self` wins; any field left `None` falls through to
+    /// `fallback`. In particular, an explicit `Some(0)` keepalive interval in `self`
+    /// keeps keepalive off even when `fallback` sets a positive interval.
+    #[must_use]
+    pub fn merged_over(self, fallback: Self) -> Self {
+        Self {
+            keepalive_interval_secs: self
+                .keepalive_interval_secs
+                .or(fallback.keepalive_interval_secs),
+            keepalive_max_misses: self.keepalive_max_misses.or(fallback.keepalive_max_misses),
+            connect_timeout_secs: self.connect_timeout_secs.or(fallback.connect_timeout_secs),
+        }
+    }
+
     /// Sets or clears the keepalive interval. `Some(0)` turns keepalive off.
     ///
     /// # Errors
@@ -386,6 +403,23 @@ impl ConnectionDefaults {
                     .unwrap_or(self.connect_timeout_secs),
             )),
         }
+    }
+
+    /// The policy one host is dialled with when combining host overrides over group
+    /// defaults over these global defaults (R5, R20).
+    #[must_use]
+    pub fn policy_for_layers(
+        &self,
+        host: Option<HostConnection>,
+        group: Option<HostConnection>,
+    ) -> ConnectionPolicy {
+        let merged = match (host, group) {
+            (Some(host), Some(group)) => Some(host.merged_over(group)),
+            (Some(host), None) => Some(host),
+            (None, Some(group)) => Some(group),
+            (None, None) => None,
+        };
+        self.policy_for(merged)
     }
 }
 
@@ -582,5 +616,25 @@ mod tests {
                 );
             }
         }
+
+        // Three-layer overlay: host override -> group default -> global default (R5).
+        let global = ConnectionDefaults::new(30, 3, 20).expect("valid defaults");
+        let parent_group = own(Some(15), None, Some(10));
+        let child_group = own(None, Some(5), None);
+        let merged_group = child_group.merged_over(parent_group);
+        let inherited = global.policy_for_layers(None, Some(merged_group));
+        assert_eq!(
+            inherited.keepalive_interval(),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(inherited.keepalive_max(), 5);
+        assert_eq!(inherited.connect_timeout(), Duration::from_secs(10));
+
+        // Host explicit keepalive-off beats group's positive interval while preserving
+        // group's connect timeout.
+        let host_off =
+            global.policy_for_layers(Some(HostConnection::keepalive_off()), Some(merged_group));
+        assert_eq!(host_off.keepalive_interval(), None);
+        assert_eq!(host_off.connect_timeout(), Duration::from_secs(10));
     }
 }

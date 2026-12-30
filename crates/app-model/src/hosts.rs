@@ -7,12 +7,14 @@
 use std::collections::BTreeSet;
 
 use shellune_core::{
-    AuthMethodKind, ConnectionDefaults, ConnectionRecord, ConnectionValueError, CredentialId,
-    DEFAULT_KEEPALIVE_INTERVAL_SECS, GroupBook, GroupPath, HostConfig, HostConnection, HostId,
-    KeyId, MAX_CONNECT_TIMEOUT_SECS, MAX_KEEPALIVE_INTERVAL_SECS, MAX_KEEPALIVE_MAX_MISSES, Port,
-    ProtocolKind, ProxyConfig, ProxyKind, ProxyProblem, RdpCertificatePolicy, RdpConfig,
-    SerialConfig, SerialFlow, SerialParity, SerialStopBits, SshSecurityProfile, TelnetConfig,
-    TransferProtocol, VncConfig, VncSecurity, X11Forwarding,
+    AuthMethodKind, AutoReconnectConfig, ConnectionDefaults, ConnectionRecord,
+    ConnectionValueError, CredentialId, DEFAULT_KEEPALIVE_INTERVAL_SECS, EffectiveHost,
+    GlobalHostDefaults, GroupBook, GroupDefaults, GroupDefaultsError, GroupPath, HostConfig,
+    HostConnection, HostId, KeyId, MAX_CONNECT_TIMEOUT_SECS, MAX_KEEPALIVE_INTERVAL_SECS,
+    MAX_KEEPALIVE_MAX_MISSES, Port, ProtocolKind, ProxyConfig, ProxyKind, ProxyProblem,
+    RdpCertificatePolicy, RdpConfig, SerialConfig, SerialFlow, SerialParity, SerialStopBits,
+    SshSecurityProfile, TabAccent, TelnetConfig, TransferProtocol, VncConfig, VncSecurity,
+    X11Forwarding, resolve_group_defaults, validate_group_jumps,
 };
 use shellune_storage::{
     DEFAULT_CONFIG_TEXT, Duplicate, HostBook, HostEdit, ImportCandidate, ImportClient,
@@ -976,6 +978,8 @@ pub struct HostDraft {
     identity: String,
     /// How the host signs in.
     auth: AuthMethodKind,
+    /// Whether this host inherits its authentication method from its group hierarchy (R5).
+    inherit_auth: bool,
     /// The vault key the host signs in with, when the method is the vault's.
     ///
     /// Kept as the stable identifier only: the key body stays in the vault and is
@@ -1052,6 +1056,7 @@ impl HostDraft {
             // A new host signs in the way most servers expect without being told: the
             // agent, the usual keys, then a password if one is typed.
             auth: AuthMethodKind::Auto,
+            inherit_auth: false,
             managed_key: None,
             credential: None,
             remember: true,
@@ -1100,6 +1105,7 @@ impl HostDraft {
             } else {
                 AuthMethodKind::Password
             }),
+            inherit_auth: false,
             // A host that names a vault record keeps naming it: the reference is
             // the stable part, not the secret behind it.
             managed_key: host.managed_key_id(),
@@ -1122,6 +1128,56 @@ impl HostDraft {
             login_script: host.login_script().to_vec(),
             triggers: host.triggers().to_vec(),
         }
+    }
+
+    /// A form filled with a saved host, preserving group auth inheritance when the host
+    /// leaves its own auth unset inside a group (R5).
+    #[must_use]
+    pub fn edit_with_groups(host: &HostConfig, groups: &GroupBook) -> Self {
+        let mut draft = Self::edit(host);
+        if host.auth().is_none()
+            && let Some(path) = host.group_path()
+            && resolve_group_defaults(&path, groups, GlobalHostDefaults::default())
+                .auth
+                .is_some()
+        {
+            draft.inherit_auth = true;
+        }
+        draft
+    }
+
+    /// Whether the form leaves authentication unset to inherit from its group (R5).
+    #[must_use]
+    pub fn inherits_auth(&self) -> bool {
+        self.inherit_auth
+    }
+
+    /// Enables or disables group authentication inheritance on this draft (R5).
+    pub fn set_inherit_auth(&mut self, inherit: bool) -> bool {
+        let changed = self.inherit_auth != inherit;
+        self.inherit_auth = inherit;
+        changed
+    }
+
+    /// Parsed canonical group path currently entered in the form, when valid and non-empty.
+    #[must_use]
+    pub fn parsed_group_path(&self) -> Option<GroupPath> {
+        let text = self.group.trim();
+        (!text.is_empty())
+            .then(|| GroupPath::parse(text).ok())
+            .flatten()
+    }
+
+    /// Preview of inherited defaults and per-field provenance for the group path
+    /// currently entered in this draft (R5).
+    #[must_use]
+    pub fn inherited_preview(
+        &self,
+        groups: &GroupBook,
+        global: GlobalHostDefaults,
+    ) -> Option<EffectiveHost> {
+        let path = self.parsed_group_path()?;
+        Some(resolve_group_defaults(&path, groups, global))
     }
 
     /// The login script the form holds (R3).
@@ -1260,8 +1316,9 @@ impl HostDraft {
 
     /// Chooses how the host signs in, returning whether it changed.
     pub fn set_auth(&mut self, auth: AuthMethodKind) -> bool {
-        let changed = self.auth != auth;
+        let changed = self.auth != auth || self.inherit_auth;
         self.auth = auth;
+        self.inherit_auth = false;
         if changed {
             // The same clearing rule the host record itself applies: a method that
             // cannot read a reference does not keep it (ADR-1).
@@ -1503,6 +1560,17 @@ impl HostDraft {
         &self,
         existing: Option<&HostConfig>,
     ) -> Option<(Result<HostField, ConnectionField>, String)> {
+        self.first_problem_with_groups(existing, &GroupBook::new())
+    }
+
+    /// Like [`Self::first_problem`], allowing a blank login user when the host's group
+    /// hierarchy in `groups` supplies a default login user (R5).
+    #[must_use]
+    pub fn first_problem_with_groups(
+        &self,
+        existing: Option<&HostConfig>,
+        groups: &GroupBook,
+    ) -> Option<(Result<HostField, ConnectionField>, String)> {
         let address_trimmed = self.address.trim();
         if address_trimmed.is_empty() || address_trimmed.chars().any(char::is_whitespace) {
             let mut probe = existing.cloned().unwrap_or_else(|| {
@@ -1516,7 +1584,12 @@ impl HostDraft {
             return Some((Ok(HostField::Port), reason));
         }
         let user_trimmed = self.user.trim();
-        if user_trimmed.is_empty() || user_trimmed.chars().any(char::is_whitespace) {
+        let group_has_user = self
+            .parsed_group_path()
+            .is_some_and(|path| groups.effective_user_for(&path).is_some());
+        if (user_trimmed.is_empty() && !group_has_user)
+            || user_trimmed.chars().any(char::is_whitespace)
+        {
             let mut probe = existing.cloned().unwrap_or_else(|| {
                 HostConfig::new("probe", "probe", 22, "probe").expect("valid probe")
             });
@@ -1564,7 +1637,34 @@ impl HostDraft {
     /// user, an address with whitespace, or a port outside `1..=65535`. The text is
     /// not changed, so the user can correct the field that was refused.
     pub fn build(&self, existing: Option<&HostConfig>) -> Result<HostEdit, String> {
+        self.build_with_groups(existing, &GroupBook::new())
+    }
+
+    /// Like [`Self::build`], allowing the login user to be omitted when the host's
+    /// group hierarchy in `groups` defines a default login user (R5).
+    ///
+    /// # Errors
+    ///
+    /// Returns the localized validation error when any field is invalid or when no
+    /// effective login user exists.
+    pub fn build_with_groups(
+        &self,
+        existing: Option<&HostConfig>,
+        groups: &GroupBook,
+    ) -> Result<HostEdit, String> {
         let port = parse_port(&self.port)?;
+        let parsed_group = {
+            let text = self.group.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(GroupPath::parse(text).map_err(|error| localized_group_error(&error))?)
+            }
+        };
+        let inherit_user = self.user.trim().is_empty()
+            && parsed_group
+                .as_ref()
+                .is_some_and(|path| groups.effective_user_for(path).is_some());
         match existing {
             Some(saved) => {
                 let mut host = saved.clone();
@@ -1574,9 +1674,14 @@ impl HostDraft {
                     .map_err(|error| localized_host_error(&error))?;
                 host.set_port(u32::from(port.get()))
                     .map_err(|error| localized_host_error(&error))?;
-                host.set_user(self.user.clone())
-                    .map_err(|error| localized_host_error(&error))?;
                 self.apply_group(&mut host)?;
+                if inherit_user {
+                    host.set_user_override(None::<String>)
+                        .map_err(|error| localized_host_error(&error))?;
+                } else {
+                    host.set_user(self.user.clone())
+                        .map_err(|error| localized_host_error(&error))?;
+                }
                 self.apply_tags(&mut host)?;
                 // A blank field clears the path instead of storing an empty string, and
                 // the value is only ever the path to the key.
@@ -1588,14 +1693,26 @@ impl HostDraft {
                 Ok(HostEdit::replace(host))
             }
             None => {
-                let mut host = HostConfig::new(
-                    self.effective_name(),
-                    self.address.clone(),
-                    port.get(),
-                    self.user.clone(),
-                )
-                .map_err(|error| localized_host_error(&error))?;
-                self.apply_group(&mut host)?;
+                let mut host = if inherit_user {
+                    HostConfig::new_in_group(
+                        self.effective_name(),
+                        self.address.clone(),
+                        port.get(),
+                        None::<String>,
+                        parsed_group.expect("checked above"),
+                    )
+                    .map_err(|error| localized_host_error(&error))?
+                } else {
+                    let mut host = HostConfig::new(
+                        self.effective_name(),
+                        self.address.clone(),
+                        port.get(),
+                        self.user.clone(),
+                    )
+                    .map_err(|error| localized_host_error(&error))?;
+                    self.apply_group(&mut host)?;
+                    host
+                };
                 self.apply_tags(&mut host)?;
                 host.set_identity_file(self.identity_for_method());
                 self.apply_sign_in(&mut host);
@@ -1751,11 +1868,16 @@ impl HostDraft {
 
     /// The key path to store: kept only for a method that reads a key file.
     fn identity_for_method(&self) -> Option<String> {
-        self.auth.needs_key_path().then(|| self.identity.clone())
+        (!self.inherit_auth && self.auth.needs_key_path()).then(|| self.identity.clone())
     }
 
     /// Writes the sign-in choice and the startup command into a record.
     fn apply_sign_in(&self, host: &mut HostConfig) {
+        if self.inherit_auth {
+            host.set_auth(None);
+            host.set_startup_command(Some(self.startup.clone()));
+            return;
+        }
         // The references are written after the method: `set_auth` clears the ones
         // the method cannot read, and only a method that can read one gets it back.
         host.set_auth(Some(self.auth));
@@ -1767,6 +1889,365 @@ impl HostDraft {
         }
         host.set_remember_secret(self.keeps_secret());
         host.set_startup_command(Some(self.startup.clone()));
+    }
+}
+
+/// Editable form state for one group's inheritable [`GroupDefaults`] (R5).
+///
+/// Every field may be left unset to inherit from enclosing parent groups or global
+/// defaults. Validating via [`Self::build_and_validate`] also checks for jump cycles
+/// and missing jump hops before anything is saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupDefaultsDraft {
+    path: GroupPath,
+    user: String,
+    auth: Option<AuthMethodKind>,
+    managed_key: Option<KeyId>,
+    credential: Option<CredentialId>,
+    identity: String,
+    jumps: Option<Vec<HostId>>,
+    proxy_server: ProxyDraft,
+    proxy_command: String,
+    connection: HostConnectionDraft,
+    security_profile: Option<SshSecurityProfile>,
+    auto_reconnect: Option<AutoReconnectConfig>,
+    accent_color: Option<TabAccent>,
+}
+
+impl GroupDefaultsDraft {
+    /// Opens a draft for `path`, seeded with its currently saved `defaults` (if any).
+    #[must_use]
+    pub fn of(
+        path: GroupPath,
+        defaults: Option<&GroupDefaults>,
+        global_connection: ConnectionDefaults,
+    ) -> Self {
+        match defaults {
+            Some(defaults) => Self {
+                path,
+                user: defaults.user().unwrap_or_default().to_owned(),
+                auth: defaults.auth(),
+                managed_key: defaults.managed_key_id(),
+                credential: defaults.credential_id(),
+                identity: defaults.identity_file().unwrap_or_default().to_owned(),
+                jumps: defaults.jumps().map(<[HostId]>::to_vec),
+                proxy_server: ProxyDraft::of(defaults.proxy()),
+                proxy_command: defaults.proxy_command().unwrap_or_default().to_owned(),
+                connection: HostConnectionDraft::of(defaults.connection(), global_connection),
+                security_profile: defaults.security_profile(),
+                auto_reconnect: defaults.auto_reconnect(),
+                accent_color: defaults.accent_color(),
+            },
+            None => Self {
+                path,
+                user: String::new(),
+                auth: None,
+                managed_key: None,
+                credential: None,
+                identity: String::new(),
+                jumps: None,
+                proxy_server: ProxyDraft::default(),
+                proxy_command: String::new(),
+                connection: HostConnectionDraft::of(None, global_connection),
+                security_profile: None,
+                auto_reconnect: None,
+                accent_color: None,
+            },
+        }
+    }
+
+    /// The group being edited.
+    #[must_use]
+    pub fn path(&self) -> &GroupPath {
+        &self.path
+    }
+
+    /// Default login user text (blank means inherit from parent group).
+    #[must_use]
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    /// Updates default login user text.
+    pub fn set_user(&mut self, user: impl Into<String>) -> bool {
+        let next = user.into();
+        if self.user == next {
+            return false;
+        }
+        self.user = next;
+        true
+    }
+
+    /// Default authentication method override (`None` means inherit).
+    #[must_use]
+    pub fn auth(&self) -> Option<AuthMethodKind> {
+        self.auth
+    }
+
+    /// Sets or clears the default authentication method override.
+    pub fn set_auth(&mut self, auth: Option<AuthMethodKind>) -> bool {
+        if self.auth == auth {
+            return false;
+        }
+        self.auth = auth;
+        if let Some(kind) = auth {
+            if !kind.supports_managed_key() {
+                self.managed_key = None;
+            }
+            if !matches!(kind, AuthMethodKind::Password | AuthMethodKind::Auto) {
+                self.credential = None;
+            }
+        }
+        true
+    }
+
+    /// Default Vault managed key identifier.
+    #[must_use]
+    pub fn managed_key_id(&self) -> Option<KeyId> {
+        self.managed_key
+    }
+
+    /// Sets or clears the default Vault managed key identifier.
+    pub fn set_managed_key_id(&mut self, id: Option<KeyId>) -> bool {
+        let changed = self.managed_key != id;
+        self.managed_key = id;
+        changed
+    }
+
+    /// Default Vault shared credential identifier.
+    #[must_use]
+    pub fn credential_id(&self) -> Option<CredentialId> {
+        self.credential
+    }
+
+    /// Sets or clears the default Vault shared credential identifier.
+    pub fn set_credential_id(&mut self, id: Option<CredentialId>) -> bool {
+        let changed = self.credential != id;
+        self.credential = id;
+        changed
+    }
+
+    /// Default private key file path text.
+    #[must_use]
+    pub fn identity_file(&self) -> &str {
+        &self.identity
+    }
+
+    /// Sets or clears the default private key file path text.
+    pub fn set_identity_file(&mut self, path: impl Into<String>) -> bool {
+        let next = path.into();
+        if self.identity == next {
+            return false;
+        }
+        self.identity = next;
+        true
+    }
+
+    /// Default jump chain override (`None` = inherit, `Some(&[])` = direct/no jump).
+    #[must_use]
+    pub fn jumps(&self) -> Option<&[HostId]> {
+        self.jumps.as_deref()
+    }
+
+    /// Replaces the jump chain override (`None` to inherit from parent group).
+    pub fn set_jumps(&mut self, jumps: Option<Vec<HostId>>) -> bool {
+        if self.jumps == jumps {
+            return false;
+        }
+        self.jumps = jumps;
+        true
+    }
+
+    /// Appends a jump host to this group's jump override.
+    pub fn add_jump(&mut self, id: HostId) -> bool {
+        let list = self.jumps.get_or_insert_with(Vec::new);
+        if list.contains(&id) {
+            return false;
+        }
+        list.push(id);
+        true
+    }
+
+    /// Removes the jump host at `index` from this group's jump override.
+    pub fn remove_jump(&mut self, index: usize) -> bool {
+        let Some(list) = self.jumps.as_mut() else {
+            return false;
+        };
+        if index >= list.len() {
+            return false;
+        }
+        list.remove(index);
+        true
+    }
+
+    /// Moves a jump host up or down within this group's jump override.
+    pub fn move_jump(&mut self, index: usize, up: bool) -> bool {
+        let Some(list) = self.jumps.as_mut() else {
+            return false;
+        };
+        let Some(next) = (if up {
+            index.checked_sub(1)
+        } else {
+            index.checked_add(1)
+        }) else {
+            return false;
+        };
+        if index >= list.len() || next >= list.len() {
+            return false;
+        }
+        list.swap(index, next);
+        true
+    }
+
+    /// Proxy sub-form.
+    #[must_use]
+    pub fn proxy(&self) -> &ProxyDraft {
+        &self.proxy_server
+    }
+
+    /// Mutable proxy sub-form.
+    pub fn proxy_mut(&mut self) -> &mut ProxyDraft {
+        &mut self.proxy_server
+    }
+
+    /// Default ProxyCommand text.
+    #[must_use]
+    pub fn proxy_command(&self) -> &str {
+        &self.proxy_command
+    }
+
+    /// Updates default ProxyCommand text.
+    pub fn set_proxy_command(&mut self, command: impl Into<String>) -> bool {
+        let next = command.into();
+        if self.proxy_command == next {
+            return false;
+        }
+        self.proxy_command = next;
+        true
+    }
+
+    /// Connection keepalive/timeout sub-form.
+    #[must_use]
+    pub fn connection(&self) -> &HostConnectionDraft {
+        &self.connection
+    }
+
+    /// Mutable connection keepalive/timeout sub-form.
+    pub fn connection_mut(&mut self) -> &mut HostConnectionDraft {
+        &mut self.connection
+    }
+
+    /// Default SSH security profile override.
+    #[must_use]
+    pub fn security_profile(&self) -> Option<SshSecurityProfile> {
+        self.security_profile
+    }
+
+    /// Sets or clears the default SSH security profile override.
+    pub fn set_security_profile(&mut self, profile: Option<SshSecurityProfile>) -> bool {
+        let changed = self.security_profile != profile;
+        self.security_profile = profile;
+        changed
+    }
+
+    /// Default automatic reconnect override.
+    #[must_use]
+    pub fn auto_reconnect(&self) -> Option<AutoReconnectConfig> {
+        self.auto_reconnect
+    }
+
+    /// Sets or clears the default automatic reconnect override.
+    pub fn set_auto_reconnect(&mut self, config: Option<AutoReconnectConfig>) -> bool {
+        let next = config.map(AutoReconnectConfig::normalized);
+        let changed = self.auto_reconnect != next;
+        self.auto_reconnect = next;
+        changed
+    }
+
+    /// Default tab/terminal accent color override.
+    #[must_use]
+    pub fn accent_color(&self) -> Option<TabAccent> {
+        self.accent_color
+    }
+
+    /// Sets or clears the default accent color override.
+    pub fn set_accent_color(&mut self, color: Option<TabAccent>) -> bool {
+        let changed = self.accent_color != color;
+        self.accent_color = color;
+        changed
+    }
+
+    /// Builds the validated [`GroupDefaults`], or `Ok(None)` when every field is left
+    /// to inherit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable validation error when any field is invalid or when
+    /// both a proxy and a ProxyCommand are set.
+    pub fn build(&self) -> Result<Option<GroupDefaults>, String> {
+        let mut defaults = GroupDefaults::new();
+        defaults
+            .set_user(Some(self.user.clone()))
+            .map_err(|error| localized_group_defaults_error(&error))?;
+        defaults.set_auth(self.auth);
+        defaults.set_managed_key_id(self.managed_key);
+        defaults.set_credential_id(self.credential);
+        defaults
+            .set_identity_file(Some(self.identity.clone()))
+            .map_err(|error| localized_group_defaults_error(&error))?;
+        defaults.set_jumps(self.jumps.clone());
+        let proxy = self.proxy_server.build().map_err(|(_, reason)| reason)?;
+        defaults
+            .set_proxy(proxy)
+            .map_err(|error| localized_group_defaults_error(&error))?;
+        defaults
+            .set_proxy_command(Some(self.proxy_command.clone()))
+            .map_err(|error| localized_group_defaults_error(&error))?;
+        let connection = self
+            .connection
+            .resolve()
+            .map_err(|(field, problem)| connection_refusal(field, &problem))?;
+        defaults.set_connection(connection);
+        defaults.set_security_profile(self.security_profile);
+        defaults.set_auto_reconnect(self.auto_reconnect);
+        defaults.set_accent_color(self.accent_color);
+        Ok((!defaults.is_empty()).then_some(defaults))
+    }
+
+    /// Builds the validated [`GroupDefaults`] and verifies that applying them to
+    /// `groups` introduces no missing jump hop or jump cycle across `hosts` (R5).
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable validation error or jump-fault message.
+    pub fn build_and_validate(
+        &self,
+        hosts: &[HostConfig],
+        groups: &GroupBook,
+    ) -> Result<Option<GroupDefaults>, String> {
+        let built = self.build()?;
+        let mut candidate = groups.clone();
+        if !candidate.contains(&self.path) {
+            candidate
+                .insert(&self.path)
+                .map_err(|error| error.to_string())?;
+        }
+        candidate
+            .set_defaults(&self.path, built.clone())
+            .map_err(|error| error.to_string())?;
+        validate_group_jumps(hosts, &candidate, &self.path)
+            .map_err(|fault| fault.message().to_owned())?;
+        Ok(built)
+    }
+}
+
+fn localized_group_defaults_error(error: &GroupDefaultsError) -> String {
+    let ux = crate::copy::ux();
+    match error {
+        GroupDefaultsError::UserContainsWhitespace => ux.validation_user_whitespace.to_owned(),
+        GroupDefaultsError::ProxyConflict => proxy_conflict_text(),
+        GroupDefaultsError::UserContainsControlCharacter
+        | GroupDefaultsError::IdentityFileContainsControlCharacter => error.to_string(),
     }
 }
 
@@ -6499,6 +6980,62 @@ Host a3
             }
         }
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+
+        // HostDraft::build_with_groups and GroupDefaultsDraft validation (R5).
+        let prod = GroupPath::parse("Prod").expect("path");
+        let prod_db = GroupPath::parse("Prod/DB").expect("path");
+        let mut groups = GroupBook::from_paths([prod.clone(), prod_db.clone()]).expect("groups");
+        let mut prod_defaults = GroupDefaults::new();
+        prod_defaults.set_user(Some("ops")).expect("user");
+        prod_defaults.set_accent_color(Some(TabAccent::Iris));
+        groups
+            .set_defaults(&prod, Some(prod_defaults))
+            .expect("prod defaults");
+
+        let mut inherited_host = HostDraft::create();
+        inherited_host.set_text(Field::Address, "10.0.2.10");
+        inherited_host.set_text(Field::Group, "Prod/DB");
+        inherited_host.set_inherit_auth(true);
+        assert!(
+            inherited_host.first_problem(None).is_some(),
+            "without groups, blank user is still refused"
+        );
+        assert!(
+            inherited_host
+                .first_problem_with_groups(None, &groups)
+                .is_none(),
+            "with Prod default user, blank user is allowed"
+        );
+        let preview = inherited_host
+            .inherited_preview(&groups, GlobalHostDefaults::default())
+            .expect("preview");
+        assert_eq!(preview.user.as_deref(), Some("ops"));
+        assert_eq!(preview.accent_color, Some(TabAccent::Iris));
+        let built = inherited_host
+            .build_with_groups(None, &groups)
+            .expect("builds with inherited user");
+        assert!(!built.host().has_explicit_user());
+        assert_eq!(built.host().auth(), None);
+
+        // GroupDefaultsDraft catches jump cycles and proxy/ProxyCommand conflicts before save.
+        let mut g_draft =
+            GroupDefaultsDraft::of(prod_db.clone(), None, ConnectionDefaults::default());
+        g_draft.set_user("dba");
+        g_draft.add_jump(built.host().id());
+        assert!(
+            g_draft
+                .build_and_validate(std::slice::from_ref(built.host()), &groups)
+                .is_err(),
+            "jumping Prod/DB through a host inside Prod/DB creates a self-loop"
+        );
+        g_draft.set_jumps(None);
+        g_draft.proxy_mut().set_kind(Some(ProxyKind::Socks5));
+        g_draft.proxy_mut().set_text(ProxyField::Host, "p.corp");
+        g_draft.set_proxy_command("nc %h %p");
+        assert!(
+            g_draft.build().is_err(),
+            "proxy + ProxyCommand on the same group must be rejected"
+        );
     }
 
     #[test]

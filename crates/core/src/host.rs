@@ -17,12 +17,13 @@ use crate::automation::{
     AutomationProblem, LoginStep, Trigger, check_login_script, check_triggers,
 };
 use crate::connection::{ConnectionDefaults, ConnectionPolicy, HostConnection};
-use crate::group::GroupPath;
+use crate::group::{GroupBook, GroupDefaults, GroupPath};
 use crate::ids::{CredentialId, HostId, KeyId};
 use crate::proxy::ProxyConfig;
 use crate::session::SessionCapabilities;
 use crate::snippet::{MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS, SnippetProblem, normalize_tags};
 use crate::task::TransferProtocol;
+use crate::workspace::TabAccent;
 
 /// Port used when the user does not specify one.
 pub const DEFAULT_SSH_PORT: u16 = 22;
@@ -561,17 +562,6 @@ impl TryFrom<HostConfigWire> for HostConfig {
     fn try_from(wire: HostConfigWire) -> Result<Self, Self::Error> {
         let name = validate_name(wire.name)?;
         let address = validate_address(wire.address)?;
-        let user = validate_user(wire.user)?;
-        // The port deserializes as a bare integer, so the range check has to be
-        // repeated here; otherwise a stored `port: 0` would become a connectable host.
-        let port = Port::new(u32::from(wire.port.get()))?;
-        let proxy_command = normalize_proxy_command(wire.proxy_command);
-        if wire.proxy.is_some() && proxy_command.is_some() {
-            return Err(HostValidationError::ProxyConflict);
-        }
-        check_login_script(&wire.login_script)?;
-        check_triggers(&wire.triggers)?;
-        let tags = normalize_host_tags(wire.tags)?;
         // One place, never two: a stored hierarchy wins, and the label is the
         // one-segment path an earlier build wrote. Reading does not guess a
         // hierarchy out of a label that contains the separator.
@@ -584,6 +574,23 @@ impl TryFrom<HostConfigWire> for HostConfig {
                 None,
             ),
         };
+        // A host inside a group may leave its own user blank so it inherits the
+        // group's default user (R5); an ungrouped host still requires a user.
+        let user = if wire.user.trim().is_empty() && (group_path.is_some() || group.is_some()) {
+            String::new()
+        } else {
+            validate_user(wire.user)?
+        };
+        // The port deserializes as a bare integer, so the range check has to be
+        // repeated here; otherwise a stored `port: 0` would become a connectable host.
+        let port = Port::new(u32::from(wire.port.get()))?;
+        let proxy_command = normalize_proxy_command(wire.proxy_command);
+        if wire.proxy.is_some() && proxy_command.is_some() {
+            return Err(HostValidationError::ProxyConflict);
+        }
+        check_login_script(&wire.login_script)?;
+        check_triggers(&wire.triggers)?;
+        let tags = normalize_host_tags(wire.tags)?;
         Ok(Self {
             id: wire.id,
             name,
@@ -689,6 +696,66 @@ impl HostConfig {
             shell_integration: false,
             tags: Vec::new(),
         })
+    }
+
+    /// Creates a host configuration placed inside `group_path`, allowing `user` to be
+    /// omitted so the host inherits its login user from the group hierarchy (R5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostValidationError`] when name, address, or port is invalid.
+    pub fn new_in_group(
+        name: impl Into<String>,
+        address: impl Into<String>,
+        port: u16,
+        user: Option<impl Into<String>>,
+        group_path: GroupPath,
+    ) -> Result<Self, HostValidationError> {
+        let user = match user.map(Into::into) {
+            Some(raw) if !raw.trim().is_empty() => validate_user(raw)?,
+            _ => String::new(),
+        };
+        Ok(Self {
+            id: HostId::new(),
+            name: validate_name(name.into())?,
+            address: validate_address(address.into())?,
+            port: Port::new(u32::from(port))?,
+            user,
+            group: None,
+            group_path: Some(group_path),
+            identity_file: None,
+            auth: None,
+            managed_key_id: None,
+            credential_id: None,
+            remember_secret: false,
+            startup_command: None,
+            jumps: Vec::new(),
+            proxy_command: None,
+            transfer_protocol: None,
+            x11: None,
+            forward_agent: false,
+            connection: None,
+            security_profile: None,
+            auto_reconnect: None,
+            proxy: None,
+            login_script: Vec::new(),
+            triggers: Vec::new(),
+            shell_integration: false,
+            tags: Vec::new(),
+        })
+    }
+
+    /// Whether this host defines its own login user rather than inheriting one from
+    /// its group (R5).
+    #[must_use]
+    pub fn has_explicit_user(&self) -> bool {
+        !self.user.trim().is_empty()
+    }
+
+    /// The explicit login user on this host, or `None` when it inherits from its group.
+    #[must_use]
+    pub fn explicit_user(&self) -> Option<&str> {
+        self.has_explicit_user().then_some(self.user.as_str())
     }
 
     /// Stable identifier used by sessions and storage.
@@ -918,10 +985,15 @@ impl HostConfig {
         self.auto_reconnect.unwrap_or(global).normalized()
     }
 
-    /// `user@address:port`, the form used in confirmation prompts.
+    /// `user@address:port`, or `address:port` when the login user is inherited from
+    /// a group, the form used in confirmation prompts and lists.
     #[must_use]
     pub fn target(&self) -> String {
-        format!("{}@{}:{}", self.user, self.address, self.port)
+        if self.user.is_empty() {
+            format!("{}:{}", self.address, self.port)
+        } else {
+            format!("{}@{}:{}", self.user, self.address, self.port)
+        }
     }
 
     /// Renames the host.
@@ -962,6 +1034,32 @@ impl HostConfig {
     pub fn set_user(&mut self, user: impl Into<String>) -> Result<(), HostValidationError> {
         self.user = validate_user(user.into())?;
         Ok(())
+    }
+
+    /// Sets an explicit login user, or clears it to inherit from the host's group (R5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostValidationError::EmptyUser`] when clearing the user on a host
+    /// that does not belong to any group.
+    pub fn set_user_override(
+        &mut self,
+        user: Option<impl Into<String>>,
+    ) -> Result<(), HostValidationError> {
+        match user.map(Into::into) {
+            Some(raw) if !raw.trim().is_empty() => {
+                self.user = validate_user(raw)?;
+                Ok(())
+            }
+            _ => {
+                if self.group_path.is_some() || self.group.is_some() {
+                    self.user.clear();
+                    Ok(())
+                } else {
+                    Err(HostValidationError::EmptyUser)
+                }
+            }
+        }
     }
 
     /// Assigns or clears the single grouping label.
@@ -3885,6 +3983,487 @@ fn host_label(id: HostId, hosts: &HashMap<HostId, &HostConfig>) -> String {
     }
 }
 
+/// Where an effective host field value came from in the three-layer hierarchy
+/// (host explicit setting -> nearest ancestor group -> global default) (R5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldSource {
+    /// Explicitly configured on the host record itself.
+    Host,
+    /// Inherited from the named group (the nearest ancestor specifying this field).
+    Group(GroupPath),
+    /// Resolved from the application-wide global defaults.
+    Global,
+}
+
+/// Application-wide defaults forming the third layer of host resolution (R5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlobalHostDefaults {
+    /// Global keepalive and connect-timeout defaults.
+    pub connection: ConnectionDefaults,
+    /// Global SSH transport security profile default.
+    pub security_profile: SshSecurityProfile,
+    /// Global SSH automatic reconnect policy default.
+    pub auto_reconnect: AutoReconnectConfig,
+}
+
+/// Deterministic three-layer resolution of a host's inheritable settings together with
+/// per-field provenance (R5).
+///
+/// Priority order for every field:
+/// 1. Host explicit override
+/// 2. Nearest ancestor group (walking `GroupPath` from deepest to top-level)
+/// 3. Global default (for fields that carry one)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveHost {
+    /// Effective login user, or `None` if neither the host nor any ancestor group sets one.
+    pub user: Option<String>,
+    /// Where [`Self::user`] came from.
+    pub user_source: Option<FieldSource>,
+    /// Effective authentication method kind.
+    pub auth: Option<AuthMethodKind>,
+    /// Where [`Self::auth`] came from.
+    pub auth_source: Option<FieldSource>,
+    /// Effective Vault managed key identifier (filtered for compatibility with [`Self::auth`]).
+    pub managed_key_id: Option<KeyId>,
+    /// Where [`Self::managed_key_id`] came from.
+    pub managed_key_source: Option<FieldSource>,
+    /// Effective Vault shared credential identifier (filtered for compatibility with [`Self::auth`]).
+    pub credential_id: Option<CredentialId>,
+    /// Where [`Self::credential_id`] came from.
+    pub credential_source: Option<FieldSource>,
+    /// Effective private key file path (filtered for compatibility with [`Self::auth`]).
+    pub identity_file: Option<String>,
+    /// Where [`Self::identity_file`] came from.
+    pub identity_file_source: Option<FieldSource>,
+    /// Effective jump chain in dial order.
+    pub jumps: Vec<HostId>,
+    /// Where [`Self::jumps`] came from (`None` when no layer configured jumps).
+    pub jumps_source: Option<FieldSource>,
+    /// Effective proxy server (mutually exclusive with [`Self::proxy_command`]).
+    pub proxy: Option<ProxyConfig>,
+    /// Where [`Self::proxy`] came from.
+    pub proxy_source: Option<FieldSource>,
+    /// Effective ProxyCommand template (mutually exclusive with [`Self::proxy`]).
+    pub proxy_command: Option<String>,
+    /// Where [`Self::proxy_command`] came from.
+    pub proxy_command_source: Option<FieldSource>,
+    /// Combined host + group connection overrides (before applying global defaults).
+    pub connection: Option<HostConnection>,
+    /// Final resolved keepalive and connect-timeout policy.
+    pub connection_policy: ConnectionPolicy,
+    /// Highest-priority layer contributing to [`Self::connection_policy`].
+    pub connection_source: FieldSource,
+    /// Provenance of keepalive interval.
+    pub keepalive_interval_source: FieldSource,
+    /// Provenance of keepalive max misses.
+    pub keepalive_max_misses_source: FieldSource,
+    /// Provenance of connect timeout.
+    pub connect_timeout_source: FieldSource,
+    /// Effective SSH transport security profile.
+    pub security_profile: SshSecurityProfile,
+    /// Where [`Self::security_profile`] came from.
+    pub security_profile_source: FieldSource,
+    /// Effective automatic reconnect configuration (normalized).
+    pub auto_reconnect: AutoReconnectConfig,
+    /// Where [`Self::auto_reconnect`] came from.
+    pub auto_reconnect_source: FieldSource,
+    /// Effective tab/session accent color inherited from the group hierarchy.
+    pub accent_color: Option<TabAccent>,
+    /// Where [`Self::accent_color`] came from.
+    pub accent_color_source: Option<FieldSource>,
+}
+
+impl EffectiveHost {
+    /// Materializes this resolved configuration onto a copy of `host` so downstream
+    /// dialers (`ChainRequest`, `RemotePanel`, `stored_auth`) see the effective values
+    /// without needing to walk the group hierarchy themselves.
+    ///
+    /// Global-only fields (`security_profile`, `auto_reconnect`) stay `None` on the
+    /// materialized record when they came from [`FieldSource::Global`] so a caller
+    /// attaching its own global preferences later still takes effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostValidationError::EmptyUser`] when neither the host nor any ancestor
+    /// group defines a login user.
+    pub fn apply_to(&self, host: &HostConfig) -> Result<HostConfig, HostValidationError> {
+        let user = self
+            .user
+            .as_deref()
+            .filter(|user| !user.trim().is_empty())
+            .ok_or(HostValidationError::EmptyUser)?;
+        let mut resolved = host.clone();
+        resolved.user = user.to_owned();
+        resolved.auth = self.auth;
+        resolved.managed_key_id = self.managed_key_id;
+        resolved.credential_id = self.credential_id;
+        resolved.identity_file.clone_from(&self.identity_file);
+        resolved.remember_secret = host.remember_secret
+            && self
+                .auth
+                .is_some_and(AuthMethodKind::supports_remembered_secret);
+        resolved.jumps.clone_from(&self.jumps);
+        resolved.proxy.clone_from(&self.proxy);
+        resolved.proxy_command.clone_from(&self.proxy_command);
+        resolved.connection = self.connection.filter(|connection| !connection.is_empty());
+        resolved.security_profile =
+            (self.security_profile_source != FieldSource::Global).then_some(self.security_profile);
+        resolved.auto_reconnect = (self.auto_reconnect_source != FieldSource::Global)
+            .then_some(self.auto_reconnect.normalized());
+        Ok(resolved)
+    }
+}
+
+/// Resolves the effective settings for `host` by combining:
+/// 1. `host`'s explicit fields,
+/// 2. `groups` defaults walked from `host.group_path()` up to the top-level ancestor,
+/// 3. `global` defaults.
+#[must_use]
+pub fn resolve_effective_host(
+    host: &HostConfig,
+    groups: &GroupBook,
+    global: GlobalHostDefaults,
+) -> EffectiveHost {
+    let ancestors: Vec<(GroupPath, &GroupDefaults)> = host
+        .group_path()
+        .map(|path| {
+            path.ancestors()
+                .into_iter()
+                .filter_map(|ancestor| {
+                    groups
+                        .defaults_for(&ancestor)
+                        .map(|defaults| (ancestor, defaults))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    resolve_layers(Some(host), &ancestors, global)
+}
+
+/// Resolves the inherited defaults for a group path (walking `path` up to its
+/// top-level ancestor, then `global`), useful for host-form placeholders before a
+/// host exists or for previewing what a subgroup inherits (R5).
+#[must_use]
+pub fn resolve_group_defaults(
+    path: &GroupPath,
+    groups: &GroupBook,
+    global: GlobalHostDefaults,
+) -> EffectiveHost {
+    let ancestors: Vec<(GroupPath, &GroupDefaults)> = path
+        .ancestors()
+        .into_iter()
+        .filter_map(|ancestor| {
+            groups
+                .defaults_for(&ancestor)
+                .map(|defaults| (ancestor, defaults))
+        })
+        .collect();
+    resolve_layers(None, &ancestors, global)
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_layers(
+    host: Option<&HostConfig>,
+    ancestors: &[(GroupPath, &GroupDefaults)],
+    global: GlobalHostDefaults,
+) -> EffectiveHost {
+    // 1. User
+    let (user, user_source) = host
+        .and_then(HostConfig::explicit_user)
+        .map(|u| (Some(u.to_owned()), Some(FieldSource::Host)))
+        .or_else(|| {
+            ancestors.iter().find_map(|(path, defaults)| {
+                defaults
+                    .user()
+                    .map(|u| (Some(u.to_owned()), Some(FieldSource::Group(path.clone()))))
+            })
+        })
+        .unwrap_or((None, None));
+
+    // 2. Auth + credentials/keys (respecting method compatibility)
+    let (mut auth, mut auth_source) = host
+        .and_then(HostConfig::auth)
+        .map(|a| (Some(a), Some(FieldSource::Host)))
+        .or_else(|| {
+            ancestors.iter().find_map(|(path, defaults)| {
+                defaults
+                    .auth()
+                    .map(|a| (Some(a), Some(FieldSource::Group(path.clone()))))
+            })
+        })
+        .unwrap_or((None, None));
+
+    let (raw_key, raw_key_source) = host
+        .and_then(HostConfig::managed_key_id)
+        .map(|id| (Some(id), Some(FieldSource::Host)))
+        .or_else(|| {
+            ancestors.iter().find_map(|(path, defaults)| {
+                defaults
+                    .managed_key_id()
+                    .map(|id| (Some(id), Some(FieldSource::Group(path.clone()))))
+            })
+        })
+        .unwrap_or((None, None));
+
+    let (raw_cred, raw_cred_source) = host
+        .and_then(HostConfig::credential_id)
+        .map(|id| (Some(id), Some(FieldSource::Host)))
+        .or_else(|| {
+            ancestors.iter().find_map(|(path, defaults)| {
+                defaults
+                    .credential_id()
+                    .map(|id| (Some(id), Some(FieldSource::Group(path.clone()))))
+            })
+        })
+        .unwrap_or((None, None));
+
+    let (raw_identity, raw_identity_source) = host
+        .and_then(HostConfig::identity_file)
+        .map(|p| (Some(p.to_owned()), Some(FieldSource::Host)))
+        .or_else(|| {
+            ancestors.iter().find_map(|(path, defaults)| {
+                defaults
+                    .identity_file()
+                    .map(|p| (Some(p.to_owned()), Some(FieldSource::Group(path.clone()))))
+            })
+        })
+        .unwrap_or((None, None));
+
+    // When no layer states `auth`, infer it from the nearest inherited credential/key
+    // reference so a group setting only a Vault key or credential still works directly.
+    if auth.is_none() {
+        if raw_key.is_some() {
+            auth = Some(AuthMethodKind::ManagedKey);
+            auth_source.clone_from(&raw_key_source);
+        } else if raw_cred.is_some() {
+            auth = Some(AuthMethodKind::Password);
+            auth_source.clone_from(&raw_cred_source);
+        } else if raw_identity.is_some() {
+            auth = Some(AuthMethodKind::KeyFile);
+            auth_source.clone_from(&raw_identity_source);
+        }
+    }
+
+    let (managed_key_id, managed_key_source) =
+        if auth.is_none_or(AuthMethodKind::supports_managed_key) {
+            (raw_key, raw_key_source)
+        } else {
+            (None, None)
+        };
+    let (credential_id, credential_source) = if auth
+        .is_none_or(|kind| matches!(kind, AuthMethodKind::Password | AuthMethodKind::Auto))
+    {
+        (raw_cred, raw_cred_source)
+    } else {
+        (None, None)
+    };
+    let (identity_file, identity_file_source) = if auth.is_none_or(|kind| {
+        matches!(
+            kind,
+            AuthMethodKind::KeyFile | AuthMethodKind::EncryptedKeyFile | AuthMethodKind::Auto
+        )
+    }) {
+        (raw_identity, raw_identity_source)
+    } else {
+        (None, None)
+    };
+
+    // 3. Jumps
+    let (jumps, jumps_source) = if let Some(host) = host
+        && !host.jumps().is_empty()
+    {
+        (host.jumps().to_vec(), Some(FieldSource::Host))
+    } else if let Some((path, jumps)) = ancestors
+        .iter()
+        .find_map(|(path, defaults)| defaults.jumps().map(|jumps| (path, jumps)))
+    {
+        (jumps.to_vec(), Some(FieldSource::Group(path.clone())))
+    } else {
+        (Vec::new(), None)
+    };
+
+    // 4. Proxy / ProxyCommand (mutually exclusive first-hop transport: nearest layer wins)
+    let (proxy, proxy_source, proxy_command, proxy_command_source) = if let Some(host) = host
+        && let Some(p) = host.proxy()
+    {
+        (Some(p.clone()), Some(FieldSource::Host), None, None)
+    } else if let Some(host) = host
+        && let Some(cmd) = host.proxy_command()
+    {
+        (None, None, Some(cmd.to_owned()), Some(FieldSource::Host))
+    } else if let Some((path, defaults)) = ancestors
+        .iter()
+        .find(|(_, defaults)| defaults.proxy().is_some() || defaults.proxy_command().is_some())
+    {
+        if let Some(p) = defaults.proxy() {
+            (
+                Some(p.clone()),
+                Some(FieldSource::Group(path.clone())),
+                None,
+                None,
+            )
+        } else {
+            (
+                None,
+                None,
+                defaults.proxy_command().map(str::to_owned),
+                Some(FieldSource::Group(path.clone())),
+            )
+        }
+    } else {
+        (None, None, None, None)
+    };
+
+    // 5. Connection (field-by-field merge across Host -> Ancestors -> Global)
+    let mut keepalive_interval: Option<u32> = None;
+    let mut keepalive_interval_source = FieldSource::Global;
+    let mut keepalive_max_misses: Option<u32> = None;
+    let mut keepalive_max_misses_source = FieldSource::Global;
+    let mut connect_timeout: Option<u32> = None;
+    let mut connect_timeout_source = FieldSource::Global;
+    let mut connection_source = FieldSource::Global;
+
+    if let Some(conn) = host.and_then(HostConfig::connection) {
+        if let Some(v) = conn.keepalive_interval_secs() {
+            keepalive_interval = Some(v);
+            keepalive_interval_source = FieldSource::Host;
+        }
+        if let Some(v) = conn.keepalive_max_misses() {
+            keepalive_max_misses = Some(v);
+            keepalive_max_misses_source = FieldSource::Host;
+        }
+        if let Some(v) = conn.connect_timeout_secs() {
+            connect_timeout = Some(v);
+            connect_timeout_source = FieldSource::Host;
+        }
+        if !conn.is_empty() {
+            connection_source = FieldSource::Host;
+        }
+    }
+    for (path, defaults) in ancestors {
+        let Some(conn) = defaults.connection() else {
+            continue;
+        };
+        let mut contributed = false;
+        if keepalive_interval.is_none()
+            && let Some(v) = conn.keepalive_interval_secs()
+        {
+            keepalive_interval = Some(v);
+            keepalive_interval_source = FieldSource::Group(path.clone());
+            contributed = true;
+        }
+        if keepalive_max_misses.is_none()
+            && let Some(v) = conn.keepalive_max_misses()
+        {
+            keepalive_max_misses = Some(v);
+            keepalive_max_misses_source = FieldSource::Group(path.clone());
+            contributed = true;
+        }
+        if connect_timeout.is_none()
+            && let Some(v) = conn.connect_timeout_secs()
+        {
+            connect_timeout = Some(v);
+            connect_timeout_source = FieldSource::Group(path.clone());
+            contributed = true;
+        }
+        if contributed && connection_source == FieldSource::Global {
+            connection_source = FieldSource::Group(path.clone());
+        }
+    }
+    let combined_connection =
+        HostConnection::new(keepalive_interval, keepalive_max_misses, connect_timeout)
+            .ok()
+            .filter(|conn| !conn.is_empty());
+    let connection_policy = global.connection.policy_for(combined_connection);
+
+    // 6. Security profile
+    let (security_profile, security_profile_source) = host
+        .and_then(HostConfig::security_profile)
+        .map(|p| (p, FieldSource::Host))
+        .or_else(|| {
+            ancestors.iter().find_map(|(path, defaults)| {
+                defaults
+                    .security_profile()
+                    .map(|p| (p, FieldSource::Group(path.clone())))
+            })
+        })
+        .unwrap_or((global.security_profile, FieldSource::Global));
+
+    // 7. Auto reconnect
+    let (auto_reconnect, auto_reconnect_source) = host
+        .and_then(HostConfig::auto_reconnect)
+        .map(|c| (c.normalized(), FieldSource::Host))
+        .or_else(|| {
+            ancestors.iter().find_map(|(path, defaults)| {
+                defaults
+                    .auto_reconnect()
+                    .map(|c| (c.normalized(), FieldSource::Group(path.clone())))
+            })
+        })
+        .unwrap_or((global.auto_reconnect.normalized(), FieldSource::Global));
+
+    // 8. Accent color
+    let (accent_color, accent_color_source) = ancestors
+        .iter()
+        .find_map(|(path, defaults)| {
+            defaults
+                .accent_color()
+                .map(|c| (Some(c), Some(FieldSource::Group(path.clone()))))
+        })
+        .unwrap_or((None, None));
+
+    EffectiveHost {
+        user,
+        user_source,
+        auth,
+        auth_source,
+        managed_key_id,
+        managed_key_source,
+        credential_id,
+        credential_source,
+        identity_file,
+        identity_file_source,
+        jumps,
+        jumps_source,
+        proxy,
+        proxy_source,
+        proxy_command,
+        proxy_command_source,
+        connection: combined_connection,
+        connection_policy,
+        connection_source,
+        keepalive_interval_source,
+        keepalive_max_misses_source,
+        connect_timeout_source,
+        security_profile,
+        security_profile_source,
+        auto_reconnect,
+        auto_reconnect_source,
+        accent_color,
+        accent_color_source,
+    }
+}
+
+/// Effective jump chain for `host` after applying nearest ancestor group defaults (R5).
+#[must_use]
+pub fn effective_jumps(host: &HostConfig, groups: &GroupBook) -> Vec<HostId> {
+    if !host.jumps().is_empty() {
+        return host.jumps().to_vec();
+    }
+    if let Some(path) = host.group_path() {
+        for ancestor in path.ancestors() {
+            if let Some(jumps) = groups
+                .defaults_for(&ancestor)
+                .and_then(GroupDefaults::jumps)
+            {
+                return jumps.to_vec();
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Every direct jump problem in `hosts`.
 ///
 /// A missing hop is reported on the host that names it. A cycle is reported
@@ -3892,13 +4471,26 @@ fn host_label(id: HostId, hosts: &HashMap<HostId, &HostConfig>) -> String {
 /// list, and the records are not modified.
 #[must_use]
 pub fn jump_faults(hosts: &[HostConfig]) -> Vec<JumpFault> {
+    jump_faults_with_groups(hosts, &GroupBook::new())
+}
+
+/// Every jump problem in `hosts`, including jump chains inherited from `groups` (R5).
+#[must_use]
+pub fn jump_faults_with_groups(hosts: &[HostConfig], groups: &GroupBook) -> Vec<JumpFault> {
     let by_id = index_hosts(hosts);
     let mut faults = Vec::new();
     let mut color: HashMap<HostId, Visit> = HashMap::new();
     let mut stack = Vec::new();
     for host in hosts {
         if color.get(&host.id()).copied().unwrap_or(Visit::White) == Visit::White {
-            trace_jumps(host.id(), &by_id, &mut color, &mut stack, &mut faults);
+            trace_jumps(
+                host.id(),
+                &by_id,
+                groups,
+                &mut color,
+                &mut stack,
+                &mut faults,
+            );
         }
     }
     faults
@@ -3909,14 +4501,60 @@ pub fn jump_faults(hosts: &[HostConfig]) -> Vec<JumpFault> {
 /// `None` means the chain resolves. This does not open a socket or a process.
 #[must_use]
 pub fn connection_jump_fault(hosts: &[HostConfig], target: HostId) -> Option<JumpFault> {
+    connection_jump_fault_with_groups(hosts, &GroupBook::new(), target)
+}
+
+/// The first jump problem on the way to `target`, resolving inherited group jump
+/// defaults from `groups` (R5).
+#[must_use]
+pub fn connection_jump_fault_with_groups(
+    hosts: &[HostConfig],
+    groups: &GroupBook,
+    target: HostId,
+) -> Option<JumpFault> {
     let by_id = index_hosts(hosts);
     let mut stack = Vec::new();
-    follow(target, target, &by_id, &mut stack).err()
+    follow(target, target, &by_id, groups, &mut stack).err()
+}
+
+/// Validates that saving `groups` introduces no missing jump hop or cycle for `path`
+/// or for any host inheriting from `groups` (R5).
+///
+/// # Errors
+///
+/// Returns the first [`JumpFault`] found (either a missing jump host referenced directly
+/// by `path`'s defaults or a missing hop / cycle in the effective jump graph).
+pub fn validate_group_jumps(
+    hosts: &[HostConfig],
+    groups: &GroupBook,
+    path: &GroupPath,
+) -> Result<(), JumpFault> {
+    let by_id = index_hosts(hosts);
+    if let Some(jumps) = groups.defaults_for(path).and_then(GroupDefaults::jumps) {
+        for (index, hop) in jumps.iter().enumerate() {
+            if !by_id.contains_key(hop) {
+                let hop_number = index + 1;
+                return Err(JumpFault::MissingHop {
+                    host: *hop,
+                    index,
+                    missing: *hop,
+                    message: format!(
+                        "Group \"{path}\" jump {hop_number} references host {hop}, which is not saved. Remove that hop or choose a saved host."
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(fault) = jump_faults_with_groups(hosts, groups).into_iter().next() {
+        return Err(fault);
+    }
+    Ok(())
 }
 
 fn trace_jumps(
     id: HostId,
     by_id: &HashMap<HostId, &HostConfig>,
+    groups: &GroupBook,
     color: &mut HashMap<HostId, Visit>,
     stack: &mut Vec<HostId>,
     faults: &mut Vec<JumpFault>,
@@ -3924,19 +4562,19 @@ fn trace_jumps(
     color.insert(id, Visit::Gray);
     stack.push(id);
     if let Some(host) = by_id.get(&id) {
-        for (index, hop) in host.jumps().iter().enumerate() {
-            if !by_id.contains_key(hop) {
-                faults.push(missing_hop(id, id, index, *hop, by_id));
+        for (index, hop) in effective_jumps(host, groups).into_iter().enumerate() {
+            if !by_id.contains_key(&hop) {
+                faults.push(missing_hop(id, id, index, hop, by_id));
                 continue;
             }
-            match color.get(hop).copied().unwrap_or(Visit::White) {
+            match color.get(&hop).copied().unwrap_or(Visit::White) {
                 Visit::Gray => {
-                    let start = stack.iter().position(|item| item == hop).unwrap_or(0);
+                    let start = stack.iter().position(|item| *item == hop).unwrap_or(0);
                     let mut path = stack[start..].to_vec();
-                    path.push(*hop);
+                    path.push(hop);
                     faults.push(cycle_fault(id, &path, by_id));
                 }
-                Visit::White => trace_jumps(*hop, by_id, color, stack, faults),
+                Visit::White => trace_jumps(hop, by_id, groups, color, stack, faults),
                 Visit::Black => {}
             }
         }
@@ -3949,6 +4587,7 @@ fn follow(
     origin: HostId,
     current: HostId,
     by_id: &HashMap<HostId, &HostConfig>,
+    groups: &GroupBook,
     stack: &mut Vec<HostId>,
 ) -> Result<(), JumpFault> {
     if let Some(start) = stack.iter().position(|id| *id == current) {
@@ -3969,11 +4608,11 @@ fn follow(
         });
     };
     stack.push(current);
-    for (index, hop) in host.jumps().iter().enumerate() {
-        if !by_id.contains_key(hop) {
-            return Err(missing_hop(origin, current, index, *hop, by_id));
+    for (index, hop) in effective_jumps(host, groups).into_iter().enumerate() {
+        if !by_id.contains_key(&hop) {
+            return Err(missing_hop(origin, current, index, hop, by_id));
         }
-        follow(origin, *hop, by_id, stack)?;
+        follow(origin, hop, by_id, groups, stack)?;
     }
     stack.pop();
     Ok(())
@@ -4122,6 +4761,156 @@ mod jump_tests {
                 .message()
                 .contains("Choose a saved host")
         );
+
+        // Three-layer group inheritance, provenance, proxy shadowing, and inherited jump cycles (R5).
+        let prod = GroupPath::parse("Prod").expect("path");
+        let prod_db = GroupPath::parse("Prod/DB").expect("path");
+        let prod_bastions = GroupPath::parse("Prod/Bastions").expect("path");
+        let mut groups =
+            GroupBook::from_paths([prod.clone(), prod_db.clone(), prod_bastions.clone()])
+                .expect("groups");
+        let key1 = KeyId::new();
+        let bastion1 = HostConfig::new_in_group(
+            "bastion-1",
+            "10.0.1.1",
+            22,
+            None::<String>,
+            prod_bastions.clone(),
+        )
+        .expect("bastion");
+        let mut db01 =
+            HostConfig::new_in_group("db-01", "10.0.2.10", 22, None::<String>, prod_db.clone())
+                .expect("db");
+
+        let mut prod_defaults = GroupDefaults::new();
+        prod_defaults.set_user(Some("ops")).expect("user");
+        prod_defaults.set_auth(Some(AuthMethodKind::ManagedKey));
+        prod_defaults.set_managed_key_id(Some(key1));
+        prod_defaults
+            .set_proxy(Some(
+                ProxyConfig::new(crate::proxy::ProxyKind::Socks5, "p1.corp", 1080).expect("proxy"),
+            ))
+            .expect("proxy");
+        prod_defaults.set_connection(Some(
+            HostConnection::new(Some(15), None, Some(10)).expect("conn"),
+        ));
+        prod_defaults.set_security_profile(Some(SshSecurityProfile::StrictPostQuantum));
+        prod_defaults.set_accent_color(Some(TabAccent::Teal));
+        groups
+            .set_defaults(&prod, Some(prod_defaults))
+            .expect("set prod");
+
+        let mut db_defaults = GroupDefaults::new();
+        db_defaults.set_jumps(Some(vec![bastion1.id()]));
+        db_defaults
+            .set_proxy_command(Some("nc -X connect proxy:3128 %h %p"))
+            .expect("proxy cmd");
+        db_defaults.set_connection(Some(
+            HostConnection::new(None, Some(5), None).expect("conn"),
+        ));
+        groups
+            .set_defaults(&prod_db, Some(db_defaults))
+            .expect("set prod/db");
+
+        let mut bastion_defaults = GroupDefaults::new();
+        bastion_defaults.set_jumps(Some(Vec::new()));
+        groups
+            .set_defaults(&prod_bastions, Some(bastion_defaults))
+            .expect("set bastions");
+
+        let global = GlobalHostDefaults {
+            connection: ConnectionDefaults::new(30, 3, 20).expect("global"),
+            security_profile: SshSecurityProfile::Modern,
+            auto_reconnect: AutoReconnectConfig {
+                enabled: true,
+                max_attempts: 4,
+                initial_delay_secs: 3,
+                max_delay_secs: 20,
+            },
+        };
+        let eff = resolve_effective_host(&db01, &groups, global);
+        assert_eq!(eff.user.as_deref(), Some("ops"));
+        assert_eq!(eff.user_source, Some(FieldSource::Group(prod.clone())));
+        assert_eq!(eff.auth, Some(AuthMethodKind::ManagedKey));
+        assert_eq!(eff.managed_key_id, Some(key1));
+        assert_eq!(eff.jumps, vec![bastion1.id()]);
+        assert_eq!(eff.jumps_source, Some(FieldSource::Group(prod_db.clone())));
+        // Subgroup proxy_command shadows parent group's proxy without ProxyConflict.
+        assert!(eff.proxy.is_none());
+        assert_eq!(
+            eff.proxy_command.as_deref(),
+            Some("nc -X connect proxy:3128 %h %p")
+        );
+        assert_eq!(
+            eff.proxy_command_source,
+            Some(FieldSource::Group(prod_db.clone()))
+        );
+        assert_eq!(
+            eff.connection_policy.keepalive_interval(),
+            Some(std::time::Duration::from_secs(15))
+        );
+        assert_eq!(eff.connection_policy.keepalive_max(), 5);
+        assert_eq!(
+            eff.connection_policy.connect_timeout(),
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            eff.keepalive_interval_source,
+            FieldSource::Group(prod.clone())
+        );
+        assert_eq!(
+            eff.keepalive_max_misses_source,
+            FieldSource::Group(prod_db.clone())
+        );
+        assert_eq!(eff.security_profile, SshSecurityProfile::StrictPostQuantum);
+        assert!(eff.auto_reconnect.enabled);
+        assert_eq!(eff.auto_reconnect_source, FieldSource::Global);
+        assert_eq!(eff.accent_color, Some(TabAccent::Teal));
+
+        // Explicit host override overrides ONLY that field.
+        db01.set_user("dba").expect("override user");
+        let eff_override = resolve_effective_host(&db01, &groups, global);
+        assert_eq!(eff_override.user.as_deref(), Some("dba"));
+        assert_eq!(eff_override.user_source, Some(FieldSource::Host));
+        assert_eq!(eff_override.managed_key_id, Some(key1));
+        assert_eq!(eff_override.jumps, vec![bastion1.id()]);
+
+        // Valid group jump graph passes.
+        let group_hosts = [bastion1.clone(), db01.clone()];
+        assert!(validate_group_jumps(&group_hosts, &groups, &prod_db).is_ok());
+
+        // Self-loop via group default (bastion inside a group jumping through itself) is caught.
+        let mut looping_groups = groups.clone();
+        let mut self_loop_defaults = GroupDefaults::new();
+        self_loop_defaults.set_jumps(Some(vec![bastion1.id()]));
+        looping_groups
+            .set_defaults(&prod_bastions, Some(self_loop_defaults))
+            .expect("set loop");
+        assert!(matches!(
+            connection_jump_fault_with_groups(&group_hosts, &looping_groups, db01.id()),
+            Some(JumpFault::Cycle { .. })
+        ));
+        assert!(matches!(
+            validate_group_jumps(&group_hosts, &looping_groups, &prod_bastions),
+            Err(JumpFault::Cycle { .. })
+        ));
+
+        // Cross-group cycle (Group A -> host_b in Group B -> host_a in Group A) is caught.
+        let ga = GroupPath::parse("A").expect("a");
+        let gb = GroupPath::parse("B").expect("b");
+        let mut ab_groups = GroupBook::from_paths([ga.clone(), gb.clone()]).expect("ab");
+        let ha = HostConfig::new_in_group("ha", "10.1.0.1", 22, Some("u"), ga.clone()).unwrap();
+        let hb = HostConfig::new_in_group("hb", "10.1.0.2", 22, Some("u"), gb.clone()).unwrap();
+        let mut da = GroupDefaults::new();
+        da.set_jumps(Some(vec![hb.id()]));
+        let mut db_g = GroupDefaults::new();
+        db_g.set_jumps(Some(vec![ha.id()]));
+        ab_groups.set_defaults(&ga, Some(da)).unwrap();
+        ab_groups.set_defaults(&gb, Some(db_g)).unwrap();
+        assert!(matches!(
+            validate_group_jumps(&[ha, hb], &ab_groups, &ga),
+            Err(JumpFault::Cycle { .. })
+        ));
     }
 }
 #[cfg(test)]

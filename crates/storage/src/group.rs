@@ -14,7 +14,9 @@
 
 use std::path::{Path, PathBuf};
 
-use shellune_core::{GROUPS_FORMAT_VERSION, GroupBook, GroupBookError, GroupPath, HostId};
+use shellune_core::{
+    GROUPS_MAX_FORMAT_VERSION, GroupBook, GroupBookError, GroupDefaults, GroupPath, HostId,
+};
 
 use crate::book::{HostBook, LegacyGroupLabel};
 use crate::error::{BookError, PersistError, StorageError};
@@ -70,7 +72,7 @@ impl GroupStore {
         store::load_versioned(
             &self.root,
             FILE_NAME,
-            GROUPS_FORMAT_VERSION,
+            GROUPS_MAX_FORMAT_VERSION,
             LABEL,
             |book: &GroupBook| book.validate(),
         )
@@ -241,6 +243,25 @@ impl GroupService {
         Ok(next)
     }
 
+    /// Updates or clears the inheritable [`GroupDefaults`] for `path` and saves the
+    /// tree (R5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GroupBookError::Unknown`] when `path` is not saved, and the write
+    /// failure when the tree could not be saved.
+    pub fn set_group_defaults(
+        &self,
+        groups: &GroupBook,
+        path: &GroupPath,
+        defaults: Option<GroupDefaults>,
+    ) -> Result<GroupBook, GroupError> {
+        let mut next = groups.clone();
+        next.set_defaults(path, defaults)?;
+        self.groups.save(&next)?;
+        Ok(next)
+    }
+
     /// Moves the given hosts into one group, or out of every group.
     ///
     /// A destination that is not saved yet is created with its parents, so moving a
@@ -258,6 +279,9 @@ impl GroupService {
         destination: Option<&GroupPath>,
     ) -> Result<GroupUpdate, GroupError> {
         let mut next_hosts = hosts.clone();
+        if destination.is_none() {
+            next_hosts.materialize_inherited_users(ids, groups);
+        }
         let moved = next_hosts.reassign_group(ids, destination)?;
         let mut next_groups = groups.clone();
         if let Some(destination) = destination
@@ -367,6 +391,9 @@ impl GroupService {
         let mut ids = hosts.hosts_under_group(path);
         ids.extend(hosts.connections_under_group(path));
         let mut next_hosts = hosts.clone();
+        if destination.is_none() {
+            next_hosts.materialize_inherited_users(&ids, groups);
+        }
         let moved = next_hosts.reassign_group(&ids, destination)?;
         let mut next_groups = groups.clone();
         next_groups.remove(path)?;

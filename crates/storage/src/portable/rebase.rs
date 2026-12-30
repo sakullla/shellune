@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
-use shellune_core::{GroupBook, GroupPath};
+use shellune_core::{GroupBook, GroupDefaults, GroupPath};
 
 use super::{LocalData, LocalState, PortableError};
 use crate::ai_providers::AiProviderStore;
@@ -207,11 +207,12 @@ pub fn rebase_state(
         take(HOSTS, merged, &mut state.hosts, &mut dropped);
     }
     if touched.groups {
-        let merged = rebase_document(
+        let merged = rebase_document_with(
             &base.groups,
             &ours.groups,
             &theirs.groups,
-            repair_groups,
+            normalize_groups,
+            |merged, ours, _| repair_groups_with_preferred(merged, Some(ours)),
             GroupBook::validate,
         );
         take(GROUPS, merged, &mut state.groups, &mut dropped);
@@ -563,20 +564,77 @@ pub(super) fn repair_known_hosts_version(known_hosts: &mut Value) {
     map.insert("version".to_owned(), Value::from(version));
 }
 
-/// Keeps a merged group tree drawable: a path whose parent the other side removed
-/// gets the parent back, and a path is listed once.
+/// Ensures a serialized `GroupBook` carries explicit `"groups": []` and
+/// `"defaults": {}` objects prior to three-way merging so adding or removing the
+/// last group default merges field-by-field instead of colliding on object presence
+/// (R5).
+pub(super) fn normalize_groups(book: &mut Value) {
+    let Some(object) = book.as_object_mut() else {
+        return;
+    };
+    object
+        .entry("groups".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    object
+        .entry("defaults".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+}
+
+/// Keeps a merged group tree drawable and consistent: a path whose parent the other
+/// side removed gets the parent back, paths are deduplicated, any valid non-empty
+/// group defaults are preserved (ensuring their paths exist in the tree), empty
+/// defaults are dropped, and `version` settles dynamically to 1 or 2 (R5).
 pub(super) fn repair_groups(book: &mut Value) {
-    let Some(Value::Array(groups)) = book.get_mut("groups") else {
+    repair_groups_with_preferred(book, None);
+}
+
+fn repair_groups_with_preferred(book: &mut Value, preferred: Option<&Value>) {
+    let Some(object) = book.as_object_mut() else {
         return;
     };
     let mut tree = GroupBook::new();
-    for path in groups.iter() {
-        if let Ok(path) = serde_json::from_value::<GroupPath>(path.clone()) {
-            let _ = tree.insert(&path);
+    if let Some(Value::Array(groups)) = object.get("groups") {
+        for path in groups {
+            if let Ok(path) = serde_json::from_value::<GroupPath>(path.clone()) {
+                let _ = tree.insert(&path);
+            }
         }
     }
-    if let Ok(Value::Array(repaired)) = serde_json::to_value(tree.paths()) {
-        *groups = repaired;
+    if let Some(Value::Object(raw_defaults)) = object.get("defaults") {
+        let preferred_defaults = preferred
+            .and_then(|value| value.get("defaults"))
+            .and_then(Value::as_object);
+        for (raw_path, raw_entry) in raw_defaults {
+            let Ok(path) = GroupPath::parse(raw_path) else {
+                continue;
+            };
+            let mut candidate = raw_entry.clone();
+            if let Some(entry_obj) = candidate.as_object_mut()
+                && entry_obj.contains_key("proxy")
+                && entry_obj.contains_key("proxy_command")
+            {
+                let prefer_proxy = preferred_defaults
+                    .and_then(|map| map.get(raw_path))
+                    .and_then(Value::as_object)
+                    .is_some_and(|obj| obj.contains_key("proxy"));
+                if prefer_proxy {
+                    entry_obj.remove("proxy_command");
+                } else {
+                    entry_obj.remove("proxy");
+                }
+            }
+            let Ok(defaults) = serde_json::from_value::<GroupDefaults>(candidate) else {
+                continue;
+            };
+            if defaults.is_empty() {
+                continue;
+            }
+            let _ = tree.insert(&path);
+            let _ = tree.set_defaults(&path, Some(defaults));
+        }
+    }
+    if let Ok(Value::Object(repaired)) = serde_json::to_value(&tree) {
+        *object = repaired;
     }
 }
 
@@ -851,5 +909,48 @@ mod tests {
             merge(Some(&base), Some(&ours), Some(&theirs)),
             Some(json!([{"id": 1, "v": "A"}]))
         );
+
+        // Rebase merges group defaults across concurrent edits and settles dynamic versions (R5).
+        let prod = GroupPath::parse("Prod").expect("path");
+        let dev = GroupPath::parse("Dev").expect("path");
+        let base_groups = GroupBook::from_paths([prod.clone(), dev.clone()]).expect("base");
+        let mut ours_groups = base_groups.clone();
+        let mut prod_def = GroupDefaults::new();
+        prod_def.set_user(Some("ops")).expect("user");
+        ours_groups
+            .set_defaults(&prod, Some(prod_def.clone()))
+            .expect("ours");
+        let mut theirs_groups = base_groups.clone();
+        let mut dev_def = GroupDefaults::new();
+        dev_def.set_user(Some("dev")).expect("user");
+        theirs_groups
+            .set_defaults(&dev, Some(dev_def.clone()))
+            .expect("theirs");
+
+        let base_state = LocalState {
+            groups: base_groups,
+            ..LocalState::default()
+        };
+        let ours_state = LocalState {
+            groups: ours_groups,
+            ..LocalState::default()
+        };
+        let theirs_state = LocalState {
+            groups: theirs_groups,
+            ..LocalState::default()
+        };
+        let (rebased, dropped) = rebase_state(
+            &base_state,
+            &ours_state,
+            &theirs_state,
+            Touched {
+                groups: true,
+                ..Touched::default()
+            },
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(rebased.groups.defaults_for(&prod), Some(&prod_def));
+        assert_eq!(rebased.groups.defaults_for(&dev), Some(&dev_def));
+        assert_eq!(rebased.groups.effective_version(), 2);
     }
 }

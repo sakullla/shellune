@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize, Serializer};
 use shellune_core::{
-    AutomationProblem, ConnectionRecord, GroupPath, HostConfig, HostId, JumpFault, Trigger,
-    check_triggers, jump_faults,
+    AutomationProblem, ConnectionRecord, GroupBook, GroupPath, HostConfig, HostId, JumpFault,
+    Trigger, check_triggers, connection_jump_fault_with_groups, jump_faults,
+    jump_faults_with_groups,
 };
 
 use crate::error::BookError;
@@ -1204,12 +1205,47 @@ impl HostBook {
         jump_faults(&self.hosts)
     }
 
+    /// Jump-chain problems in this book, including jump chains inherited from `groups`
+    /// (R5).
+    #[must_use]
+    pub fn jump_faults_with_groups(&self, groups: &GroupBook) -> Vec<JumpFault> {
+        jump_faults_with_groups(&self.hosts, groups)
+    }
+
     /// The first jump problem that would block connecting `target`.
     ///
     /// `None` means the chain resolves. Nothing is dialed.
     #[must_use]
     pub fn connection_jump_fault(&self, target: HostId) -> Option<JumpFault> {
         shellune_core::connection_jump_fault(&self.hosts, target)
+    }
+
+    /// The first jump problem that would block connecting `target`, resolving inherited
+    /// group jump defaults from `groups` (R5).
+    #[must_use]
+    pub fn connection_jump_fault_with_groups(
+        &self,
+        groups: &GroupBook,
+        target: HostId,
+    ) -> Option<JumpFault> {
+        connection_jump_fault_with_groups(&self.hosts, groups, target)
+    }
+
+    /// Materializes inherited login users onto any selected SSH host that currently
+    /// leaves its own user blank, so moving it out of every group does not produce an
+    /// ungrouped host with an empty user (R5).
+    pub(crate) fn materialize_inherited_users(&mut self, ids: &[HostId], groups: &GroupBook) {
+        let selected: HashSet<HostId> = ids.iter().copied().collect();
+        for host in &mut self.hosts {
+            if !selected.contains(&host.id()) || host.has_explicit_user() {
+                continue;
+            }
+            if let Some(path) = host.group_path()
+                && let Some((inherited_user, _)) = groups.effective_user_for(&path)
+            {
+                let _ = host.set_user(inherited_user);
+            }
+        }
     }
 
     /// Checks the invariants a stored document must satisfy.

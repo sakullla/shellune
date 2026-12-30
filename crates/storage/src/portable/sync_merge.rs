@@ -30,8 +30,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Map, Value};
 
 use super::rebase::{
-    is_tagged_enum_mismatch, normalize_ai_providers, normalize_note_tags, repair_ai_providers,
-    repair_groups, repair_hosts, repair_known_hosts_version,
+    is_tagged_enum_mismatch, normalize_ai_providers, normalize_groups, normalize_note_tags,
+    repair_ai_providers, repair_groups, repair_hosts, repair_known_hosts_version,
 };
 use super::{Platform, PortableError, ShelluneData, merge_recent_connections};
 
@@ -267,6 +267,9 @@ fn without_recents(mut value: Value) -> Value {
 /// record-by-record instead of colliding on object presence.
 fn normalize_for_merge(mut value: Value) -> Value {
     if let Some(shared) = value.get_mut("shared").and_then(Value::as_object_mut) {
+        if let Some(groups) = shared.get_mut("groups") {
+            normalize_groups(groups);
+        }
         let notes = shared.entry("notes".to_owned()).or_insert_with(|| {
             serde_json::json!({
                 "version": shellune_core::NOTES_FORMAT_VERSION,
@@ -398,6 +401,41 @@ impl Merger<'_> {
                     path.pop();
                     if let Some(value) = merged {
                         out.insert(key, value);
+                    }
+                }
+                // GroupDefaults cannot carry both `proxy` and `proxy_command`. When one
+                // side added a proxy and the other added a ProxyCommand, surface one
+                // explicit conflict instead of failing validation with ProxyConflict.
+                if is_group_defaults_entry(path)
+                    && out.contains_key("proxy")
+                    && out.contains_key("proxy_command")
+                {
+                    let local_transport = local_map
+                        .get("proxy")
+                        .or_else(|| local_map.get("proxy_command"));
+                    let remote_transport = remote_map
+                        .get("proxy")
+                        .or_else(|| remote_map.get("proxy_command"));
+                    path.push(Segment::Key("proxy".to_owned()));
+                    let key = path_key(path);
+                    let answer = self.answers.get(&key).copied();
+                    let _ = self.conflict(path, local_transport, remote_transport);
+                    path.pop();
+                    match answer {
+                        Some(MergeSide::Local) => {
+                            if local_map.contains_key("proxy") {
+                                out.remove("proxy_command");
+                            } else {
+                                out.remove("proxy");
+                            }
+                        }
+                        Some(MergeSide::Remote) | None => {
+                            if remote_map.contains_key("proxy") {
+                                out.remove("proxy_command");
+                            } else {
+                                out.remove("proxy");
+                            }
+                        }
                     }
                 }
                 Some(Value::Object(out))
@@ -646,7 +684,7 @@ fn repair_dynamic_version<T: serde::de::DeserializeOwned>(
 }
 
 /// Whether `path` points at the dynamic format `version` field of a shared book
-/// (`hosts`, `snippets`, `forwards`, or `known_hosts`).
+/// (`hosts`, `groups`, `snippets`, `forwards`, or `known_hosts`).
 fn is_dynamic_book_version(path: &[Segment]) -> bool {
     matches!(
         path,
@@ -655,8 +693,24 @@ fn is_dynamic_book_version(path: &[Segment]) -> bool {
             Segment::Key(book),
             Segment::Key(version),
         ] if shared == "shared"
-            && matches!(book.as_str(), "hosts" | "snippets" | "forwards" | "known_hosts")
+            && matches!(
+                book.as_str(),
+                "hosts" | "groups" | "snippets" | "forwards" | "known_hosts"
+            )
             && version == "version"
+    )
+}
+
+/// Whether `path` points at one group's defaults object inside `/shared/groups/defaults/<path>`.
+fn is_group_defaults_entry(path: &[Segment]) -> bool {
+    matches!(
+        path,
+        [
+            Segment::Key(shared),
+            Segment::Key(groups),
+            Segment::Key(defaults),
+            Segment::Key(_group_path),
+        ] if shared == "shared" && groups == "groups" && defaults == "defaults"
     )
 }
 
@@ -873,6 +927,11 @@ fn describe(path: &[Segment]) -> (ConflictSection, Option<String>, String) {
         Segment::Record { label, .. } => Some(label.clone()),
         Segment::Key(_) => None,
     });
+    if let (ConflictSection::Groups, ["shared", "groups", "defaults", group_path, rest @ ..]) =
+        (section, keys.as_slice())
+    {
+        return (section, Some((*group_path).to_owned()), rest.join("."));
+    }
     // The field: the keys after the record, or after the section's own keys
     // for a setting that is not a record.
     let skip = match last_record {
@@ -985,6 +1044,185 @@ mod tests {
             .expect("the documents merge");
         let merged = answered.document.expect("every conflict is answered");
         assert_eq!(merged.shared().hosts().hosts()[0].port().get(), 2200);
+
+        // Group defaults three-way merge: disjoint edits merge cleanly, same-field
+        // edits conflict cleanly under ConflictSection::Groups, and proxy vs
+        // proxy_command emits a resolvable conflict (R5).
+        let prod = shellune_core::GroupPath::parse("Prod").expect("path");
+        let mut base_groups = shellune_core::GroupBook::from_paths([prod.clone()]).expect("base");
+        let mut base_def = shellune_core::GroupDefaults::new();
+        base_def.set_user(Some("ops")).expect("user");
+        base_groups
+            .set_defaults(&prod, Some(base_def))
+            .expect("set");
+
+        let mut local_groups = base_groups.clone();
+        let mut local_def = local_groups.defaults_for(&prod).cloned().unwrap();
+        local_def.set_accent_color(Some(shellune_core::TabAccent::Teal));
+        local_groups
+            .set_defaults(&prod, Some(local_def))
+            .expect("local");
+
+        let mut remote_groups = base_groups.clone();
+        let mut remote_def = remote_groups.defaults_for(&prod).cloned().unwrap();
+        remote_def.set_security_profile(Some(shellune_core::SshSecurityProfile::StrictPostQuantum));
+        remote_groups
+            .set_defaults(&prod, Some(remote_def))
+            .expect("remote");
+
+        let disjoint = merge_documents(
+            &document_from_state(LocalState {
+                groups: base_groups.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                groups: local_groups,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                groups: remote_groups,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("disjoint group defaults merge");
+        assert!(disjoint.conflicts.is_empty(), "{:?}", disjoint.conflicts);
+        let merged_prod = disjoint
+            .document
+            .expect("merged")
+            .shared()
+            .groups()
+            .defaults_for(&prod)
+            .cloned()
+            .expect("prod defaults");
+        assert_eq!(merged_prod.user(), Some("ops"));
+        assert_eq!(
+            merged_prod.accent_color(),
+            Some(shellune_core::TabAccent::Teal)
+        );
+        assert_eq!(
+            merged_prod.security_profile(),
+            Some(shellune_core::SshSecurityProfile::StrictPostQuantum)
+        );
+
+        // Same-field conflict on group default user.
+        let mut l_user = base_groups.clone();
+        let mut ld = l_user.defaults_for(&prod).cloned().unwrap();
+        ld.set_user(Some("alice")).expect("user");
+        l_user.set_defaults(&prod, Some(ld)).expect("set");
+        let mut r_user = base_groups.clone();
+        let mut rd = r_user.defaults_for(&prod).cloned().unwrap();
+        rd.set_user(Some("bob")).expect("user");
+        r_user.set_defaults(&prod, Some(rd)).expect("set");
+        let user_conflict = merge_documents(
+            &document_from_state(LocalState {
+                groups: base_groups.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                groups: l_user.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                groups: r_user.clone(),
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("user conflict");
+        assert_eq!(user_conflict.conflicts.len(), 1);
+        assert_eq!(user_conflict.conflicts[0].section, ConflictSection::Groups);
+        assert_eq!(user_conflict.conflicts[0].record.as_deref(), Some("Prod"));
+        assert_eq!(user_conflict.conflicts[0].field, "user");
+        let resolved_user = merge_documents(
+            &document_from_state(LocalState {
+                groups: base_groups.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                groups: l_user,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                groups: r_user,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::from([(user_conflict.conflicts[0].key.clone(), MergeSide::Local)]),
+        )
+        .expect("resolved")
+        .document
+        .expect("doc");
+        assert_eq!(
+            resolved_user
+                .shared()
+                .groups()
+                .defaults_for(&prod)
+                .and_then(shellune_core::GroupDefaults::user),
+            Some("alice")
+        );
+
+        // Proxy vs ProxyCommand conflict on the same group defaults resolves cleanly.
+        let mut l_proxy = base_groups.clone();
+        let mut lpd = l_proxy.defaults_for(&prod).cloned().unwrap();
+        lpd.set_proxy(Some(
+            shellune_core::ProxyConfig::new(shellune_core::ProxyKind::Socks5, "p.corp", 1080)
+                .expect("proxy"),
+        ))
+        .expect("proxy");
+        l_proxy.set_defaults(&prod, Some(lpd)).expect("set");
+
+        let mut r_cmd = base_groups.clone();
+        let mut rcd = r_cmd.defaults_for(&prod).cloned().unwrap();
+        rcd.set_proxy_command(Some("nc %h %p")).expect("cmd");
+        r_cmd.set_defaults(&prod, Some(rcd)).expect("set");
+
+        let proxy_conflict = merge_documents(
+            &document_from_state(LocalState {
+                groups: base_groups.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                groups: l_proxy.clone(),
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                groups: r_cmd.clone(),
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::new(),
+        )
+        .expect("proxy conflict");
+        assert_eq!(proxy_conflict.conflicts.len(), 1);
+        let resolved_proxy = merge_documents(
+            &document_from_state(LocalState {
+                groups: base_groups,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                groups: l_proxy,
+                ..LocalState::default()
+            }),
+            &document_from_state(LocalState {
+                groups: r_cmd,
+                ..LocalState::default()
+            }),
+            Platform::Linux,
+            &BTreeMap::from([(proxy_conflict.conflicts[0].key.clone(), MergeSide::Remote)]),
+        )
+        .expect("resolved proxy")
+        .document
+        .expect("doc");
+        let prod_after = resolved_proxy
+            .shared()
+            .groups()
+            .defaults_for(&prod)
+            .expect("prod");
+        assert!(prod_after.proxy().is_none());
+        assert_eq!(prod_after.proxy_command(), Some("nc %h %p"));
     }
 
     #[test]

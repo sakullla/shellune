@@ -17,8 +17,8 @@ use std::collections::HashMap;
 
 use shellune_core::{
     AgentKind, AuthMethod, AuthMethodKind, ConnectionDefaults, ConnectionPolicy, CredentialId,
-    HostConfig, HostId, ProxyConfig, SecretString, SshSecurityProfile, X11Forwarding,
-    connection_jump_fault,
+    GlobalHostDefaults, GroupBook, HostConfig, HostId, ProxyConfig, SecretString,
+    SshSecurityProfile, X11Forwarding, connection_jump_fault_with_groups, resolve_effective_host,
 };
 use shellune_ssh::{
     AgentForwardStatus, AuthChallenge, ChainEvent, ChainFailure, ChainRequest, ChainSession,
@@ -605,6 +605,26 @@ impl RemotePanel {
         }
     }
 
+    /// A form for one saved host, resolving inheritable settings (login user,
+    /// sign-in method, key path, Vault references) from `groups` (R5).
+    #[must_use]
+    pub fn new_with_groups(host: &HostConfig, groups: &GroupBook) -> Self {
+        let effective = resolve_effective_host(host, groups, GlobalHostDefaults::default());
+        match effective.apply_to(host) {
+            Ok(resolved) => Self::new(&resolved),
+            Err(_) => {
+                let mut panel = Self::new(host);
+                if let Some(identity) = effective.identity_file {
+                    panel.key_path = identity;
+                }
+                if let Some(kind) = effective.auth {
+                    panel.method = MethodChoice::from_kind(kind);
+                }
+                panel
+            }
+        }
+    }
+
     /// The hop this form is asking about, when the chain has more than one node.
     #[must_use]
     pub fn hop_label(&self) -> Option<&str> {
@@ -1041,6 +1061,28 @@ pub fn stored_auth(
     }
 }
 
+/// Like [`stored_auth`], but resolves inheritable sign-in method, Vault managed key,
+/// shared credential, and identity file from `groups` before building credentials (R5).
+#[must_use]
+pub fn stored_auth_with_groups(
+    host: &HostConfig,
+    groups: &GroupBook,
+    secret: Option<&SecretString>,
+    vault: Option<&shellune_storage::VaultContent>,
+) -> Option<AuthMethod> {
+    let effective = resolve_effective_host(host, groups, GlobalHostDefaults::default());
+    if let Ok(resolved) = effective.apply_to(host) {
+        return stored_auth(&resolved, secret, vault);
+    }
+    // Even if user is unset, still inspect effective auth credentials consistently.
+    let mut temp = HostConfig::new(host.name(), host.address(), host.port().get(), "_").ok()?;
+    temp.set_auth(effective.auth);
+    temp.set_managed_key_id(effective.managed_key_id);
+    temp.set_credential_id(effective.credential_id);
+    temp.set_identity_file(effective.identity_file);
+    stored_auth(&temp, secret, vault)
+}
+
 /// The ordered hops of one connection, plus the credentials collected so far.
 ///
 /// Building this does not dial and does not start a ProxyCommand. A cycle, a missing
@@ -1072,13 +1114,69 @@ impl ChainDraft {
     /// connection dials a host that has not been written.
     #[must_use]
     pub fn prepare(saved: &[HostConfig], target: &HostConfig) -> Self {
-        let mut hosts = saved.to_vec();
-        if !hosts.iter().any(|host| host.id() == target.id()) {
-            hosts.push(target.clone());
+        Self::prepare_with_groups(saved, target, &GroupBook::new())
+    }
+
+    /// The chain from `target` through `saved`, resolving inheritable defaults
+    /// (login user, auth/Vault references, jump chain, proxy/ProxyCommand, keepalive,
+    /// security profile, auto-reconnect) from `groups` for every hop (R5).
+    ///
+    /// Inherited jump loops, missing jump hops, missing effective login users, and
+    /// jump-vs-ProxyCommand conflicts are reported in [`Self::fault`] and leave
+    /// [`Self::order`] empty.
+    #[must_use]
+    pub fn prepare_with_groups(
+        saved: &[HostConfig],
+        target: &HostConfig,
+        groups: &GroupBook,
+    ) -> Self {
+        let mut raw_hosts = saved.to_vec();
+        if !raw_hosts.iter().any(|host| host.id() == target.id()) {
+            raw_hosts.push(target.clone());
         }
-        let fault = connection_jump_fault(&hosts, target.id())
-            .map(|fault| fault.message().to_owned())
-            .or_else(|| chain_shape_fault(&hosts, target.id()));
+        let jump_fault = connection_jump_fault_with_groups(&raw_hosts, groups, target.id())
+            .map(|fault| fault.message().to_owned());
+        if let Some(fault) = jump_fault {
+            return Self {
+                hosts: raw_hosts,
+                target: target.id(),
+                order: Vec::new(),
+                auths: Vec::new(),
+                fault: Some(fault),
+                defaults: ConnectionDefaults::default(),
+                security_profile: SshSecurityProfile::default(),
+                proxy_secret: None,
+            };
+        }
+
+        let mut hosts = Vec::with_capacity(raw_hosts.len());
+        let mut missing_users: HashMap<HostId, String> = HashMap::new();
+        for host in &raw_hosts {
+            let effective = resolve_effective_host(host, groups, GlobalHostDefaults::default());
+            match effective.apply_to(host) {
+                Ok(resolved) => hosts.push(resolved),
+                Err(_) => {
+                    missing_users.insert(host.id(), host.name().to_owned());
+                    let mut fallback = host.clone();
+                    fallback.set_jumps(effective.jumps);
+                    hosts.push(fallback);
+                }
+            }
+        }
+
+        let mut fault = match expand_order(&hosts, target.id()) {
+            Ok(order) => order.iter().find_map(|id| {
+                missing_users.get(id).map(|name| {
+                    format!(
+                        "\"{name}\" has no login user configured and none of its groups define a default user. Set a user on the host or its group before connecting. Nothing was connected."
+                    )
+                })
+            }),
+            Err(message) => Some(message),
+        };
+        if fault.is_none() {
+            fault = chain_shape_fault(&hosts, target.id());
+        }
         let order = if fault.is_some() {
             Vec::new()
         } else {
@@ -1600,6 +1698,103 @@ mod tests {
             MethodChoice::ManagedKey.label(&ENGLISH),
             crate::copy::ENGLISH_SECURITY.method_label
         );
+
+        // ChainDraft::prepare_with_groups resolves three-layer group defaults and
+        // intercepts inherited jump cycles, missing hops, and missing users (R5).
+        let prod = shellune_core::GroupPath::parse("Prod").expect("path");
+        let prod_db = shellune_core::GroupPath::parse("Prod/DB").expect("path");
+        let prod_bastions = shellune_core::GroupPath::parse("Prod/Bastions").expect("path");
+        let mut groups =
+            GroupBook::from_paths([prod.clone(), prod_db.clone(), prod_bastions.clone()])
+                .expect("groups");
+        let key_id = shellune_core::KeyId::new();
+        let bastion = HostConfig::new_in_group(
+            "bastion-1",
+            "10.0.1.1",
+            22,
+            None::<String>,
+            prod_bastions.clone(),
+        )
+        .expect("bastion");
+        let db =
+            HostConfig::new_in_group("db-01", "10.0.2.10", 22, None::<String>, prod_db.clone())
+                .expect("db");
+
+        let mut prod_defaults = shellune_core::GroupDefaults::new();
+        prod_defaults.set_user(Some("ops")).expect("user");
+        prod_defaults.set_auth(Some(AuthMethodKind::ManagedKey));
+        prod_defaults.set_managed_key_id(Some(key_id));
+        prod_defaults.set_connection(Some(
+            shellune_core::HostConnection::new(Some(15), None, None).expect("conn"),
+        ));
+        prod_defaults.set_security_profile(Some(SshSecurityProfile::StrictPostQuantum));
+        groups
+            .set_defaults(&prod, Some(prod_defaults))
+            .expect("prod defaults");
+
+        let mut db_defaults = shellune_core::GroupDefaults::new();
+        db_defaults.set_jumps(Some(vec![bastion.id()]));
+        groups
+            .set_defaults(&prod_db, Some(db_defaults))
+            .expect("db defaults");
+
+        let mut bastion_defaults = shellune_core::GroupDefaults::new();
+        bastion_defaults.set_jumps(Some(Vec::new()));
+        groups
+            .set_defaults(&prod_bastions, Some(bastion_defaults))
+            .expect("bastion defaults");
+
+        let draft = ChainDraft::prepare_with_groups(&[bastion.clone(), db.clone()], &db, &groups)
+            .with_connection_defaults(ConnectionDefaults::new(30, 4, 25).expect("global"));
+        assert!(draft.fault().is_none(), "{:?}", draft.fault());
+        assert_eq!(draft.order(), &[bastion.id(), db.id()]);
+        let resolved_db = draft.target_host().expect("target");
+        assert_eq!(resolved_db.user(), "ops");
+        assert_eq!(resolved_db.auth(), Some(AuthMethodKind::ManagedKey));
+        assert_eq!(resolved_db.managed_key_id(), Some(key_id));
+        assert_eq!(resolved_db.jumps(), &[bastion.id()]);
+        assert_eq!(
+            draft.connection_policy().keepalive_interval(),
+            Some(std::time::Duration::from_secs(15))
+        );
+        assert_eq!(draft.connection_policy().keepalive_max(), 4);
+        assert_eq!(
+            draft.connection_policy().connect_timeout(),
+            std::time::Duration::from_secs(25)
+        );
+        assert_eq!(draft.host(bastion.id()).expect("bastion").user(), "ops");
+
+        // Cycle introduced via group defaults is caught by ChainDraft::prepare_with_groups.
+        let mut cyclic = groups.clone();
+        let mut bad_bastion = shellune_core::GroupDefaults::new();
+        bad_bastion.set_jumps(Some(vec![db.id()]));
+        cyclic
+            .set_defaults(&prod_bastions, Some(bad_bastion))
+            .expect("set cycle");
+        let bad_draft =
+            ChainDraft::prepare_with_groups(&[bastion.clone(), db.clone()], &db, &cyclic);
+        assert!(
+            bad_draft.fault().is_some_and(|msg| msg.contains("loops")),
+            "{:?}",
+            bad_draft.fault()
+        );
+        assert!(bad_draft.order().is_empty());
+
+        // Missing inherited user (group cleared its default user) is refused cleanly.
+        let mut no_user_groups = groups.clone();
+        no_user_groups
+            .set_defaults(&prod, None)
+            .expect("clear prod");
+        let no_user_draft =
+            ChainDraft::prepare_with_groups(&[bastion, db.clone()], &db, &no_user_groups);
+        assert!(
+            no_user_draft
+                .fault()
+                .is_some_and(|msg| msg.contains("no login user")),
+            "{:?}",
+            no_user_draft.fault()
+        );
+        assert!(no_user_draft.order().is_empty());
     }
 
     #[test]

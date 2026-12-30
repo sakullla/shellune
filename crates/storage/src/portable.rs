@@ -45,8 +45,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use shellune_core::{
     AI_PROVIDERS_FORMAT_VERSION, AiProviderBook, AutoReconnectConfig, ConnectionDefaults,
-    ConnectionRecord, ForwardBook, GROUPS_FORMAT_VERSION, GroupBook, HostId, NOTES_FORMAT_VERSION,
-    NoteBook, SecretString, SnippetBook, SshSecurityProfile,
+    ConnectionRecord, ForwardBook, GROUPS_MAX_FORMAT_VERSION, GroupBook, HostId,
+    NOTES_FORMAT_VERSION, NoteBook, SecretString, SnippetBook, SshSecurityProfile,
 };
 
 use crate::ai_providers::AiProviderStore;
@@ -959,7 +959,7 @@ impl ShelluneData {
         if let Some(shared) = object.get("shared").and_then(serde_json::Value::as_object) {
             for (key, supported) in [
                 ("hosts", MAX_FORMAT_VERSION),
-                ("groups", GROUPS_FORMAT_VERSION),
+                ("groups", GROUPS_MAX_FORMAT_VERSION),
                 ("forwards", shellune_core::FORWARD_MAX_FORMAT_VERSION),
                 ("snippets", shellune_core::SNIPPETS_MAX_FORMAT_VERSION),
                 ("known_hosts", crate::trust::TRUST_FORMAT_VERSION),
@@ -986,6 +986,10 @@ impl ShelluneData {
         // that names a credential would be dropped silently by the typed reader.
         // It is refused here instead, by name and without its value.
         let lenient = [
+            (
+                "the host groups".to_owned(),
+                object.get("shared").and_then(|shared| shared.get("groups")),
+            ),
             (
                 "the preferences".to_owned(),
                 object
@@ -1254,7 +1258,7 @@ impl ShelluneData {
             ));
         }
         shared.hosts.ensure_valid()?;
-        if shared.groups.version() == 0 || shared.groups.version() > GROUPS_FORMAT_VERSION {
+        if shared.groups.version() == 0 || shared.groups.version() > GROUPS_MAX_FORMAT_VERSION {
             return Err(format!(
                 "the groups use format version {}, which this build does not read",
                 shared.groups.version()
