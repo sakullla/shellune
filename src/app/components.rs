@@ -2933,6 +2933,84 @@ pub fn icon_button_inset(metrics: Metrics) -> Pixels {
 /// column heads and terminals take the whole page.
 pub const PAGE_CONTENT_MAX_WIDTH: f32 = 960.0;
 
+/// Centered reading width for Home and Vault lists on wide / 4K displays, before zoom (R2).
+#[allow(dead_code)]
+pub const PAGE_LIST_MAX_WIDTH: f32 = 1120.0;
+
+/// Centered reading width for Vault when the right detail inspector is open, before zoom (R2).
+#[allow(dead_code)]
+pub const PAGE_VAULT_SPLIT_MAX_WIDTH: f32 = 1320.0;
+
+/// Centered reading width for Settings pages on wide / 4K displays, before zoom (R3).
+#[allow(dead_code)]
+pub const PAGE_SETTINGS_MAX_WIDTH: f32 = 860.0;
+
+/// Viewport width above which horizontal page margins step up for wide displays (R1).
+const PAGE_WIDE_MARGIN_BREAKPOINT: f32 = 1600.0;
+/// Viewport width above which horizontal page margins reach their widest step on 4K displays (R1).
+const PAGE_ULTRA_WIDE_MARGIN_BREAKPOINT: f32 = 2200.0;
+/// Horizontal page margin on wide screens before density and zoom (R1).
+const PAGE_MARGIN_WIDE: f32 = 32.0;
+/// Horizontal page margin on 4K / ultra-wide screens before density and zoom (R1).
+const PAGE_MARGIN_ULTRA_WIDE: f32 = 40.0;
+/// Open vertical gap between borderless settings sections before density and zoom (R3).
+#[allow(dead_code)]
+pub const SECTION_GAP_WIDE: f32 = 32.0;
+/// Minimum tile width for the optional spacious Home grid mode, before zoom (R2).
+#[allow(dead_code)]
+pub const SPACIOUS_GRID_MIN_WIDTH: f32 = 420.0;
+/// Maximum columns in the optional spacious Home grid mode (R2).
+#[allow(dead_code)]
+pub const SPACIOUS_GRID_MAX_COLUMNS: usize = 3;
+/// Gap between tiles in the optional spacious Home grid mode, before density and zoom (R2).
+#[allow(dead_code)]
+pub const SPACIOUS_GRID_GAP: f32 = spacing::BASE;
+
+/// Horizontal page margin that breathes gently on wide / 4K viewports while staying
+/// compact on standard and small windows (R1).
+#[allow(dead_code)]
+#[must_use]
+pub fn page_horizontal_margin(viewport_w: Pixels, metrics: Metrics) -> Pixels {
+    let base = if viewport_w >= metrics.scale(PAGE_ULTRA_WIDE_MARGIN_BREAKPOINT) {
+        PAGE_MARGIN_ULTRA_WIDE
+    } else if viewport_w >= metrics.scale(PAGE_WIDE_MARGIN_BREAKPOINT) {
+        PAGE_MARGIN_WIDE
+    } else {
+        PAGE_MARGIN
+    };
+    metrics.space(base)
+}
+
+/// Full-width column capped at `max_width` (scaled by [`crate::app::theme::Zoom`]) and
+/// centered horizontally on wide / 4K displays so page headers, search bars, lists, and
+/// settings share one crisp alignment grid (R1, R2, R3).
+#[allow(dead_code)]
+#[must_use]
+pub fn centered_page_column(max_width: f32, metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_w(metrics.scale(max_width))
+        .mx_auto()
+        .min_w_0()
+}
+
+/// Column count (`1..=SPACIOUS_GRID_MAX_COLUMNS`) for the optional spacious Home grid
+/// mode inside `available_width` (R2).
+#[allow(dead_code)]
+#[must_use]
+pub fn spacious_grid_columns(available_width: Pixels, metrics: Metrics) -> usize {
+    let available = f32::from(available_width);
+    if !available.is_finite() || available <= 0.0 {
+        return 1;
+    }
+    let min_col = f32::from(metrics.scale(SPACIOUS_GRID_MIN_WIDTH));
+    let gap = f32::from(metrics.space(SPACIOUS_GRID_GAP));
+    let cols = ((available + gap) / (min_col + gap)).floor() as usize;
+    cols.clamp(1, SPACIOUS_GRID_MAX_COLUMNS)
+}
+
 /// The head of a full page: its title at one size and one place, so the title stays still
 /// when the page changes (R7).
 ///
@@ -5454,6 +5532,217 @@ mod cards {
         }
     }
 
+    /// A borderless soft surface block for metrics, summaries, and open panels: uses a
+    /// gentle fill step over [`palette::PAGE`] with no hard border or drop shadow (R4).
+    #[allow(dead_code)]
+    pub fn soft_surface(metrics: Metrics) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap(metrics.space(spacing::SNUG))
+            .p(metrics.space(spacing::BASE))
+            .rounded(metrics.radius_large())
+            .bg(theme::swatch(palette::CARD))
+    }
+
+    /// A borderless, divider-free container of setting rows: replaces heavy bordered
+    /// cards and row hairlines with generous breathing room while keeping `<selector>`
+    /// and `<selector>.row.<i>` debug anchors for tests and search highlighting (R3).
+    #[allow(dead_code)]
+    pub fn open_section_rows(
+        selector: &'static str,
+        rows: impl IntoIterator<Item = AnyElement>,
+        metrics: Metrics,
+    ) -> Div {
+        soft_surface(metrics)
+            .debug_selector(move || selector.to_owned())
+            .flex_none()
+            .w_full()
+            .gap(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::TIGHT))
+            .children(rows.into_iter().enumerate().map(|(index, row)| {
+                div()
+                    .debug_selector(move || format!("{selector}.row.{index}"))
+                    .w_full()
+                    .min_w_0()
+                    .py(metrics.space(spacing::SNUG))
+                    .child(row)
+            }))
+    }
+
+    /// A titled borderless settings group: clean section heading above an
+    /// [`open_section_rows`] block with no outer border or inter-row dividers (R3).
+    #[allow(dead_code)]
+    pub fn open_section(
+        selector: &'static str,
+        title: impl Into<SharedString>,
+        note: Option<&str>,
+        rows: impl IntoIterator<Item = AnyElement>,
+        metrics: Metrics,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::SNUG))
+            .child(
+                settings_section_heading(title, note, metrics).px(metrics.space(spacing::HAIRLINE)),
+            )
+            .child(open_section_rows(selector, rows, metrics))
+    }
+
+    /// One open-layout setting row with generous breathing height and wrapping control
+    /// column, intended for [`open_section_rows`] without dividing hairlines (R3).
+    #[allow(dead_code)]
+    pub fn open_row(
+        name: impl Into<SharedString>,
+        hint: Option<SharedString>,
+        control: impl IntoElement,
+        metrics: Metrics,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .min_w_0()
+            .min_h(metrics.control_height())
+            .gap(metrics.space(spacing::BASE))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(metrics.scale(CARD_ROW_WORDS_MIN_WIDTH))
+                    .max_w_full()
+                    .gap(metrics.space(spacing::HALF))
+                    .child(
+                        div()
+                            .text_size(metrics.body_size())
+                            .font_weight(metrics.medium_weight())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(name.into()),
+                    )
+                    .children(hint.map(|hint| {
+                        div()
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(hint)
+                    })),
+            )
+            .child(div().flex().flex_col().min_w_0().child(control))
+    }
+
+    /// The face of a borderless spacious grid tile (`spacious_grid_tile`): soft
+    /// [`palette::CARD`] fill at rest with no hard border or shadow, and a keyboard
+    /// focus ring when focused (R2, R4).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn spacious_tile_face(state: ControlState) -> ControlFace {
+        let resting = ControlFace::new(Some(palette::CARD), None, palette::TEXT_PRIMARY);
+        match state {
+            ControlState::Resting => resting,
+            ControlState::Hovered => resting.with_fill(palette::SURFACE_HOVER),
+            ControlState::Pressed => resting.with_fill(palette::SURFACE_PRESSED).pressed(),
+            ControlState::Selected => resting
+                .with_fill(palette::SURFACE_SELECTED)
+                .with_mark(palette::ACCENT),
+            ControlState::Focused => resting.ringed(palette::FOCUS_RING),
+            ControlState::Invalid => resting.ringed(palette::DANGER),
+            ControlState::Disabled => ControlFace::new(
+                Some(palette::DISABLED_SURFACE),
+                None,
+                palette::DISABLED_TEXT,
+            ),
+            ControlState::Loading => resting.busy(),
+        }
+    }
+
+    /// Minimalist borderless list row for Home hosts, Vault items, Batch runs, and
+    /// Session logs: open whitespace at rest, subtle hover/selection wash, and full
+    /// keyboard focus ring without hard resting borders or drop shadows (R2, R4).
+    #[allow(dead_code)]
+    pub fn minimal_list_row(state: ControlState, metrics: Metrics) -> Div {
+        let face = list_row_face(state);
+        let fill = face
+            .fill_token()
+            .map(|token| theme::swatch_over(token, palette::PAGE));
+        let base = painted(
+            div()
+                .group(ROW_GROUP)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .min_h(metrics.two_line_row_height())
+                .gap(metrics.space(spacing::SNUG))
+                .px(metrics.space(spacing::BASE))
+                .py(metrics.space(spacing::SNUG))
+                .rounded(metrics.radius_medium()),
+            face,
+        );
+        let base = match fill {
+            Some(fill) => base.bg(fill),
+            None => base,
+        };
+        let base = if state == ControlState::Resting {
+            let hover_fill = theme::swatch_over(palette::SURFACE_HOVER, palette::PAGE);
+            base.hover(move |style| style.bg(hover_fill))
+        } else {
+            base
+        };
+        match face.mark_token() {
+            Some(token) => base.child(chosen_mark(token, metrics.space(spacing::SNUG))),
+            None => base,
+        }
+    }
+
+    /// Spacious borderless tile for the optional 2–3 column Home grid view: soft card
+    /// wash with generous padding, no hard resting border, and no shadow stack (R2, R4).
+    #[allow(dead_code)]
+    pub fn spacious_grid_tile(state: ControlState, metrics: Metrics) -> Div {
+        let laid = |state: ControlState| {
+            let face = spacious_tile_face(state);
+            let fill =
+                theme::swatch_over(face.fill_token().unwrap_or(palette::CARD), palette::CARD);
+            (face, fill)
+        };
+        let (face, fill) = laid(state);
+        let base = painted(
+            div()
+                .group(ROW_GROUP)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .min_w_0()
+                .min_h(metrics.two_line_row_height())
+                .gap(metrics.space(spacing::SNUG))
+                .px(metrics.space(spacing::BASE))
+                .py(metrics.space(spacing::SNUG))
+                .rounded(metrics.radius_large()),
+            face,
+        )
+        .bg(fill);
+        let base = if state == ControlState::Resting {
+            let (_, hover_fill) = laid(ControlState::Hovered);
+            base.hover(move |style| style.bg(hover_fill))
+        } else {
+            base
+        };
+        match face.mark_token() {
+            Some(token) => base.child(chosen_mark(token, metrics.space(spacing::SNUG))),
+            None => base,
+        }
+    }
+
     /// The tabs of a page or a dialog: the views of one subject. The tabs of open sessions
     /// are the window's own strip.
     ///
@@ -5725,6 +6014,42 @@ mod tests {
                 }
             }
         }
+        // Minimalist borderless list rows & spacious grid tiles keep WCAG AA text contrast
+        // across every layer and have no hard border at rest (only keyboard focus/invalid).
+        for state in ControlState::ALL {
+            let list_face = list_row_face(state);
+            assert_readable(&format!("list_row {state:?}"), list_face);
+            let tile_face = spacious_tile_face(state);
+            assert_readable(&format!("spacious_tile {state:?}"), tile_face);
+            let edged = matches!(state, ControlState::Focused | ControlState::Invalid);
+            assert_eq!(
+                list_face.border_token().is_some(),
+                edged,
+                "minimal_list_row border in {state:?}"
+            );
+            assert_eq!(
+                tile_face.border_token().is_some(),
+                edged,
+                "spacious_grid_tile border in {state:?}"
+            );
+        }
+        // Centered max widths, responsive horizontal margins, and spacious 1–3 column math.
+        assert_eq!(PAGE_LIST_MAX_WIDTH, 1120.0);
+        assert_eq!(PAGE_SETTINGS_MAX_WIDTH, 860.0);
+        let regular = Metrics::default();
+        assert_eq!(page_horizontal_margin(px(1200.0), regular), px(PAGE_MARGIN));
+        assert_eq!(
+            page_horizontal_margin(px(1680.0), regular),
+            px(PAGE_MARGIN_WIDE)
+        );
+        assert_eq!(
+            page_horizontal_margin(px(2560.0), regular),
+            px(PAGE_MARGIN_ULTRA_WIDE)
+        );
+        assert_eq!(spacious_grid_columns(px(720.0), regular), 1);
+        assert_eq!(spacious_grid_columns(px(1120.0), regular), 2);
+        assert_eq!(spacious_grid_columns(px(1320.0), regular), 3);
+        assert_eq!(spacious_grid_columns(px(3000.0), regular), 3);
     }
 
     /// One row whose command follows [`RevealedActions`], between two other tab stops.

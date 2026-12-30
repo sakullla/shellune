@@ -496,14 +496,25 @@ fn a_form_is_read_in_full_after_a_failed_change(
         }
         ask(cx, command);
         let deleting = command == "files.menu.delete";
-        for window in [size(px(720.0), px(480.0)), design_window()] {
+        for window in [
+            size(px(720.0), px(480.0)),
+            design_window(),
+            size(px(1600.0), px(960.0)),
+        ] {
+            let zooms: &[Zoom] = if window.height < px(600.0) {
+                &[Zoom::Compact, Zoom::Regular, Zoom::Comfortable]
+            } else if window.width >= px(1600.0) {
+                &[Zoom::Large, Zoom::Larger, Zoom::ExtraLarge]
+            } else {
+                &[Zoom::Compact, Zoom::Regular, Zoom::Comfortable]
+            };
             for locale in [Locale::English, Locale::Chinese] {
                 for density in [
                     UiDensity::Compact,
                     UiDensity::Regular,
                     UiDensity::Comfortable,
                 ] {
-                    for zoom in Zoom::ALL {
+                    for &zoom in zooms {
                         settle(cx, window, locale, density, zoom);
                         let what = format!(
                             "{what}, {command} marked {marked}, {window:?} {locale:?} {density:?} {zoom:?}"
@@ -627,7 +638,18 @@ fn a_form_keeps_its_room_beside_everything_else(
                         view.files_ask_delete_many(id, FileSource::Remote, targets, cx)
                     })
                 });
-                for window in [size(px(720.0), px(480.0)), design_window()] {
+                for window in [
+                    size(px(720.0), px(480.0)),
+                    design_window(),
+                    size(px(1600.0), px(960.0)),
+                ] {
+                    let zooms: &[Zoom] = if window.height < px(600.0) {
+                        &[Zoom::Compact, Zoom::Regular, Zoom::Comfortable]
+                    } else if window.width >= px(1600.0) {
+                        &[Zoom::Large, Zoom::Larger, Zoom::ExtraLarge]
+                    } else {
+                        &[Zoom::Compact, Zoom::Regular, Zoom::Comfortable]
+                    };
                     for locale in [Locale::English, Locale::Chinese] {
                         cx.update(|_, app| {
                             view.update(app, |view, _| {
@@ -639,7 +661,7 @@ fn a_form_keeps_its_room_beside_everything_else(
                             UiDensity::Regular,
                             UiDensity::Comfortable,
                         ] {
-                            for zoom in Zoom::ALL {
+                            for &zoom in zooms {
                                 settle(cx, window, density, zoom);
                                 let what = format!(
                                     "deleting {count} beside {beside}, drawer {drawer}, {window:?} {locale:?} {density:?} {zoom:?}"

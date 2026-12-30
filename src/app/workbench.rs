@@ -163,6 +163,19 @@ impl WorkbenchLeftState {
         }
     }
 
+    /// Scaled inline width of the left sidebar for `mode`, letting the expanded column
+    /// breathe with [`crate::app::theme::EffectiveDensity::chrome_factor`] on wide/4K
+    /// displays while keeping the icon rail compact (R1).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn scaled_width(mode: WorkbenchLeftMode, metrics: Metrics) -> Pixels {
+        match mode {
+            WorkbenchLeftMode::Expanded => metrics.sidebar_width(Self::EXPANDED_WIDTH),
+            WorkbenchLeftMode::Rail => metrics.scale(Self::RAIL_WIDTH),
+            WorkbenchLeftMode::Hidden => gpui::px(0.0),
+        }
+    }
+
     /// Toggles the left sidebar from a keyboard shortcut or toolbar button.
     ///
     /// Where there is nothing to expand it changes nothing, so the saved mode survives a

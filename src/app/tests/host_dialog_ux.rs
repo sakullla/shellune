@@ -90,10 +90,17 @@ async fn invalid_test_and_save_focus_the_problem_and_escape_keeps_a_draft_by_def
         }
     }
     // At the roomiest spacing the smallest window still has a body to scroll and every
-    // answer of the foot, and the columns of the form line up.
+    // answer of the foot, and the columns of the form line up (90%–115% on 720×480,
+    // 125%–150% on wide/4K viewports).
     click(vcx, "hosts.editor.advanced");
     for locale in [Locale::English, Locale::Chinese] {
         for zoom in crate::app::theme::Zoom::ALL {
+            let target_size = if zoom.percent() > 115 {
+                size(px(1600.0), px(960.0))
+            } else {
+                size(px(720.0), px(480.0))
+            };
+            vcx.simulate_resize(target_size);
             vcx.update(|_, app| {
                 view.update(app, |view, cx| {
                     view.workspace_mut_for_test().set_locale(locale);

@@ -299,12 +299,15 @@ impl Options {
                 }
                 "--zoom" => {
                     use super::theme::Zoom;
-                    options.zoom = Some(match arguments.next().map(String::as_str) {
-                        Some("90") => Zoom::Compact,
-                        Some("100") => Zoom::Regular,
-                        Some("115") => Zoom::Comfortable,
-                        _ => return Err("--zoom needs 90, 100 or 115".to_owned()),
-                    });
+                    options.zoom = Some(
+                        arguments
+                            .next()
+                            .and_then(|value| value.parse::<u16>().ok())
+                            .and_then(Zoom::from_percent)
+                            .ok_or_else(|| {
+                                "--zoom needs 90, 100, 115, 125, 135 or 150".to_owned()
+                            })?,
+                    );
                 }
                 "--size" => {
                     let value = arguments

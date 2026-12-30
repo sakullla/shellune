@@ -2732,36 +2732,101 @@ pub enum Zoom {
     /// 100% — the default.
     #[default]
     Regular,
-    /// 115% — larger text for high-density displays.
+    /// 115% — slightly larger text.
     Comfortable,
+    /// 125% — comfortable reading scale for QHD / 4K displays.
+    Large,
+    /// 135% — roomy text scale for 4K / HiDPI wide displays.
+    Larger,
+    /// 150% — maximum reading scale for 4K displays.
+    ExtraLarge,
 }
 
 impl Zoom {
     /// Every zoom level in display order.
-    pub const ALL: [Self; 3] = [Self::Compact, Self::Regular, Self::Comfortable];
+    pub const ALL: [Self; 6] = [
+        Self::Compact,
+        Self::Regular,
+        Self::Comfortable,
+        Self::Large,
+        Self::Larger,
+        Self::ExtraLarge,
+    ];
 
     /// Multiplier applied to every logical length.
-    pub fn factor(self) -> f32 {
+    #[must_use]
+    pub const fn factor(self) -> f32 {
         match self {
             Self::Compact => 0.9,
             Self::Regular => 1.0,
             Self::Comfortable => 1.15,
+            Self::Large => 1.25,
+            Self::Larger => 1.35,
+            Self::ExtraLarge => 1.5,
         }
     }
 
-    /// Percent shown in the status bar.
+    /// Integer percentage persisted in device-local `Preferences::text_size` (R1).
+    #[must_use]
+    pub const fn percent(self) -> u16 {
+        match self {
+            Self::Compact => 90,
+            Self::Regular => 100,
+            Self::Comfortable => 115,
+            Self::Large => 125,
+            Self::Larger => 135,
+            Self::ExtraLarge => 150,
+        }
+    }
+
+    /// Parses a persisted integer percentage into a [`Zoom`] level (R1).
+    #[must_use]
+    pub const fn from_percent(percent: u16) -> Option<Self> {
+        match percent {
+            90 => Some(Self::Compact),
+            100 => Some(Self::Regular),
+            115 => Some(Self::Comfortable),
+            125 => Some(Self::Large),
+            135 => Some(Self::Larger),
+            150 => Some(Self::ExtraLarge),
+            _ => None,
+        }
+    }
+
+    /// Percent shown in the status bar and settings.
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Compact => "90%",
             Self::Regular => "100%",
             Self::Comfortable => "115%",
+            Self::Large => "125%",
+            Self::Larger => "135%",
+            Self::ExtraLarge => "150%",
         }
     }
 
     /// Next step in [`Zoom::ALL`], wrapping around.
+    #[must_use]
     pub fn next(self) -> Self {
         let index = Self::ALL.iter().position(|zoom| *zoom == self).unwrap_or(1);
         Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    /// One step larger in [`Zoom::ALL`], saturating at [`Zoom::ExtraLarge`].
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn step_up(self) -> Self {
+        let index = Self::ALL.iter().position(|zoom| *zoom == self).unwrap_or(1);
+        Self::ALL[(index + 1).min(Self::ALL.len() - 1)]
+    }
+
+    /// One step smaller in [`Zoom::ALL`], saturating at [`Zoom::Compact`].
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn step_down(self) -> Self {
+        let index = Self::ALL.iter().position(|zoom| *zoom == self).unwrap_or(1);
+        Self::ALL[index.saturating_sub(1)]
     }
 }
 
@@ -2826,7 +2891,7 @@ impl EffectiveDensity {
         match self {
             Self::Compact => 0.85,
             Self::Regular => 1.0,
-            Self::Comfortable => 1.12,
+            Self::Comfortable => 1.15,
         }
     }
 
@@ -2836,7 +2901,7 @@ impl EffectiveDensity {
         match self {
             Self::Compact => 0.80,
             Self::Regular => 1.0,
-            Self::Comfortable => 1.15,
+            Self::Comfortable => 1.25,
         }
     }
 
@@ -2857,22 +2922,28 @@ const AUTO_COMPACT_MAX_W: f32 = 960.0;
 const AUTO_COMPACT_MAX_H: f32 = 620.0;
 const AUTO_HIDPI_LAPTOP_SCALE: f32 = 1.2;
 const AUTO_RETINA_SCALE: f32 = 1.75;
-const AUTO_LAPTOP_MAX_W: f32 = 1600.0;
-const AUTO_LAPTOP_MAX_H: f32 = 920.0;
+const AUTO_LAPTOP_MAX_W: f32 = 1360.0;
+const AUTO_LAPTOP_MAX_H: f32 = 820.0;
 const AUTO_COMFORTABLE_MIN_W: f32 = 2200.0;
 const AUTO_COMFORTABLE_MIN_H: f32 = 1200.0;
-const AUTO_RETINA_COMFORTABLE_MIN_W: f32 = 1680.0;
-const AUTO_RETINA_COMFORTABLE_MIN_H: f32 = 1000.0;
+const AUTO_RETINA_COMFORTABLE_MIN_W: f32 = 1600.0;
+const AUTO_RETINA_COMFORTABLE_MIN_H: f32 = 880.0;
+const AUTO_HIDPI_COMFORTABLE_SCALE: f32 = 1.25;
+const AUTO_HIDPI_COMFORTABLE_MIN_W: f32 = 1800.0;
+const AUTO_HIDPI_COMFORTABLE_MIN_H: f32 = 960.0;
 
 /// Resolves the effective layout density from the user's choice, logical viewport size,
 /// and display scale factor (R1).
 ///
-/// * Short viewports and 1080p laptops at 125% or 150% DPI
-///   (e.g. 1536×864 @ 1.25×, 1280×720 @ 1.5×) resolve to [`EffectiveDensity::Compact`].
-/// * Standard 1080p desktops (1920×1080 @ 1.0×) and mid-size windows resolve to
-///   [`EffectiveDensity::Regular`].
-/// * Large QHD/4K displays (2560×1440 or HiDPI ≥ 1.75× with generous logical area)
-///   resolve to [`EffectiveDensity::Comfortable`].
+/// * Narrow/short viewports (`w <= 960 || h <= 620`) and genuinely cramped HiDPI
+///   laptops (`1.2 <= scale < 1.75 && w <= 1360 && h <= 820`) resolve to
+///   [`EffectiveDensity::Compact`].
+/// * Standard mid-size windows—including Windows 4K@150% normal non-maximized windows
+///   such as `1440×900`—resolve to [`EffectiveDensity::Regular`].
+/// * Wide / QHD / 4K displays (`w >= 2200 && h >= 1200`), Retina / 4K@200% work-area
+///   windows (`scale >= 1.75 && w >= 1600 && h >= 880`, e.g. `1920×960`), and wide
+///   HiDPI windows (`scale >= 1.25 && w >= 1800 && h >= 960`, e.g. Windows 4K@150%
+///   `2560×1400`) resolve to [`EffectiveDensity::Comfortable`].
 #[must_use]
 pub fn resolve_effective_density(
     choice: UiDensity,
@@ -2903,13 +2974,17 @@ pub fn resolve_effective_density(
             if w <= AUTO_COMPACT_MAX_W
                 || h <= AUTO_COMPACT_MAX_H
                 || ((AUTO_HIDPI_LAPTOP_SCALE..AUTO_RETINA_SCALE).contains(&scale)
-                    && (w <= AUTO_LAPTOP_MAX_W || h <= AUTO_LAPTOP_MAX_H))
+                    && w <= AUTO_LAPTOP_MAX_W
+                    && h <= AUTO_LAPTOP_MAX_H)
             {
                 EffectiveDensity::Compact
             } else if (w >= AUTO_COMFORTABLE_MIN_W && h >= AUTO_COMFORTABLE_MIN_H)
                 || (scale >= AUTO_RETINA_SCALE
                     && w >= AUTO_RETINA_COMFORTABLE_MIN_W
                     && h >= AUTO_RETINA_COMFORTABLE_MIN_H)
+                || (scale >= AUTO_HIDPI_COMFORTABLE_SCALE
+                    && w >= AUTO_HIDPI_COMFORTABLE_MIN_W
+                    && h >= AUTO_HIDPI_COMFORTABLE_MIN_H)
             {
                 EffectiveDensity::Comfortable
             } else {
@@ -3000,6 +3075,23 @@ impl Metrics {
         self.zoom
     }
 
+    /// Active resolved interface density.
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn density(self) -> EffectiveDensity {
+        self.density
+    }
+
+    /// Scales a sidebar column width by [`Zoom`] and lets it breathe with
+    /// [`EffectiveDensity::chrome_factor`] on wide/4K displays without crushing below
+    /// the zoom-scaled baseline in Compact mode (R1).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn sidebar_width(self, base: f32) -> Pixels {
+        let factor = self.density.chrome_factor().max(1.0);
+        px((base * factor * self.zoom.factor()).round())
+    }
+
     /// Scales a container or breakpoint length strictly by [`Zoom`], preserving responsive
     /// viewport breakpoints across interface densities.
     #[must_use]
@@ -3009,9 +3101,17 @@ impl Metrics {
 
     /// Scales a spacing length (padding, margin, gap) by [`EffectiveDensity::spacing_factor`]
     /// and [`Zoom`], tightening interior rhythm in Compact and breathing in Comfortable (R1).
+    ///
+    /// On short windows (`height < 600 * zoom`), Comfortable spacing expansion is capped
+    /// at `1.0` so `720×480` dialogs and forms stay comfortably inside the viewport.
     #[must_use]
     pub fn space(self, base: f32) -> Pixels {
-        px(base * self.density.spacing_factor() * self.zoom.factor())
+        let spacing = if self.tall {
+            self.density.spacing_factor()
+        } else {
+            self.density.spacing_factor().min(1.0)
+        };
+        px(base * spacing * self.zoom.factor())
     }
 
     /// Scales a typography or glyph size strictly by [`Zoom`], unaffected by density.
@@ -4105,5 +4205,277 @@ mod tests {
         super::set_ui_theme_preset(UiThemePreset::Default);
         super::set_appearance(Appearance::Dark);
         super::set_terminal_scheme(TerminalScheme::FollowApp, Appearance::Dark);
+
+        // 8. 4K / HiDPI 6-tier Zoom, EffectiveDensity factors, Auto density matrix,
+        //    sidebar scaling, titlebar centering, initial window sizing, and Preferences.
+        use super::{EffectiveDensity, Metrics, UiDensity, Zoom, resolve_effective_density};
+        assert_eq!(Zoom::ALL.len(), 6);
+        let expected_zooms = [
+            (Zoom::Compact, 90, 0.9, "90%"),
+            (Zoom::Regular, 100, 1.0, "100%"),
+            (Zoom::Comfortable, 115, 1.15, "115%"),
+            (Zoom::Large, 125, 1.25, "125%"),
+            (Zoom::Larger, 135, 1.35, "135%"),
+            (Zoom::ExtraLarge, 150, 1.5, "150%"),
+        ];
+        for (idx, (zoom, pct, factor, label)) in expected_zooms.into_iter().enumerate() {
+            assert_eq!(Zoom::ALL[idx], zoom);
+            assert_eq!(zoom.percent(), pct);
+            assert_eq!(Zoom::from_percent(pct), Some(zoom));
+            assert!((zoom.factor() - factor).abs() < 1e-6);
+            assert_eq!(zoom.label(), label);
+            let m = Metrics::new(zoom);
+            let (tx, ty) = crate::app::view::traffic_light_position(m);
+            assert!(
+                tx > 0.0 && ty >= 0.0 && ty < f32::from(m.header_height()),
+                "traffic lights stay inside header at {label}"
+            );
+        }
+        assert_eq!(Zoom::from_percent(200), None);
+        assert_eq!(Zoom::from_percent(0), None);
+        assert_eq!(Zoom::Compact.step_down(), Zoom::Compact);
+        assert_eq!(Zoom::Compact.step_up(), Zoom::Regular);
+        assert_eq!(Zoom::ExtraLarge.step_up(), Zoom::ExtraLarge);
+        assert_eq!(Zoom::ExtraLarge.step_down(), Zoom::Larger);
+        assert_eq!(Zoom::ExtraLarge.next(), Zoom::Compact);
+
+        assert!((EffectiveDensity::Comfortable.chrome_factor() - 1.15).abs() < 1e-6);
+        assert!((EffectiveDensity::Comfortable.spacing_factor() - 1.25).abs() < 1e-6);
+        // Short windows cap Comfortable spacing expansion at 1.0 to protect 720×480 layouts.
+        let comfy_tall = Metrics::with_density(Zoom::Regular, EffectiveDensity::Comfortable);
+        let comfy_short = comfy_tall.in_window(480.0);
+        assert_eq!(comfy_tall.space(16.0), gpui::px(20.0));
+        assert_eq!(comfy_short.space(16.0), gpui::px(16.0));
+
+        let density_cases = [
+            // 4K@200% (macOS / Windows logical work area after menubar/taskbar)
+            (
+                UiDensity::Auto,
+                1920.0,
+                960.0,
+                2.0,
+                EffectiveDensity::Comfortable,
+            ),
+            (
+                UiDensity::Auto,
+                1680.0,
+                900.0,
+                2.0,
+                EffectiveDensity::Comfortable,
+            ),
+            (
+                UiDensity::Auto,
+                1600.0,
+                880.0,
+                2.0,
+                EffectiveDensity::Comfortable,
+            ),
+            // Windows 4K@150% normal non-maximized window must not mis-classify as Compact
+            (
+                UiDensity::Auto,
+                1440.0,
+                900.0,
+                1.5,
+                EffectiveDensity::Regular,
+            ),
+            (
+                UiDensity::Auto,
+                2560.0,
+                1400.0,
+                1.5,
+                EffectiveDensity::Comfortable,
+            ),
+            (
+                UiDensity::Auto,
+                1800.0,
+                960.0,
+                1.5,
+                EffectiveDensity::Comfortable,
+            ),
+            // QHD / 4K@100% / macOS Retina More Space
+            (
+                UiDensity::Auto,
+                2560.0,
+                1440.0,
+                1.0,
+                EffectiveDensity::Comfortable,
+            ),
+            (
+                UiDensity::Auto,
+                3008.0,
+                1692.0,
+                2.0,
+                EffectiveDensity::Comfortable,
+            ),
+            (
+                UiDensity::Auto,
+                3840.0,
+                2160.0,
+                1.0,
+                EffectiveDensity::Comfortable,
+            ),
+            // Genuine compact / small windows and cramped HiDPI laptops
+            (
+                UiDensity::Auto,
+                720.0,
+                480.0,
+                1.0,
+                EffectiveDensity::Compact,
+            ),
+            (
+                UiDensity::Auto,
+                960.0,
+                720.0,
+                1.0,
+                EffectiveDensity::Compact,
+            ),
+            (
+                UiDensity::Auto,
+                1280.0,
+                620.0,
+                1.0,
+                EffectiveDensity::Compact,
+            ),
+            (
+                UiDensity::Auto,
+                1280.0,
+                720.0,
+                1.5,
+                EffectiveDensity::Compact,
+            ),
+            (
+                UiDensity::Auto,
+                1360.0,
+                820.0,
+                1.25,
+                EffectiveDensity::Compact,
+            ),
+            // Standard desktop & non-finite fallbacks
+            (
+                UiDensity::Auto,
+                1920.0,
+                1080.0,
+                1.0,
+                EffectiveDensity::Regular,
+            ),
+            (
+                UiDensity::Auto,
+                1536.0,
+                864.0,
+                1.25,
+                EffectiveDensity::Regular,
+            ),
+            (
+                UiDensity::Auto,
+                1680.0,
+                940.0,
+                1.0,
+                EffectiveDensity::Regular,
+            ),
+            (
+                UiDensity::Auto,
+                f32::NAN,
+                f32::INFINITY,
+                0.0,
+                EffectiveDensity::Regular,
+            ),
+            // Explicit overrides always win
+            (
+                UiDensity::Compact,
+                3840.0,
+                2160.0,
+                2.0,
+                EffectiveDensity::Compact,
+            ),
+            (
+                UiDensity::Regular,
+                3840.0,
+                2160.0,
+                2.0,
+                EffectiveDensity::Regular,
+            ),
+            (
+                UiDensity::Comfortable,
+                720.0,
+                480.0,
+                1.0,
+                EffectiveDensity::Comfortable,
+            ),
+        ];
+        for (choice, w, h, scale, expected) in density_cases {
+            assert_eq!(
+                resolve_effective_density(choice, w, h, scale),
+                expected,
+                "density({choice:?}, {w}x{h} @ {scale}x)"
+            );
+        }
+
+        // Sidebar breathes in Comfortable mode without crushing in Compact mode.
+        let compact_m = Metrics::with_density(Zoom::Regular, EffectiveDensity::Compact);
+        let regular_m = Metrics::with_density(Zoom::Regular, EffectiveDensity::Regular);
+        let comfy_m = Metrics::with_density(Zoom::Regular, EffectiveDensity::Comfortable);
+        let expanded = crate::app::workbench::WorkbenchLeftMode::Expanded;
+        assert_eq!(
+            crate::app::workbench::WorkbenchLeftState::scaled_width(expanded, compact_m),
+            crate::app::workbench::WorkbenchLeftState::scaled_width(expanded, regular_m)
+        );
+        assert!(
+            crate::app::workbench::WorkbenchLeftState::scaled_width(expanded, comfy_m)
+                > crate::app::workbench::WorkbenchLeftState::scaled_width(expanded, regular_m)
+        );
+
+        // Adaptive first-launch window size clamps cleanly across laptop, 4K, and tiny displays.
+        let disp = |w: f32, h: f32| {
+            gpui::Bounds::new(
+                gpui::Point::new(gpui::px(0.0), gpui::px(0.0)),
+                gpui::size(gpui::px(w), gpui::px(h)),
+            )
+        };
+        assert_eq!(
+            crate::app::hub::default_window_size_for_display(None),
+            crate::app::DEFAULT_WINDOW_SIZE
+        );
+        assert_eq!(
+            crate::app::hub::default_window_size_for_display(Some(disp(1440.0, 900.0))),
+            (1120.0, 720.0)
+        );
+        assert_eq!(
+            crate::app::hub::default_window_size_for_display(Some(disp(1920.0, 1080.0))),
+            (1382.0, 842.0)
+        );
+        assert_eq!(
+            crate::app::hub::default_window_size_for_display(Some(disp(2560.0, 1440.0))),
+            (1680.0, 1040.0)
+        );
+        assert_eq!(
+            crate::app::hub::default_window_size_for_display(Some(disp(3840.0, 2160.0))),
+            (1680.0, 1040.0)
+        );
+        assert_eq!(
+            crate::app::hub::default_window_size_for_display(Some(disp(1024.0, 600.0))),
+            (1024.0, 600.0)
+        );
+        assert_eq!(
+            crate::app::hub::default_window_size_for_display(Some(disp(720.0, 480.0))),
+            (720.0, 480.0)
+        );
+
+        // Preferences device-local text_size (6 tiers) & hosts_view_mode (list/grid) defaults.
+        let mut prefs = shellune_storage::Preferences::default();
+        assert_eq!(prefs.hosts_view_mode(), "list");
+        prefs.hosts_view_mode = Some("grid".to_owned());
+        assert_eq!(prefs.hosts_view_mode(), "grid");
+        prefs.hosts_view_mode = Some("unknown".to_owned());
+        assert_eq!(prefs.hosts_view_mode(), "list");
+        prefs.text_size = Some(Zoom::ExtraLarge.percent());
+        let encoded = serde_json::to_string(&prefs).expect("serialize prefs");
+        let decoded: shellune_storage::Preferences =
+            serde_json::from_str(&encoded).expect("deserialize prefs");
+        assert_eq!(decoded.text_size, Some(150));
+        assert_eq!(
+            Zoom::from_percent(decoded.text_size.unwrap()),
+            Some(Zoom::ExtraLarge)
+        );
+        assert_eq!(decoded.hosts_view_mode(), "list");
     }
 }

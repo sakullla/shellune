@@ -1482,9 +1482,44 @@ fn center_distance_sq(cx: f32, cy: f32, disp: Bounds<Pixels>) -> f32 {
     dx * dx + dy * dy
 }
 
+/// Maximum first-launch logical window size on large / 4K displays (R1).
+pub const MAX_INITIAL_WINDOW_SIZE: (f32, f32) = (1680.0, 1040.0);
+
+/// Share of the primary display's logical work area used on first launch when no
+/// saved window bounds exist (R1).
+const INITIAL_WINDOW_WIDTH_SHARE: f32 = 0.72;
+const INITIAL_WINDOW_HEIGHT_SHARE: f32 = 0.78;
+
+/// Computes the default first-launch logical window size for the given display
+/// bounds (R1).
+///
+/// Scales proportionally (`72% × 78%`) on QHD / 4K / Retina displays and clamps to
+/// `[DEFAULT_WINDOW_SIZE (1120×720), MAX_INITIAL_WINDOW_SIZE (1680×1040)]`, while
+/// fitting gracefully inside smaller displays down to [`MIN_WINDOW_SIZE`] (`720×480`).
+#[must_use]
+pub fn default_window_size_for_display(display: Option<Bounds<Pixels>>) -> (f32, f32) {
+    let Some(display) = display else {
+        return DEFAULT_WINDOW_SIZE;
+    };
+    let disp_w = f32::from(display.size.width);
+    let disp_h = f32::from(display.size.height);
+    if !disp_w.is_finite() || !disp_h.is_finite() || disp_w <= 0.0 || disp_h <= 0.0 {
+        return DEFAULT_WINDOW_SIZE;
+    }
+    let target_w = (disp_w * INITIAL_WINDOW_WIDTH_SHARE)
+        .round()
+        .clamp(DEFAULT_WINDOW_SIZE.0, MAX_INITIAL_WINDOW_SIZE.0);
+    let target_h = (disp_h * INITIAL_WINDOW_HEIGHT_SHARE)
+        .round()
+        .clamp(DEFAULT_WINDOW_SIZE.1, MAX_INITIAL_WINDOW_SIZE.1);
+    let min_w = MIN_WINDOW_SIZE.0.min(disp_w);
+    let min_h = MIN_WINDOW_SIZE.1.min(disp_h);
+    (target_w.clamp(min_w, disp_w), target_h.clamp(min_h, disp_h))
+}
+
 /// Computes initial [`WindowBounds`] for a newly opened window: clamps `saved` onto
-/// active displays when present, or centers [`DEFAULT_WINDOW_SIZE`] with an optional
-/// cascade stagger for additional windows.
+/// active displays when present, or centers an adaptive display-proportioned window
+/// (`1120×720..1680×1040`) with an optional cascade stagger for additional windows (R1).
 #[must_use]
 pub fn initial_window_bounds(
     saved: Option<SavedWindowBounds>,
@@ -1499,7 +1534,11 @@ pub fn initial_window_bounds(
     if let Some(saved) = saved {
         return clamp_saved_bounds(saved, &displays);
     }
-    let (width, height) = DEFAULT_WINDOW_SIZE;
+    let primary = cx
+        .primary_display()
+        .map(|display| display.bounds())
+        .or_else(|| displays.first().copied());
+    let (width, height) = default_window_size_for_display(primary);
     let mut bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     if stagger_index > 0 {
         let offset = px(((stagger_index % 6) as f32) * NEW_WINDOW_STAGGER_PX);

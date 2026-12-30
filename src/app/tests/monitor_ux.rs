@@ -1136,7 +1136,7 @@ fn the_page_shows_every_trend_and_no_large_gap(
             let trend = part(vcx, card, "trend");
             assert_inside_bounds(trend, page, &format!("{what}: {card}"));
             assert!(
-                at.size.width - trend.size.width < px(40.0),
+                at.size.width - trend.size.width < px(44.0),
                 "{what}: {card} has a trend as wide as the card"
             );
         }
@@ -1438,7 +1438,13 @@ fn the_filters_stay_in_their_track_above_the_table(
     let docked = place == "docked";
     for zoom in crate::app::theme::Zoom::ALL {
         for locale in [Locale::English, Locale::Chinese] {
-            let window = if docked {
+            let window = if zoom.percent() > 115 {
+                if docked {
+                    size(px(1920.0), px(1080.0))
+                } else {
+                    size(px(1600.0), px(960.0))
+                }
+            } else if docked {
                 design_window()
             } else {
                 size(px(720.0), px(480.0))

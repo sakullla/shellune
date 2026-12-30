@@ -5576,6 +5576,7 @@ impl ShelluneView {
             ui_theme_preset,
             language,
             text_size,
+            hosts_view_mode,
             ui_density,
             motion,
             sidebar_collapsed,
@@ -5682,6 +5683,11 @@ impl ShelluneView {
             && *ui_theme_preset == self.ui_theme_preset_pref
             && language.as_deref() == Some(expected_language)
             && *text_size == Some(zoom_percent(self.workspace.zoom()))
+            && *hosts_view_mode
+                == self
+                    .saved_preferences
+                    .as_ref()
+                    .and_then(|saved| saved.hosts_view_mode.clone())
             && *ui_density == self.ui_density_pref
             && motion.as_deref() == Some(expected_motion)
             && *sidebar_collapsed == self.home_sidebar_fold
@@ -5770,6 +5776,10 @@ impl ShelluneView {
                 .to_owned(),
             ),
             text_size: Some(zoom_percent(self.workspace.zoom())),
+            hosts_view_mode: self
+                .saved_preferences
+                .as_ref()
+                .and_then(|saved| saved.hosts_view_mode.clone()),
             ui_density: self.ui_density_pref.clone(),
             motion: Some(
                 if self.workspace.motion().allows_animation() {
@@ -32823,11 +32833,7 @@ fn theme_choice_named(value: &str) -> Option<theme::ThemeChoice> {
 
 /// A text size as the percent the preferences file records.
 fn zoom_percent(zoom: theme::Zoom) -> u16 {
-    match zoom {
-        theme::Zoom::Compact => 90,
-        theme::Zoom::Regular => 100,
-        theme::Zoom::Comfortable => 115,
-    }
+    zoom.percent()
 }
 
 /// The type-ahead word of one file listing and when its last letter came.

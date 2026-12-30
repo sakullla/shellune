@@ -190,7 +190,9 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
             Zoom::Regular,
             theme::UiDensity::Comfortable,
             (1120.0, 720.0),
-            [42.5, 32.5, 48.5, 95.5, 378.0],
+            // Comfortable density now breathes at chrome=1.15, spacing=1.25 (R1);
+            // T7 will tighten the bottom drawer header again when merging to a single row.
+            [44.0, 33.5, 50.5, 99.5, 382.0],
         ),
         (
             Zoom::Regular,
@@ -202,7 +204,8 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
             Zoom::Comfortable,
             theme::UiDensity::Comfortable,
             (720.0, 480.0),
-            [49.0, 37.0, 55.0, 109.5, 330.5],
+            // Adjusted for Comfortable chrome_factor=1.15 (topbar 50.5, terminal.bar 38.0).
+            [51.0, 38.5, 55.0, 109.5, 336.0],
         ),
     ] {
         set(cx, zoom, density, window);

@@ -10431,6 +10431,8 @@ pub mod drawer_ux;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod mcp_redesign_ux;
 pub mod menus_redesign_ux;
+#[allow(dead_code)]
+pub mod minimal_ux;
 pub mod monitor_ux;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod redesign_ux;
@@ -11438,6 +11440,7 @@ mod ux_tests {
             terminal_linkage_ux::terminal_linkage_for,
             terminal_pane_ux::terminal_pane_ux_for,
             tool_policy_ux::tool_policy_for,
+            minimal_ux::minimal_ux_for,
             workbench_ux::workbench_ux_for,
         );
         // Some of its words are the same in both languages, such as "AI".

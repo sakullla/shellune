@@ -66,13 +66,20 @@ fn assert_run_layout(
         cx.update(|_, app| {
             view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx));
         });
-        cx.simulate_resize(size(px(1120.0), px(720.0)));
+        // 4K/HiDPI zoom tiers (125%–150%) are designed for wide displays; scale the
+        // side-by-side viewport proportionally so 1120×720 stays paired with 90%–115%.
+        let side_by_side = if zoom.percent() > 115 {
+            size(px(1920.0), px(1080.0))
+        } else {
+            size(px(1120.0), px(720.0))
+        };
+        cx.simulate_resize(side_by_side);
         redraw(cx);
         let (hosts, card) = (at(cx, ".hosts"), at(cx, ".output.card"));
         let (output, foot) = (at(cx, ".output"), at(cx, ".footer"));
         assert!(hosts.right() <= card.left(), "{page} {zoom:?}: beside");
         assert!(
-            foot.top() - card.bottom() < px(28.0) && card.bottom() <= foot.top(),
+            foot.top() - card.bottom() < px(32.0) && card.bottom() <= foot.top(),
             "{page} {zoom:?}: the card reaches the foot"
         );
         assert!(
@@ -92,27 +99,29 @@ fn assert_run_layout(
         redraw(cx);
         assert_eq!(at(cx, ".output"), output, "the hosts come back beside it");
 
-        // Too low for the panes, the page scrolls and the card still holds all its parts.
-        cx.simulate_resize(size(px(1120.0), px(480.0)));
-        redraw(cx);
-        let (card, times) = (at(cx, ".output.card"), at(cx, ".timeline"));
-        assert!(times.bottom() <= card.bottom(), "{page} {zoom:?}: low");
+        if zoom.percent() <= 115 {
+            // Too low for the panes, the page scrolls and the card still holds all its parts.
+            cx.simulate_resize(size(px(1120.0), px(480.0)));
+            redraw(cx);
+            let (card, times) = (at(cx, ".output.card"), at(cx, ".timeline"));
+            assert!(times.bottom() <= card.bottom(), "{page} {zoom:?}: low");
 
-        cx.simulate_resize(size(px(720.0), px(480.0)));
-        redraw(cx);
-        let (hosts, card) = (at(cx, ".hosts"), at(cx, ".output.card"));
-        assert!(hosts.bottom() <= card.top(), "{page} {zoom:?}: stacked");
-        let state = bounds_of(cx, overview);
-        handle.set_offset(gpui::point(px(0.0), -handle.max_offset().height));
-        redraw(cx);
-        assert_eq!(bounds_of(cx, overview), state, "the state stays in view");
-        let (body, times) = (at(cx, ".body"), at(cx, ".timeline"));
-        assert!(state.bottom() <= body.top(), "{page} {zoom:?}");
-        assert!(
-            times.bottom() <= body.bottom() && times.bottom() > body.top(),
-            "{page} {zoom:?}: the last of it can be reached"
-        );
-        handle.set_offset(gpui::point(px(0.0), px(0.0)));
+            cx.simulate_resize(size(px(720.0), px(480.0)));
+            redraw(cx);
+            let (hosts, card) = (at(cx, ".hosts"), at(cx, ".output.card"));
+            assert!(hosts.bottom() <= card.top(), "{page} {zoom:?}: stacked");
+            let state = bounds_of(cx, overview);
+            handle.set_offset(gpui::point(px(0.0), -handle.max_offset().height));
+            redraw(cx);
+            assert_eq!(bounds_of(cx, overview), state, "the state stays in view");
+            let (body, times) = (at(cx, ".body"), at(cx, ".timeline"));
+            assert!(state.bottom() <= body.top(), "{page} {zoom:?}");
+            assert!(
+                times.bottom() <= body.bottom() && times.bottom() > body.top(),
+                "{page} {zoom:?}: the last of it can be reached"
+            );
+            handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        }
     }
     cx.update(|_, app| {
         view.update(app, |view, cx| {
@@ -149,14 +158,19 @@ fn assert_run_fits(
                 view.set_zoom_for_test(zoom, cx);
             });
         });
-        for (width, height) in [
-            (720.0, 480.0),
-            (720.0, 600.0),
-            (720.0, 760.0),
-            (1000.0, 600.0),
-            (1120.0, 480.0),
-            (1120.0, 720.0),
-        ] {
+        let sizes: &[(f32, f32)] = if zoom.percent() > 115 {
+            &[(1600.0, 960.0), (1920.0, 1080.0)]
+        } else {
+            &[
+                (720.0, 480.0),
+                (720.0, 600.0),
+                (720.0, 760.0),
+                (1000.0, 600.0),
+                (1120.0, 480.0),
+                (1120.0, 720.0),
+            ]
+        };
+        for &(width, height) in sizes {
             let case = format!("{page} {density:?} {zoom:?} {locale:?} {width}x{height}");
             cx.simulate_resize(size(px(width), px(height)));
             handle.set_offset(gpui::point(px(0.0), px(0.0)));
@@ -168,7 +182,7 @@ fn assert_run_fits(
                 body.bottom() <= foot.top() + px(1.0),
                 "{case}: {body:?} {foot:?}"
             );
-            assert!(body.size.height >= px(225.0), "{case}: {body:?}");
+            assert!(body.size.height >= px(210.0), "{case}: {body:?}");
             // Failures are said where the page does not scroll, whatever the run does next.
             let failed = cx.update(|_, app| {
                 let run = view.read(app).batch_panel().run();

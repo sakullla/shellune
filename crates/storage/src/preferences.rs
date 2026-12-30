@@ -166,9 +166,13 @@ pub struct Preferences {
     /// `en` or `zh`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    /// Interface text size in percent: 90, 100, 115 or 200.
+    /// Interface text size in percent: 90, 100, 115, 125, 135 or 150.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_size: Option<u16>,
+    /// Hosts page view mode: `"list"` (default) or `"grid"` (spacious 2–3 column view, R2).
+    /// Local to this computer: excluded from `SharedPreferences` and `PlatformData`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosts_view_mode: Option<String>,
     /// Interface density mode: `"auto"` (default), `"compact"`, `"regular"`, or
     /// `"comfortable"` (R1). Stored in `PlatformData` beside `text_size`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -690,6 +694,15 @@ impl Preferences {
             Some("regular") => "regular",
             Some("comfortable") => "comfortable",
             _ => "auto",
+        }
+    }
+
+    /// Effective hosts page view mode: `"list"` (default) or `"grid"` (R2).
+    #[must_use]
+    pub fn hosts_view_mode(&self) -> &str {
+        match self.hosts_view_mode.as_deref() {
+            Some("grid") => "grid",
+            _ => "list",
         }
     }
 

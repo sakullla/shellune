@@ -1257,12 +1257,27 @@ impl Workspace {
         Metrics::with_density(self.zoom, self.effective_density).in_window(self.window_height)
     }
 
-    /// Cycles the text size through 90%, 100%, 115% and 200%.
-    ///
-    /// One control is easier to explain than a pair of buttons in a shell that only
-    /// needs a larger or smaller label. 200% is the ceiling the layout keeps usable.
+    /// Cycles the text size through 90%, 100%, 115%, 125%, 135% and 150% (R1).
     pub fn cycle_text_size(&mut self) {
         self.zoom = self.zoom.next();
+    }
+
+    /// Steps interface zoom up by one tier, saturating at 150% (R1).
+    #[allow(dead_code)]
+    pub fn zoom_in(&mut self) {
+        self.zoom = self.zoom.step_up();
+    }
+
+    /// Steps interface zoom down by one tier, saturating at 90% (R1).
+    #[allow(dead_code)]
+    pub fn zoom_out(&mut self) {
+        self.zoom = self.zoom.step_down();
+    }
+
+    /// Resets interface zoom back to 100% (R1).
+    #[allow(dead_code)]
+    pub fn reset_zoom(&mut self) {
+        self.zoom = Zoom::Regular;
     }
 
     /// Whether short interface motion is played. This is not read from the OS.
