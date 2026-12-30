@@ -1726,6 +1726,129 @@ mod tests {
         assert_eq!(disk_hosts.host(host_id).expect("host").user(), "ops");
         assert!(disk_groups.is_empty());
 
+        // Group names that collide with SECRET_KEYS ("Secret", "Password", "Token",
+        // "Credentials", "Private_Key") and "Prod/proxy" must survive GroupStore::save/load
+        // and ShelluneData::export/from_json cleanly, while actual injected secret keys fail.
+        for name in [
+            "Secret",
+            "Password",
+            "Token",
+            "Credentials",
+            "Private_Key",
+            "Prod/proxy",
+        ] {
+            let gp = shellune_core::GroupPath::parse(name).expect("path");
+            let mut gb = GroupBook::from_paths([gp.clone()]).expect("tree");
+            let mut gd = shellune_core::GroupDefaults::new();
+            gd.set_user(Some("ops")).expect("user");
+            gb.set_defaults(&gp, Some(gd.clone())).expect("set");
+            service.groups().save(&gb).expect("save sensitive group");
+            let loaded = service.groups().load().expect("load sensitive group");
+            assert_eq!(loaded.defaults_for(&gp), Some(&gd), "{name}");
+            let exported = ShelluneData::export_from_vault(
+                &LocalState {
+                    groups: gb,
+                    ..LocalState::default()
+                },
+                &ExportOptions::new(Platform::Linux),
+                None,
+                None,
+            )
+            .expect("export sensitive group")
+            .document;
+            let parsed = ShelluneData::from_json(&exported.to_json().expect("json"))
+                .expect("from_json sensitive group");
+            assert_eq!(
+                parsed.shared().groups().defaults_for(&gp),
+                Some(&gd),
+                "{name}"
+            );
+        }
+
+        // Finding 2 regression:
+        // (a) Direct HostBook::reassign_group(..., None) refuses blank-user SSH hosts.
+        let staging = shellune_core::GroupPath::parse("Staging").expect("staging");
+        let blank_host =
+            HostConfig::new_in_group("db-blank", "10.0.2.20", 22, None::<String>, prod.clone())
+                .expect("host");
+        let blank_id = blank_host.id();
+        let mut raw_book = HostBook::from_hosts(vec![blank_host.clone()]).expect("book");
+        assert!(matches!(
+            raw_book.reassign_group(&[blank_id], None),
+            Err(crate::BookError::Inconsistent { .. })
+        ));
+        assert_eq!(
+            raw_book.host(blank_id).expect("unchanged").group_path(),
+            Some(prod.clone()),
+            "refused reassign_group must leave book untouched"
+        );
+        // (b) HostBook::validate rejects ungrouped blank-user SSH host.
+        let mut bad_host = blank_host.clone();
+        bad_host.set_group_path(None);
+        assert!(matches!(
+            HostBook::new().insert(bad_host.clone()),
+            Err(crate::BookError::Inconsistent { .. })
+        ));
+        assert!(HostBook::from_hosts(vec![bad_host]).is_err());
+
+        // (c) Moving an inheriting host from Prod (user="ops") into Staging (no default
+        // user) via GroupService::move_hosts materializes "ops" so subsequent delete/ungroup
+        // succeeds and hosts.json stays loadable.
+        let mut two_groups = GroupBook::from_paths([prod.clone(), staging.clone()]).expect("tree");
+        two_groups
+            .set_defaults(&prod, Some(prod_defaults.clone()))
+            .expect("set prod");
+        let book_in_prod = HostBook::from_hosts(vec![blank_host.clone()]).expect("book");
+        service.hosts().save(&book_in_prod).expect("save hosts");
+        service.groups().save(&two_groups).expect("save groups");
+        let moved_to_staging = service
+            .move_hosts(&book_in_prod, &two_groups, &[blank_id], Some(&staging))
+            .expect("move to staging");
+        assert_eq!(
+            moved_to_staging.hosts.host(blank_id).expect("host").user(),
+            "ops",
+            "moving into a group without a default user must materialize the inherited user"
+        );
+        let (_, _) = service
+            .delete_group(
+                &moved_to_staging.hosts,
+                &moved_to_staging.groups,
+                &staging,
+                None,
+            )
+            .expect("deleting staging afterwards succeeds");
+        let (reloaded_hosts, _) = service
+            .load()
+            .expect("reloads cleanly after staging delete");
+        assert_eq!(reloaded_hosts.host(blank_id).expect("host").user(), "ops");
+
+        // (d) If a host has blank user and its current group has NO default user,
+        // move_hosts(..., None) and delete_group(..., None) must reject before writing disk.
+        let no_default_groups = GroupBook::from_paths([prod.clone()]).expect("no defaults");
+        let book_no_user = HostBook::from_hosts(vec![blank_host]).expect("book");
+        service.hosts().save(&book_no_user).expect("save");
+        service.groups().save(&no_default_groups).expect("save");
+        assert!(matches!(
+            service.move_hosts(&book_no_user, &no_default_groups, &[blank_id], None),
+            Err(crate::GroupError::Hosts(
+                crate::BookError::Inconsistent { .. }
+            ))
+        ));
+        assert!(matches!(
+            service.delete_group(&book_no_user, &no_default_groups, &prod, None),
+            Err(crate::GroupError::Hosts(
+                crate::BookError::Inconsistent { .. }
+            ))
+        ));
+        let (still_ok_hosts, still_ok_groups) = service
+            .load()
+            .expect("disk files must remain intact and loadable after refusal");
+        assert_eq!(
+            still_ok_hosts.host(blank_id).expect("host").group_path(),
+            Some(prod)
+        );
+        assert_eq!(still_ok_groups.len(), 1);
+
         // Newer format version (v3) is refused cleanly.
         std::fs::write(
             service.groups().path(),

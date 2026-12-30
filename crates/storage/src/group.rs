@@ -279,9 +279,7 @@ impl GroupService {
         destination: Option<&GroupPath>,
     ) -> Result<GroupUpdate, GroupError> {
         let mut next_hosts = hosts.clone();
-        if destination.is_none() {
-            next_hosts.materialize_inherited_users(ids, groups);
-        }
+        next_hosts.materialize_inherited_users(ids, groups, destination);
         let moved = next_hosts.reassign_group(ids, destination)?;
         let mut next_groups = groups.clone();
         if let Some(destination) = destination
@@ -391,9 +389,7 @@ impl GroupService {
         let mut ids = hosts.hosts_under_group(path);
         ids.extend(hosts.connections_under_group(path));
         let mut next_hosts = hosts.clone();
-        if destination.is_none() {
-            next_hosts.materialize_inherited_users(&ids, groups);
-        }
+        next_hosts.materialize_inherited_users(&ids, groups, destination);
         let moved = next_hosts.reassign_group(&ids, destination)?;
         let mut next_groups = groups.clone();
         next_groups.remove(path)?;

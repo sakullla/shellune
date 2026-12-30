@@ -7028,7 +7028,17 @@ Host a3
                 .is_err(),
             "jumping Prod/DB through a host inside Prod/DB creates a self-loop"
         );
+        // Unrelated host with a pre-existing broken jump must not block saving Prod/DB defaults.
+        let mut unrelated_broken =
+            HostConfig::new("legacy-broken", "10.9.9.9", 22, "root").expect("host");
+        unrelated_broken.set_jumps([HostId::new()]);
         g_draft.set_jumps(None);
+        assert!(
+            g_draft
+                .build_and_validate(&[built.host().clone(), unrelated_broken], &groups)
+                .is_ok(),
+            "unrelated broken host must not block saving Prod/DB user defaults"
+        );
         g_draft.proxy_mut().set_kind(Some(ProxyKind::Socks5));
         g_draft.proxy_mut().set_text(ProxyField::Host, "p.corp");
         g_draft.set_proxy_command("nc %h %p");

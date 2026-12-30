@@ -390,7 +390,8 @@ fn merge(base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> 
     }
 }
 
-/// The `id` of a record, when it has a plain one (or `host_id` for `AiHostRule`).
+/// The `id` of a record, when it has a plain one (`host_id` for `AiHostRule`,
+/// `path` for `GroupBook` defaults records).
 fn record_id(value: &Value) -> Option<String> {
     let object = value.as_object()?;
     if let Some(id) = object.get("id") {
@@ -401,6 +402,12 @@ fn record_id(value: &Value) -> Option<String> {
         && host_id.is_string()
     {
         return Some(host_id.to_string());
+    }
+    if object.contains_key("defaults")
+        && let Some(path) = object.get("path")
+        && path.is_string()
+    {
+        return Some(path.to_string());
     }
     None
 }
@@ -565,9 +572,9 @@ pub(super) fn repair_known_hosts_version(known_hosts: &mut Value) {
 }
 
 /// Ensures a serialized `GroupBook` carries explicit `"groups": []` and
-/// `"defaults": {}` objects prior to three-way merging so adding or removing the
-/// last group default merges field-by-field instead of colliding on object presence
-/// (R5).
+/// `"defaults": []` arrays prior to three-way merging so adding or removing the
+/// last group default merges record-by-record by `path` instead of colliding on
+/// presence (R5).
 pub(super) fn normalize_groups(book: &mut Value) {
     let Some(object) = book.as_object_mut() else {
         return;
@@ -577,7 +584,7 @@ pub(super) fn normalize_groups(book: &mut Value) {
         .or_insert_with(|| Value::Array(Vec::new()));
     object
         .entry("defaults".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
+        .or_insert_with(|| Value::Array(Vec::new()));
 }
 
 /// Keeps a merged group tree drawable and consistent: a path whose parent the other
@@ -600,12 +607,21 @@ fn repair_groups_with_preferred(book: &mut Value, preferred: Option<&Value>) {
             }
         }
     }
-    if let Some(Value::Object(raw_defaults)) = object.get("defaults") {
+    if let Some(Value::Array(raw_defaults)) = object.get("defaults") {
         let preferred_defaults = preferred
             .and_then(|value| value.get("defaults"))
-            .and_then(Value::as_object);
-        for (raw_path, raw_entry) in raw_defaults {
+            .and_then(Value::as_array);
+        for record in raw_defaults {
+            let Some(record_obj) = record.as_object() else {
+                continue;
+            };
+            let Some(raw_path) = record_obj.get("path").and_then(Value::as_str) else {
+                continue;
+            };
             let Ok(path) = GroupPath::parse(raw_path) else {
+                continue;
+            };
+            let Some(raw_entry) = record_obj.get("defaults") else {
                 continue;
             };
             let mut candidate = raw_entry.clone();
@@ -614,7 +630,11 @@ fn repair_groups_with_preferred(book: &mut Value, preferred: Option<&Value>) {
                 && entry_obj.contains_key("proxy_command")
             {
                 let prefer_proxy = preferred_defaults
-                    .and_then(|map| map.get(raw_path))
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|item| item.get("path").and_then(Value::as_str) == Some(raw_path))
+                    })
+                    .and_then(|item| item.get("defaults"))
                     .and_then(Value::as_object)
                     .is_some_and(|obj| obj.contains_key("proxy"));
                 if prefer_proxy {

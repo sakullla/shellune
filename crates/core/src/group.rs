@@ -757,6 +757,20 @@ pub struct GroupBook {
     defaults: BTreeMap<GroupPath, GroupDefaults>,
 }
 
+/// One persisted group-defaults entry inside a version 2 `groups.json` file.
+///
+/// Storing each entry as a fixed-field object (`{"path": ..., "defaults": ...}`)
+/// instead of a map keyed by group path guarantees user group names such as
+/// `Secret` or `Password` never appear as JSON object keys (and therefore never
+/// trip credential-field scanners) and prevents path/field collisions during sync
+/// merge.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupDefaultsRecord {
+    path: GroupPath,
+    defaults: GroupDefaults,
+}
+
 /// The stored shape of the group tree.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -765,18 +779,25 @@ struct GroupBookWire {
     #[serde(default)]
     groups: Vec<GroupPath>,
     #[serde(default)]
-    defaults: BTreeMap<GroupPath, GroupDefaults>,
+    defaults: Vec<GroupDefaultsRecord>,
 }
 
 impl TryFrom<GroupBookWire> for GroupBook {
     type Error = GroupBookError;
 
     fn try_from(wire: GroupBookWire) -> Result<Self, Self::Error> {
-        let defaults = wire
-            .defaults
-            .into_iter()
-            .filter(|(_, defaults)| !defaults.is_empty())
-            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut defaults = BTreeMap::new();
+        for record in wire.defaults {
+            if !seen.insert(record.path.clone()) {
+                return Err(GroupBookError::Inconsistent {
+                    reason: format!("the defaults for group {} are listed twice", record.path),
+                });
+            }
+            if !record.defaults.is_empty() {
+                defaults.insert(record.path, record.defaults);
+            }
+        }
         let book = Self {
             version: wire.version,
             groups: wire.groups,
@@ -791,17 +812,28 @@ impl TryFrom<GroupBookWire> for GroupBook {
 impl Serialize for GroupBook {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        struct GroupDefaultsRecordRef<'a> {
+            path: &'a GroupPath,
+            defaults: &'a GroupDefaults,
+        }
+
+        #[derive(Serialize)]
         struct Document<'a> {
             version: u32,
             groups: &'a [GroupPath],
-            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            defaults: &'a BTreeMap<GroupPath, GroupDefaults>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            defaults: Vec<GroupDefaultsRecordRef<'a>>,
         }
 
+        let defaults = self
+            .defaults
+            .iter()
+            .map(|(path, defaults)| GroupDefaultsRecordRef { path, defaults })
+            .collect();
         Document {
             version: self.effective_version(),
             groups: &self.groups,
-            defaults: &self.defaults,
+            defaults,
         }
         .serialize(serializer)
     }
@@ -1228,10 +1260,50 @@ mod tests {
         assert_eq!(book.effective_version(), GROUPS_V2_FORMAT_VERSION);
         let v2_val = serde_json::to_value(&book).expect("encodes v2");
         assert_eq!(v2_val["version"], 2);
-        assert!(v2_val.get("defaults").is_some());
+        let encoded_defaults = v2_val
+            .get("defaults")
+            .and_then(serde_json::Value::as_array)
+            .expect("v2 defaults must serialize as a fixed-field record list");
+        assert_eq!(encoded_defaults.len(), 1);
+        assert_eq!(encoded_defaults[0]["path"], "Prod");
+        assert_eq!(encoded_defaults[0]["defaults"]["user"], "ops");
         let round_trip: GroupBook = serde_json::from_value(v2_val).expect("reads v2");
         assert_eq!(round_trip, book);
         assert_eq!(round_trip.groups_using_key(key_id), vec![path("Prod")]);
+
+        // Group names that collide with secret field names or nested field names round-trip
+        // without placing user strings in JSON object keys.
+        for sensitive_name in [
+            "Secret",
+            "Password",
+            "Token",
+            "Credentials",
+            "Passphrase",
+            "Private_Key",
+            "Prod/proxy",
+        ] {
+            let gp = path(sensitive_name);
+            let mut sensitive_book = GroupBook::from_paths([gp.clone()]).expect("tree");
+            let mut d = GroupDefaults::new();
+            d.set_user(Some("ops")).expect("user");
+            sensitive_book
+                .set_defaults(&gp, Some(d.clone()))
+                .expect("set");
+            let encoded = serde_json::to_value(&sensitive_book).expect("encode");
+            let list = encoded["defaults"].as_array().expect("array");
+            assert_eq!(list.len(), 1, "{sensitive_name}");
+            assert_eq!(list[0]["path"], sensitive_name);
+            assert!(
+                list[0]
+                    .as_object()
+                    .expect("record obj")
+                    .keys()
+                    .all(|k| k == "path" || k == "defaults"),
+                "only fixed keys path/defaults may appear for {sensitive_name}"
+            );
+            let decoded: GroupBook = serde_json::from_value(encoded).expect("decode");
+            assert_eq!(decoded.defaults_for(&gp), Some(&d));
+        }
 
         // Rename migrates defaults to the new path; remove cleans them up and drops back to v1.
         let mut child_defaults = GroupDefaults::new();
@@ -1278,10 +1350,22 @@ mod tests {
             serde_json::from_value::<GroupBook>(serde_json::json!({
                 "version": 2,
                 "groups": ["Prod"],
-                "defaults": {"Ghost": {"user": "ops"}}
+                "defaults": [{"path": "Ghost", "defaults": {"user": "ops"}}]
             }))
             .is_err(),
             "defaults for an unknown group path must be rejected"
+        );
+        assert!(
+            serde_json::from_value::<GroupBook>(serde_json::json!({
+                "version": 2,
+                "groups": ["Prod"],
+                "defaults": [
+                    {"path": "Prod", "defaults": {"user": "ops"}},
+                    {"path": "Prod", "defaults": {"user": "dba"}}
+                ]
+            }))
+            .is_err(),
+            "duplicate defaults records for the same group path must be rejected"
         );
     }
 }

@@ -4206,10 +4206,24 @@ fn resolve_layers(
         })
         .unwrap_or((None, None));
 
+    // A host explicitly configured for Password/Auto with a remembered per-host
+    // secret (and no explicit Vault credential_id) uses its own stored password
+    // rather than inheriting a group shared credential.
+    let host_uses_own_secret = host.is_some_and(|h| {
+        h.credential_id().is_none()
+            && h.remembers_secret()
+            && matches!(
+                h.auth(),
+                Some(AuthMethodKind::Password | AuthMethodKind::Auto)
+            )
+    });
     let (raw_cred, raw_cred_source) = host
         .and_then(HostConfig::credential_id)
         .map(|id| (Some(id), Some(FieldSource::Host)))
         .or_else(|| {
+            if host_uses_own_secret {
+                return None;
+            }
             ancestors.iter().find_map(|(path, defaults)| {
                 defaults
                     .credential_id()
@@ -4230,18 +4244,29 @@ fn resolve_layers(
         })
         .unwrap_or((None, None));
 
-    // When no layer states `auth`, infer it from the nearest inherited credential/key
-    // reference so a group setting only a Vault key or credential still works directly.
+    // When no layer states `auth`, infer it from the closest credential/key layer
+    // (`Host` > deeper `Group` > shallower `Group`), breaking ties on the same layer
+    // deterministically (ManagedKey > Password > KeyFile).
     if auth.is_none() {
-        if raw_key.is_some() {
-            auth = Some(AuthMethodKind::ManagedKey);
-            auth_source.clone_from(&raw_key_source);
-        } else if raw_cred.is_some() {
-            auth = Some(AuthMethodKind::Password);
-            auth_source.clone_from(&raw_cred_source);
-        } else if raw_identity.is_some() {
-            auth = Some(AuthMethodKind::KeyFile);
-            auth_source.clone_from(&raw_identity_source);
+        let candidates = [
+            raw_key
+                .and(raw_key_source.as_ref())
+                .map(|src| (src, AuthMethodKind::ManagedKey, 2u8)),
+            raw_cred
+                .and(raw_cred_source.as_ref())
+                .map(|src| (src, AuthMethodKind::Password, 1u8)),
+            raw_identity
+                .as_ref()
+                .and(raw_identity_source.as_ref())
+                .map(|src| (src, AuthMethodKind::KeyFile, 0u8)),
+        ];
+        if let Some((src, kind, _)) = candidates
+            .into_iter()
+            .flatten()
+            .max_by_key(|(src, _, tie_breaker)| (source_specificity(src), *tie_breaker))
+        {
+            auth = Some(kind);
+            auth_source = Some(src.clone());
         }
     }
 
@@ -4517,13 +4542,27 @@ pub fn connection_jump_fault_with_groups(
     follow(target, target, &by_id, groups, &mut stack).err()
 }
 
-/// Validates that saving `groups` introduces no missing jump hop or cycle for `path`
-/// or for any host inheriting from `groups` (R5).
+/// Priority key for comparing how close a [`FieldSource`] is to the target host:
+/// `Host` > deeper `Group` > shallower `Group` > `Global`.
+fn source_specificity(source: &FieldSource) -> (u8, usize) {
+    match source {
+        FieldSource::Host => (2, usize::MAX),
+        FieldSource::Group(path) => (1, path.depth()),
+        FieldSource::Global => (0, 0),
+    }
+}
+
+/// Validates that saving `groups` introduces no missing jump hop or cycle for `path`'s
+/// own jump list or for any host whose effective jump chain inherits through `path` (R5).
+///
+/// Unrelated hosts (and hosts with their own explicit jump list or a closer subgroup
+/// jump override) are intentionally left out so pre-existing broken hops elsewhere in
+/// the book never block editing unrelated groups or clearing bad group jumps.
 ///
 /// # Errors
 ///
-/// Returns the first [`JumpFault`] found (either a missing jump host referenced directly
-/// by `path`'s defaults or a missing hop / cycle in the effective jump graph).
+/// Returns the first [`JumpFault`] found (either a missing/broken jump hop referenced
+/// directly by `path`'s defaults or a missing hop / cycle on an affected host).
 pub fn validate_group_jumps(
     hosts: &[HostConfig],
     groups: &GroupBook,
@@ -4543,12 +4582,45 @@ pub fn validate_group_jumps(
                     ),
                 });
             }
+            let mut stack = Vec::new();
+            follow(*hop, *hop, &by_id, groups, &mut stack)?;
         }
     }
-    if let Some(fault) = jump_faults_with_groups(hosts, groups).into_iter().next() {
-        return Err(fault);
+    for host in hosts {
+        if !host_inherits_jumps_through(host, groups, path) {
+            continue;
+        }
+        let mut stack = Vec::new();
+        follow(host.id(), host.id(), &by_id, groups, &mut stack)?;
     }
     Ok(())
+}
+
+/// Whether `host`'s effective jump chain flows through `path` (not shadowed by an
+/// explicit host jump list or by a closer subgroup between `host` and `path`).
+fn host_inherits_jumps_through(host: &HostConfig, groups: &GroupBook, path: &GroupPath) -> bool {
+    if !host.jumps().is_empty() {
+        return false;
+    }
+    let Some(host_path) = host.group_path() else {
+        return false;
+    };
+    if !host_path.starts_with(path) {
+        return false;
+    }
+    for ancestor in host_path.ancestors() {
+        if ancestor == *path {
+            return true;
+        }
+        if groups
+            .defaults_for(&ancestor)
+            .and_then(GroupDefaults::jumps)
+            .is_some()
+        {
+            return false;
+        }
+    }
+    false
 }
 
 fn trace_jumps(
@@ -4911,6 +4983,109 @@ mod jump_tests {
             validate_group_jumps(&[ha, hb], &ab_groups, &ga),
             Err(JumpFault::Cycle { .. })
         ));
+
+        // Scoped validate_group_jumps: unrelated broken hosts (and hosts inside the
+        // group with their own explicit jumps) must not block saving or clearing defaults.
+        let mut unrelated_broken = named("unrelated-broken");
+        unrelated_broken.set_jumps([HostId::new()]);
+        let mut explicit_in_group = HostConfig::new_in_group(
+            "explicit-in-prod",
+            "10.0.2.50",
+            22,
+            Some("ops"),
+            prod_db.clone(),
+        )
+        .expect("host");
+        explicit_in_group.set_jumps([HostId::new()]);
+        let mixed_hosts = [
+            bastion1.clone(),
+            db01.clone(),
+            unrelated_broken.clone(),
+            explicit_in_group.clone(),
+        ];
+        assert!(
+            validate_group_jumps(&mixed_hosts, &groups, &prod_db).is_ok(),
+            "unrelated or explicit-override broken hops must not block saving Prod/DB"
+        );
+        // Clearing a broken jump on Prod/DB succeeds even with unrelated broken hosts.
+        let mut cleared_groups = groups.clone();
+        cleared_groups
+            .set_defaults(&prod_db, None)
+            .expect("clear prod/db");
+        assert!(validate_group_jumps(&mixed_hosts, &cleared_groups, &prod_db).is_ok());
+        // Direct missing hop on an empty group (no hosts) is still rejected.
+        let empty_group = GroupPath::parse("Empty").expect("empty");
+        let mut empty_groups = GroupBook::from_paths([empty_group.clone()]).expect("tree");
+        let mut bad_empty = GroupDefaults::new();
+        bad_empty.set_jumps(Some(vec![HostId::new()]));
+        empty_groups
+            .set_defaults(&empty_group, Some(bad_empty))
+            .expect("set");
+        assert!(matches!(
+            validate_group_jumps(&mixed_hosts, &empty_groups, &empty_group),
+            Err(JumpFault::MissingHop { .. })
+        ));
+
+        // Implicit auth inference prefers nearest FieldSource depth over fixed type order,
+        // and explicit host Password + remember_secret never inherits group credential_id.
+        let cred1 = CredentialId::new();
+        let mut auth_groups = GroupBook::from_paths([prod.clone(), prod_db.clone()]).expect("tree");
+        let mut parent_key_only = GroupDefaults::new();
+        parent_key_only.set_managed_key_id(Some(key1));
+        auth_groups
+            .set_defaults(&prod, Some(parent_key_only))
+            .expect("parent key");
+        let mut child_cred_only = GroupDefaults::new();
+        child_cred_only.set_credential_id(Some(cred1));
+        auth_groups
+            .set_defaults(&prod_db, Some(child_cred_only))
+            .expect("child cred");
+
+        let plain_db =
+            HostConfig::new_in_group("plain-db", "10.0.2.11", 22, Some("ops"), prod_db.clone())
+                .expect("host");
+        let eff_child = resolve_effective_host(&plain_db, &auth_groups, global);
+        assert_eq!(eff_child.auth, Some(AuthMethodKind::Password));
+        assert_eq!(
+            eff_child.auth_source,
+            Some(FieldSource::Group(prod_db.clone()))
+        );
+        assert_eq!(eff_child.credential_id, Some(cred1));
+        assert_eq!(eff_child.managed_key_id, None);
+
+        let mut host_ident_only =
+            HostConfig::new_in_group("ident-db", "10.0.2.12", 22, Some("ops"), prod_db.clone())
+                .expect("host");
+        host_ident_only.set_identity_file(Some("/keys/local_ed25519"));
+        let eff_ident = resolve_effective_host(&host_ident_only, &auth_groups, global);
+        assert_eq!(eff_ident.auth, Some(AuthMethodKind::KeyFile));
+        assert_eq!(eff_ident.auth_source, Some(FieldSource::Host));
+        assert_eq!(
+            eff_ident.identity_file.as_deref(),
+            Some("/keys/local_ed25519")
+        );
+        assert_eq!(eff_ident.managed_key_id, None);
+        assert_eq!(eff_ident.credential_id, None);
+
+        let mut host_own_pw =
+            HostConfig::new_in_group("pw-db", "10.0.2.13", 22, Some("ops"), prod_db.clone())
+                .expect("host");
+        host_own_pw.set_auth(Some(AuthMethodKind::Password));
+        host_own_pw.set_remember_secret(true);
+        let eff_own_pw = resolve_effective_host(&host_own_pw, &auth_groups, global);
+        assert_eq!(eff_own_pw.auth, Some(AuthMethodKind::Password));
+        assert_eq!(
+            eff_own_pw.credential_id, None,
+            "host with Password + remember_secret must not inherit group credential_id"
+        );
+        assert_eq!(eff_own_pw.credential_source, None);
+
+        let mut host_inherit_pw =
+            HostConfig::new_in_group("pw-inherit", "10.0.2.14", 22, Some("ops"), prod_db)
+                .expect("host");
+        host_inherit_pw.set_auth(Some(AuthMethodKind::Password));
+        let eff_inherit_pw = resolve_effective_host(&host_inherit_pw, &auth_groups, global);
+        assert_eq!(eff_inherit_pw.credential_id, Some(cred1));
     }
 }
 #[cfg(test)]

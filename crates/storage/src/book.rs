@@ -598,11 +598,13 @@ impl HostBook {
     ///
     /// # Errors
     ///
-    /// Returns `BookError::DuplicateHost` when the identifier is already saved.
+    /// Returns [`BookError::DuplicateHost`] when the identifier is already saved, or
+    /// [`BookError::Inconsistent`] when an ungrouped SSH host has no explicit login user.
     pub fn insert(&mut self, host: HostConfig) -> Result<(), BookError> {
         if self.host(host.id()).is_some() {
             return Err(BookError::DuplicateHost { id: host.id() });
         }
+        check_host_login_user(&host)?;
         self.hosts.push(host);
         Ok(())
     }
@@ -611,8 +613,10 @@ impl HostBook {
     ///
     /// # Errors
     ///
-    /// Returns `BookError::UnknownHost` when no host with that identifier exists.
+    /// Returns [`BookError::UnknownHost`] when no host with that identifier exists, or
+    /// [`BookError::Inconsistent`] when an ungrouped SSH host has no explicit login user.
     pub fn update(&mut self, host: HostConfig, id: HostId) -> Result<(), BookError> {
+        check_host_login_user(&host)?;
         let Some(slot) = self.hosts.iter_mut().find(|saved| saved.id() == id) else {
             return Err(BookError::UnknownHost { id });
         };
@@ -780,7 +784,10 @@ impl HostBook {
             });
         }
         match connection {
-            ConnectionRecord::Ssh(host) => self.hosts.push(host),
+            ConnectionRecord::Ssh(host) => {
+                check_host_login_user(&host)?;
+                self.hosts.push(host);
+            }
             other => self.connections.push(other),
         }
         Ok(())
@@ -821,6 +828,7 @@ impl HostBook {
         }
         match connection {
             ConnectionRecord::Ssh(host) => {
+                check_host_login_user(&host)?;
                 if let Some(slot) = host_slot {
                     self.hosts[slot] = host;
                 } else {
@@ -1072,7 +1080,10 @@ impl HostBook {
     ///
     /// # Errors
     ///
-    /// Returns [`BookError::UnknownHost`] for the first identifier that is not saved.
+    /// Returns [`BookError::UnknownHost`] for the first identifier that is not saved,
+    /// and [`BookError::Inconsistent`] when moving an SSH host out of every group
+    /// (`destination == None`) while it has no explicit login user (which would produce
+    /// an ungrouped blank-user record that cannot be loaded back from disk).
     pub fn reassign_group(
         &mut self,
         ids: &[HostId],
@@ -1086,6 +1097,18 @@ impl HostBook {
         // A selection can be as large as the list, so membership is a set lookup: one
         // pass over five thousand hosts must not compare every host with every id.
         let selected: HashSet<HostId> = ids.iter().copied().collect();
+        if destination.is_none() {
+            for host in &self.hosts {
+                if selected.contains(&host.id()) && !host.has_explicit_user() {
+                    return Err(BookError::Inconsistent {
+                        reason: format!(
+                            "cannot move host {} out of its group because it has no explicit login user",
+                            host.name()
+                        ),
+                    });
+                }
+            }
+        }
         let mut changed = 0;
         for host in &mut self.hosts {
             if !selected.contains(&host.id()) || already_in(host, destination) {
@@ -1232,12 +1255,27 @@ impl HostBook {
     }
 
     /// Materializes inherited login users onto any selected SSH host that currently
-    /// leaves its own user blank, so moving it out of every group does not produce an
-    /// ungrouped host with an empty user (R5).
-    pub(crate) fn materialize_inherited_users(&mut self, ids: &[HostId], groups: &GroupBook) {
+    /// leaves its own user blank when moving it out of every group (`destination == None`)
+    /// or into a target group whose hierarchy defines no default login user, so moving
+    /// hosts never silently drops their effective user or creates unloadable ungrouped
+    /// blank-user hosts (R5).
+    pub(crate) fn materialize_inherited_users(
+        &mut self,
+        ids: &[HostId],
+        groups: &GroupBook,
+        destination: Option<&GroupPath>,
+    ) {
+        if let Some(dest) = destination
+            && groups.effective_user_for(dest).is_some()
+        {
+            return;
+        }
         let selected: HashSet<HostId> = ids.iter().copied().collect();
         for host in &mut self.hosts {
-            if !selected.contains(&host.id()) || host.has_explicit_user() {
+            if !selected.contains(&host.id())
+                || host.has_explicit_user()
+                || already_in(host, destination)
+            {
                 continue;
             }
             if let Some(path) = host.group_path()
@@ -1258,6 +1296,12 @@ impl HostBook {
                 return Err(format!(
                     "two hosts share the id {}, so the file is not a valid host book",
                     host.id()
+                ));
+            }
+            if !host.has_explicit_user() && host.group_path().is_none() && host.group().is_none() {
+                return Err(format!(
+                    "the ungrouped host {} has no login user, so the file is not a valid host book",
+                    host.name()
                 ));
             }
         }
@@ -1322,6 +1366,21 @@ impl HostBook {
     pub(crate) fn ensure_valid(&self) -> Result<(), String> {
         self.validate()
     }
+}
+
+/// Rejects an ungrouped SSH host that has no explicit login user (which would fail
+/// deserialization on reload because `HostConfigWire` only permits blank users on
+/// grouped hosts).
+fn check_host_login_user(host: &HostConfig) -> Result<(), BookError> {
+    if !host.has_explicit_user() && host.group_path().is_none() && host.group().is_none() {
+        return Err(BookError::Inconsistent {
+            reason: format!(
+                "the ungrouped host {} must specify a login user",
+                host.name()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Whether a host is already exactly in one group.

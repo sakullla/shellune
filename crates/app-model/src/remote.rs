@@ -1795,6 +1795,64 @@ mod tests {
             no_user_draft.fault()
         );
         assert!(no_user_draft.order().is_empty());
+
+        // Explicit host Password + remember_secret (credential_id == None) uses the host's
+        // own saved password rather than inheriting the group's shared credential.
+        let mut cred_vault = shellune_storage::VaultContent::new();
+        let group_cred_id = shellune_core::CredentialId::new();
+        let group_cred = shellune_storage::VaultCredentialRecord::new(
+            shellune_core::CredentialMeta::new(
+                group_cred_id,
+                "Group Shared",
+                Some("ops".to_owned()),
+                shellune_core::VaultRecordVersion::new(1, "device-a"),
+            ),
+            shellune_core::SecretString::new("group-secret"),
+        );
+        cred_vault
+            .insert_credential(group_cred)
+            .expect("insert cred");
+        let mut cred_groups = GroupBook::from_paths([prod.clone()]).expect("tree");
+        let mut g_cred_def = shellune_core::GroupDefaults::new();
+        g_cred_def.set_credential_id(Some(group_cred_id));
+        cred_groups
+            .set_defaults(&prod, Some(g_cred_def))
+            .expect("set cred");
+
+        let mut own_pw_host =
+            HostConfig::new_in_group("own-pw", "10.0.2.30", 22, Some("ops"), prod.clone())
+                .expect("host");
+        own_pw_host.set_auth(Some(AuthMethodKind::Password));
+        own_pw_host.set_remember_secret(true);
+        let host_secret = shellune_core::SecretString::new("host-own-secret");
+        let own_auth = stored_auth_with_groups(
+            &own_pw_host,
+            &cred_groups,
+            Some(&host_secret),
+            Some(&cred_vault),
+        );
+        assert!(
+            matches!(
+                own_auth,
+                Some(AuthMethod::Password { ref password })
+                    if password.expose() == "host-own-secret"
+            ),
+            "host's own remembered password must win over group shared credential, got {own_auth:?}"
+        );
+
+        let inherit_pw_host =
+            HostConfig::new_in_group("inherit-pw", "10.0.2.31", 22, Some("ops"), prod)
+                .expect("host");
+        let inherited_auth =
+            stored_auth_with_groups(&inherit_pw_host, &cred_groups, None, Some(&cred_vault));
+        assert!(
+            matches!(
+                inherited_auth,
+                Some(AuthMethod::Password { ref password })
+                    if password.expose() == "group-secret"
+            ),
+            "inheriting host still uses group shared credential, got {inherited_auth:?}"
+        );
     }
 
     #[test]
