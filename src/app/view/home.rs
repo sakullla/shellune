@@ -19,12 +19,15 @@
 //!   recent-connection log the host file carries.
 
 mod entries;
+mod group_defaults;
 mod record;
 mod recovery;
 
 pub(super) use entries::{
-    EntryStep, entry_columns, entry_line, entry_line_height, entry_list_frame, entry_menu_position,
+    EntryStep, entry_columns, entry_line, entry_line_height, entry_line_height_for,
+    entry_list_frame, entry_menu_position,
 };
+pub(crate) use group_defaults::GroupDefaultsModal;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
@@ -94,6 +97,11 @@ const MENU_MIN_HEIGHT: f32 = 120.0;
 /// The width of the filter panel: the five protocols on one line at the default text
 /// size.
 const FILTER_PANEL_WIDTH: f32 = 380.0;
+
+/// Centered max width for the optional spacious 2–3 column Home grid mode before zoom
+/// (wide enough for 3 tiles of `SPACIOUS_GRID_MIN_WIDTH = 420px` plus `16px` gaps and
+/// page margins on 4K displays, R2).
+const HOME_GRID_MAX_WIDTH: f32 = 1380.0;
 
 /// The widest the welcome's words run before they wrap.
 const WELCOME_WORDS_MAX_WIDTH: f32 = 460.0;
@@ -266,15 +274,29 @@ impl ResumeIdentity {
     }
 
     pub(super) fn saved_ssh(host: &HostConfig, book: &HostBook) -> Option<Self> {
-        if host.jumps().is_empty() {
+        Self::saved_ssh_with_groups(host, book, &shellune_core::GroupBook::new())
+    }
+
+    pub(super) fn saved_ssh_with_groups(
+        host: &HostConfig,
+        book: &HostBook,
+        groups: &shellune_core::GroupBook,
+    ) -> Option<Self> {
+        let effective = shellune_core::resolve_effective_host(
+            host,
+            groups,
+            shellune_core::GlobalHostDefaults::default(),
+        );
+        let resolved = effective.apply_to(host).unwrap_or_else(|_| host.clone());
+        if resolved.jumps().is_empty() {
             return Some(Self {
-                hops: vec![SshHop::snapshot(host)],
-                proxy: host.proxy().cloned(),
+                hops: vec![SshHop::snapshot(&resolved)],
+                proxy: resolved.proxy().cloned(),
                 endpoint: None,
             });
         }
-        let hosts = jump_hosts(host.jumps(), book)?;
-        Self::ssh(&ChainDraft::prepare(&hosts, host))
+        let hosts = jump_hosts_with_groups(resolved.jumps(), book, groups)?;
+        Self::ssh(&ChainDraft::prepare_with_groups(&hosts, host, groups))
     }
 
     pub(super) fn telnet(config: &TelnetConfig, draft: Option<&ChainDraft>) -> Option<Self> {
@@ -309,16 +331,23 @@ impl ResumeIdentity {
         }
     }
 
-    fn saved(record: &ConnectionRecord, book: &HostBook) -> Option<Self> {
+    fn saved(
+        record: &ConnectionRecord,
+        book: &HostBook,
+        groups: &shellune_core::GroupBook,
+    ) -> Option<Self> {
         match record {
-            ConnectionRecord::Ssh(host) => Self::saved_ssh(host, book),
+            ConnectionRecord::Ssh(host) => Self::saved_ssh_with_groups(host, book, groups),
             ConnectionRecord::Telnet(config) if !config.jumps().is_empty() => {
                 // Telnet prepends its jumps to the last hop's own list, and can
                 // override the proxy. Resolve the same copy the dialler uses.
-                let hosts = jump_hosts(config.jumps(), book)?;
+                let hosts = jump_hosts_with_groups(config.jumps(), book, groups)?;
                 let (hosts, last) = crate::app::telnet::jump_chain(config, &hosts)?;
                 let target = hosts.iter().find(|host| host.id() == last)?;
-                Self::telnet(config, Some(&ChainDraft::prepare(&hosts, target)))
+                Self::telnet(
+                    config,
+                    Some(&ChainDraft::prepare_with_groups(&hosts, target, groups)),
+                )
             }
             ConnectionRecord::Telnet(config) => Self::telnet(config, None),
             ConnectionRecord::Rdp(_) | ConnectionRecord::Vnc(_) => {
@@ -330,9 +359,14 @@ impl ResumeIdentity {
         }
     }
 
-    fn matches(&self, record: &ConnectionRecord, book: &HostBook) -> bool {
+    fn matches(
+        &self,
+        record: &ConnectionRecord,
+        book: &HostBook,
+        groups: &shellune_core::GroupBook,
+    ) -> bool {
         !matches!(record, ConnectionRecord::Rdp(config) if config.user().is_none())
-            && Self::saved(record, book).as_ref() == Some(self)
+            && Self::saved(record, book, groups).as_ref() == Some(self)
     }
 
     pub(super) fn has_ssh_hops(&self) -> bool {
@@ -417,14 +451,18 @@ fn socket_label(address: &str, port: u16) -> String {
 
 /// Only these records are needed by the chain planner. Avoid cloning the
 /// entire host book per row or per keystroke in the palette.
-fn jump_hosts(jumps: &[HostId], book: &HostBook) -> Option<Vec<HostConfig>> {
+fn jump_hosts_with_groups(
+    jumps: &[HostId],
+    book: &HostBook,
+    groups: &shellune_core::GroupBook,
+) -> Option<Vec<HostConfig>> {
     let mut pending = jumps.to_vec();
     let mut seen = std::collections::HashSet::new();
     let mut hosts = Vec::new();
     while let Some(id) = pending.pop() {
         if seen.insert(id) {
             let host = book.host(id)?;
-            pending.extend_from_slice(host.jumps());
+            pending.extend_from_slice(&shellune_core::effective_jumps(host, groups));
             hosts.push(host.clone());
         }
     }
@@ -460,10 +498,21 @@ impl ShelluneView {
     }
 
     pub(super) fn saved_ssh_target(&self, host: &HostConfig) -> String {
-        if host.jumps().is_empty() && host.proxy().is_none() && host.proxy_command().is_none() {
+        let effective = shellune_core::resolve_effective_host(
+            host,
+            &self.groups,
+            shellune_core::GlobalHostDefaults::default(),
+        );
+        if effective.jumps.is_empty()
+            && effective.proxy.is_none()
+            && effective.proxy_command.is_none()
+        {
+            if let Ok(resolved) = effective.apply_to(host) {
+                return ssh_address(&resolved);
+            }
             return ssh_address(host);
         }
-        ResumeIdentity::saved_ssh(host, &self.book)
+        ResumeIdentity::saved_ssh_with_groups(host, &self.book, &self.groups)
             .map(|route| route.target(self.workspace.locale()))
             .unwrap_or_else(|| format!("? → {}", host.target()))
     }
@@ -471,8 +520,14 @@ impl ShelluneView {
     /// Name-only controls need the same cue as the full route.
     pub(super) fn saved_ssh_name(&self, host: &HostConfig) -> String {
         let name = host.name().to_owned();
-        if (!host.jumps().is_empty() || host.proxy_command().is_some())
-            && let Some(route) = ResumeIdentity::saved_ssh(host, &self.book)
+        let effective = shellune_core::resolve_effective_host(
+            host,
+            &self.groups,
+            shellune_core::GlobalHostDefaults::default(),
+        );
+        if (!effective.jumps.is_empty() || effective.proxy_command.is_some())
+            && let Some(route) =
+                ResumeIdentity::saved_ssh_with_groups(host, &self.book, &self.groups)
         {
             return route.identify_proxy_host(name);
         }
@@ -483,7 +538,7 @@ impl ShelluneView {
         match record {
             ConnectionRecord::Ssh(host) => self.saved_ssh_target(host),
             ConnectionRecord::Serial(config) => config.target(),
-            _ => ResumeIdentity::saved(record, &self.book)
+            _ => ResumeIdentity::saved(record, &self.book, &self.groups)
                 .map(|route| route.target(self.workspace.locale()))
                 .unwrap_or_else(|| format!("? → {}", record.target())),
         }
@@ -508,7 +563,8 @@ impl ShelluneView {
             .find(|pane| pane.tag == session.tag())
             .and_then(|pane| pane.resume.as_ref())
             .or_else(|| self.forward_carriers.get(&session.id())?.resume.as_ref())?;
-        let saved = ResumeIdentity::saved_ssh(self.book.host(id)?, &self.book)?;
+        let saved =
+            ResumeIdentity::saved_ssh_with_groups(self.book.host(id)?, &self.book, &self.groups)?;
         (identity == &saved).then_some(identity)
     }
 
@@ -541,10 +597,9 @@ impl ShelluneView {
                     ConnectionRecord::Ssh(_)
                     | ConnectionRecord::Rdp(_)
                     | ConnectionRecord::Telnet(_)
-                    | ConnectionRecord::Vnc(_) => pane
-                        .resume
-                        .as_ref()
-                        .is_some_and(|identity| identity.matches(&record, &self.book)),
+                    | ConnectionRecord::Vnc(_) => pane.resume.as_ref().is_some_and(|identity| {
+                        identity.matches(&record, &self.book, &self.groups)
+                    }),
                     ConnectionRecord::Serial(config) => pane.target == config.target(),
                 }
         })
@@ -613,7 +668,9 @@ impl ShelluneView {
                 .and_then(|open| open.resume.as_ref()),
         };
         match (route, attempt) {
-            (Some(route), _) => ResumeIdentity::saved(&record, &self.book).as_ref() == Some(route),
+            (Some(route), _) => {
+                ResumeIdentity::saved(&record, &self.book, &self.groups).as_ref() == Some(route)
+            }
             (None, Some(attempt)) => self.book.host(id) == Some(&attempt.target),
             (None, None) => true,
         }
@@ -1009,11 +1066,23 @@ impl ShelluneView {
         !self.workbench_left_expanded_drawn()
     }
 
-    /// The space remaining for the records after the single unified left sidebar and page margins (R2).
+    /// The centered content column cap for the current Home view mode (R2).
+    pub(super) fn home_content_max_width(&self) -> f32 {
+        if self.hosts_grid_mode() {
+            HOME_GRID_MAX_WIDTH
+        } else {
+            components::PAGE_LIST_MAX_WIDTH
+        }
+    }
+
+    /// The space remaining for the records after the single unified left sidebar, the
+    /// centered reading-width cap, and page margins (R2).
     pub(super) fn home_records_width(&self) -> Pixels {
         let metrics = self.metrics();
         let left_width = self.workbench_left_inline_width();
-        self.viewport_width - left_width - metrics.space(components::PAGE_MARGIN * 2.0)
+        let content_width =
+            (self.viewport_width - left_width).min(metrics.scale(self.home_content_max_width()));
+        (content_width - metrics.space(components::PAGE_MARGIN * 2.0)).max(px(0.0))
     }
 
     /// The keyboard counts the direct preview first. It wraps independently
@@ -1025,9 +1094,14 @@ impl ShelluneView {
         row_index.saturating_sub(direct) / self.hosts_columns()
     }
 
-    /// How many records stand side by side on the page.
+    /// How many records stand side by side on the page: `1` in the default borderless
+    /// minimalist list, or `1..=3` in the optional spacious grid mode (R2).
     pub(super) fn hosts_columns(&self) -> usize {
-        entry_columns(self.home_records_width(), self.metrics())
+        if self.hosts_grid_mode() {
+            entry_columns(self.home_records_width(), self.metrics())
+        } else {
+            1
+        }
     }
 
     /// Where the keyboard opens the menu of a record: under its name, or at the edge of the
@@ -2322,6 +2396,13 @@ impl ShelluneView {
         }
         body = body.child(self.hosts_body(list, cx));
 
+        let column = components::centered_page_column(self.home_content_max_width(), metrics)
+            .flex_1()
+            .when(!short, |column| column.min_h_0())
+            .child(self.home_head(list, cx))
+            .child(self.home_search_row(window, cx))
+            .child(body);
+
         div()
             .id("home.scroll")
             .track_scroll(&self.home_scroll)
@@ -2336,9 +2417,7 @@ impl ShelluneView {
                 column.min_h_0().overflow_y_scroll().overflow_x_hidden()
             })
             .when(!short, |column| column.min_h_0().overflow_hidden())
-            .child(self.home_head(list, cx))
-            .child(self.home_search_row(window, cx))
-            .child(body)
+            .child(column)
     }
 
     fn home_welcome_shown(&self) -> bool {
@@ -2686,8 +2765,45 @@ impl ShelluneView {
             }
             HomeMenu::More => {
                 let words = copy::import_for(self.workspace.locale());
+                let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+                let grid_mode = self.hosts_grid_mode();
                 let mut card = components::menu_card("hosts.more.menu", metrics)
                     .w(metrics.scale(MENU_WIDTH))
+                    .child(
+                        components::menu_entry_selected(
+                            minimal.hosts_view_list,
+                            "hosts.more.view.list",
+                            Some(Icon::TabList),
+                            true,
+                            false,
+                            !grid_mode,
+                            metrics,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.close_home_menu(cx);
+                                this.set_hosts_view_mode(false, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        components::menu_entry_selected(
+                            minimal.hosts_view_grid,
+                            "hosts.more.view.grid",
+                            Some(Icon::Grid),
+                            true,
+                            false,
+                            grid_mode,
+                            metrics,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.close_home_menu(cx);
+                                this.set_hosts_view_mode(true, cx);
+                            },
+                        )),
+                    )
+                    .child(components::menu_divider(metrics))
                     .child(
                         components::menu_entry(
                             strings.new_window,
@@ -2916,10 +3032,31 @@ impl ShelluneView {
                 if let HomeSection::Group(path) = self.hosts.section() {
                     let new_host_group = path.clone();
                     let new_sub = path.clone();
+                    let defaults_group = path.clone();
                     let rename = path.clone();
                     let delete = path;
                     card = card
                         .child(components::menu_divider(metrics))
+                        .child(
+                            components::menu_entry(
+                                minimal.group_defaults_action,
+                                "hosts.more.group.defaults",
+                                Some(Icon::Settings),
+                                true,
+                                false,
+                                metrics,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _event, window, cx| {
+                                    this.close_home_menu(cx);
+                                    this.open_group_defaults_dialog(
+                                        defaults_group.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
                         .child(
                             components::menu_entry(
                                 ux.hosts_group_new_host_here,
@@ -3003,11 +3140,29 @@ impl ShelluneView {
                 (card, below(self.home_more_anchor.get()))
             }
             HomeMenu::Group(path, position) => {
+                let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
                 let new_host_group = path.clone();
                 let new_sub = path.clone();
+                let defaults_group = path.clone();
                 let rename = path.clone();
                 let delete = path;
                 let card = components::menu_card("hosts.group.menu", metrics)
+                    .child(
+                        components::menu_entry(
+                            minimal.group_defaults_action,
+                            "hosts.group.defaults.open",
+                            Some(Icon::Settings),
+                            true,
+                            false,
+                            metrics,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.close_home_menu(cx);
+                                this.open_group_defaults_dialog(defaults_group.clone(), window, cx);
+                            },
+                        )),
+                    )
                     .child(
                         components::menu_entry(
                             ux.hosts_group_new_host_here,
@@ -3240,7 +3395,7 @@ impl ShelluneView {
             ..target.clone()
         }
         .label();
-        components::entry_card(
+        components::spacious_grid_tile(
             if enter {
                 ControlState::Selected
             } else {
@@ -3372,10 +3527,11 @@ impl ShelluneView {
         if rows.is_empty() {
             return body.child(self.hosts_empty_list(cx));
         }
-        // Every record is a card of its own on the page.
+        // Every record is a borderless list row or spacious grid tile.
+        let columns = self.hosts_columns();
         #[allow(clippy::cast_precision_loss)]
-        let content = entry_line_height(self.host_row_height(), metrics)
-            * rows.len().div_ceil(self.hosts_columns()) as f32;
+        let content = entry_line_height_for(self.host_row_height(), columns, metrics)
+            * rows.len().div_ceil(columns) as f32;
         let panel = entry_list_frame(metrics)
             .flex_shrink()
             .when(!short, |panel| panel.min_h_0())
@@ -3724,6 +3880,7 @@ impl ShelluneView {
         let weak = cx.entity().downgrade();
         let row_height = self.host_row_height();
         let columns = self.hosts_columns();
+        let grid_mode = self.hosts_grid_mode();
         // How many lines one frame is asked to build is recorded, not asserted: the list
         // is the thing that decides which are visible, and this is what it decided.
         let drawn = self.hosts_rows_drawn.clone();
@@ -3736,7 +3893,7 @@ impl ShelluneView {
             "hosts.row"
         };
         let min_list_height = if self.viewport_height < metrics.scale(SHORT_HEIGHT) {
-            entry_line_height(row_height, metrics) * 2.0
+            entry_line_height_for(row_height, columns, metrics) * 2.0
         } else {
             px(0.0)
         };
@@ -3755,6 +3912,7 @@ impl ShelluneView {
                             row_height,
                             prefix,
                             search_query.as_ref(),
+                            grid_mode,
                             metrics,
                             ux,
                         )
@@ -3817,6 +3975,11 @@ impl ShelluneView {
                         continue;
                     };
                     let recent = recent_by_id.get(&host.id);
+                    let effective = shellune_core::resolve_effective_host(
+                        saved,
+                        &self.groups,
+                        shellune_core::GlobalHostDefaults::default(),
+                    );
                     rows.push(SnapshotRow {
                         protocol: ProtocolKind::Ssh,
                         id: host.id,
@@ -3828,7 +3991,8 @@ impl ShelluneView {
                             .map(|id| SharedString::from(id.to_owned())),
                         target: SharedString::from(self.saved_ssh_target(saved)),
                         found_by: phrase.as_deref().and_then(|phrase| {
-                            let shown = [saved.name(), saved.address(), saved.user()];
+                            let user = effective.user.as_deref().unwrap_or(saved.user());
+                            let shown = [saved.name(), saved.address(), user];
                             found_by(phrase, &shown, saved.group_text(), saved.tags())
                         }),
                         open: self.host_is_open(host.id),
@@ -3856,8 +4020,9 @@ impl ShelluneView {
                         enter: enter == Some(host.id),
                         selecting: !self.hosts.selected().is_empty(),
                         favorite: favorites.contains(&host.id),
-                        key_missing: saved
-                            .identity_file()
+                        key_missing: effective
+                            .identity_file
+                            .as_deref()
                             .filter(|path| self.key_presence.missing(path))
                             .map(|path| {
                                 let backup = copy::backup_for(self.workspace.locale());
@@ -3869,8 +4034,8 @@ impl ShelluneView {
                                     )),
                                 )
                             }),
-                        vault_missing: saved
-                            .managed_key_id()
+                        vault_missing: effective
+                            .managed_key_id
                             .filter(|id| self.security_vault_key_missing(*id))
                             .map(|_| {
                                 let security = copy::security_for(self.workspace.locale());
@@ -3880,8 +4045,8 @@ impl ShelluneView {
                                 )
                             })
                             .or_else(|| {
-                                saved
-                                    .credential_id()
+                                effective
+                                    .credential_id
                                     .filter(|id| self.security_vault_credential_missing(*id))
                                     .map(|_| {
                                         let security = copy::security_for(self.workspace.locale());
@@ -3895,7 +4060,9 @@ impl ShelluneView {
                                         )
                                     })
                             }),
-                        ask_on_connect: crate::app::hosts::host_credential_missing(saved),
+                        ask_on_connect: crate::app::hosts::host_credential_missing(
+                            &effective.apply_to(saved).unwrap_or_else(|_| saved.clone()),
+                        ),
                     });
                     hosts += 1;
                 }

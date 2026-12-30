@@ -19,10 +19,10 @@ impl ShelluneView {
             .gap(self.metrics().roomy(spacing::SNUG, spacing::BASE))
     }
 
-    /// The line between two groups of one page: a dialog is a card already, so its groups
-    /// are not. The dark dialog swallows the fainter line cards use.
+    /// Breathing whitespace between groups inside a host dialog (replaces per-section
+    /// horizontal divider rules, R4, R5).
     pub(super) fn host_rule(&self) -> Div {
-        components::card_divider().bg(theme::swatch(components::dialog_line()))
+        div().flex_none().h(self.metrics().space(spacing::NARROW))
     }
 
     pub(super) fn host_section(&self, label: &'static str) -> Div {
@@ -155,7 +155,7 @@ impl ShelluneView {
             .debug_selector(move || format!("{prefix}.editor.tabs"))
             .child(self.host_control_anchor("tabs", focus));
 
-        for (tab, selector, label, count) in tabs {
+        for (tab, selector, label, _count) in tabs {
             let selected = tab == active;
             bar = bar.child(
                 components::page_tab(label, selected, metrics)
@@ -169,16 +169,7 @@ impl ShelluneView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.focus(&this.host_editor_controls.tabs);
                         on_select(this, tab, cx);
-                    }))
-                    .when(count > 0, |item| {
-                        item.child(
-                            div()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::ACCENT))
-                                .debug_selector(move || format!("{selector}.count"))
-                                .child(SharedString::from(count.to_string())),
-                        )
-                    }),
+                    })),
             );
         }
         bar

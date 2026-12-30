@@ -958,6 +958,32 @@ impl ShelluneView {
         )
     }
 
+    /// Effective group defaults inherited by the host form's current group path, if any (R5).
+    fn inherited_group_defaults(&self, draft: &HostDraft) -> Option<shellune_core::EffectiveHost> {
+        let path = draft.parsed_group_path()?;
+        Some(shellune_core::resolve_group_defaults(
+            &path,
+            &self.groups,
+            shellune_core::GlobalHostDefaults {
+                connection: self.connection_defaults(),
+                security_profile: self.ssh_security_profile(),
+                auto_reconnect: self.auto_reconnect_config(),
+            },
+        ))
+    }
+
+    /// Formats a `FieldSource::Group` provenance string in the active window locale (R5).
+    fn inherited_group_label(&self, source: &shellune_core::FieldSource) -> Option<String> {
+        let shellune_core::FieldSource::Group(path) = source else {
+            return None;
+        };
+        let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+        Some(copy::fill(
+            minimal.inherited_from_group,
+            &[("group", &path.to_canonical())],
+        ))
+    }
+
     /// The ordered jump list and the ProxyCommand. Neither is executed from here.
     fn jump_section(
         &self,
@@ -968,6 +994,7 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
+        let inherited = self.inherited_group_defaults(draft);
         let mut column = div()
             .flex()
             .flex_col()
@@ -975,12 +1002,38 @@ impl ShelluneView {
             .debug_selector(|| "hosts.jump".to_owned())
             .child(components::form_label(strings.host_jump_title, metrics));
         if draft.jumps().is_empty() {
-            column = column.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(strings.host_jump_empty),
-            );
+            if let Some(eff) = inherited.as_ref()
+                && let Some(source) = eff
+                    .jumps_source
+                    .as_ref()
+                    .and_then(|src| self.inherited_group_label(src))
+                && !eff.jumps.is_empty()
+            {
+                let hop_names = eff
+                    .jumps
+                    .iter()
+                    .map(|id| {
+                        self.book
+                            .host(*id)
+                            .map_or_else(|| id.to_string(), |h| h.name().to_owned())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                column = column.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "hosts.jump.inherited".to_owned())
+                        .child(SharedString::from(format!("{hop_names} · {source}"))),
+                );
+            } else {
+                column = column.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(strings.host_jump_empty),
+                );
+            }
         }
         column = self.jump_rows(JumpTarget::Host, draft.jumps(), column, window, cx);
         column = column.child(self.jump_adder(JumpTarget::Host, window, cx));
@@ -1380,7 +1433,7 @@ impl ShelluneView {
             .and_then(|_| self.hosts.draft())
             .and_then(|draft| {
                 let saved = draft.editing().and_then(|id| self.book.host(id));
-                draft.first_problem(saved)
+                draft.first_problem_with_groups(saved, &self.groups)
             })
             .and_then(|(which, reason)| match which {
                 Ok(problem_field) if problem_field == field => Some(reason),
@@ -1394,6 +1447,45 @@ impl ShelluneView {
                     .debug_selector(move || format!("{}.problem", field.debug_selector()))
                     .child(SharedString::from(reason)),
             );
+        } else if let Some(draft) = self.hosts.draft()
+            && draft.text(field).trim().is_empty()
+            && let Some(eff) = self.inherited_group_defaults(draft)
+        {
+            let inherited_note = match field {
+                HostField::User => eff
+                    .user
+                    .as_deref()
+                    .zip(
+                        eff.user_source
+                            .as_ref()
+                            .and_then(|src| self.inherited_group_label(src)),
+                    )
+                    .map(|(value, src)| format!("{value} · {src}")),
+                HostField::IdentityFile => eff
+                    .identity_file
+                    .as_deref()
+                    .zip(
+                        eff.identity_file_source
+                            .as_ref()
+                            .and_then(|src| self.inherited_group_label(src)),
+                    )
+                    .map(|(value, src)| format!("{value} · {src}")),
+                HostField::ProxyCommand => eff
+                    .proxy_command
+                    .as_deref()
+                    .and(eff.proxy_source.as_ref())
+                    .and_then(|src| self.inherited_group_label(src)),
+                _ => None,
+            };
+            if let Some(note) = inherited_note {
+                cell = cell.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(move || format!("{}.inherited", field.debug_selector()))
+                        .child(SharedString::from(note)),
+                );
+            }
         }
         cell
     }
@@ -1450,6 +1542,20 @@ impl ShelluneView {
         } else {
             components::form_cell(1.0, components::FORM_FIELD_MIN_WIDTH, metrics)
         };
+        let inherited = self.inherited_group_defaults(draft);
+        let inherited_auth = inherited.as_ref().and_then(|eff| {
+            let kind = eff.auth?;
+            let src = eff
+                .auth_source
+                .as_ref()
+                .and_then(|source| self.inherited_group_label(source))?;
+            Some((kind, src))
+        });
+        let deploy_host_id = draft.editing();
+        let deploy_key_id = draft
+            .managed_key_id()
+            .or_else(|| inherited.as_ref().and_then(|eff| eff.managed_key_id));
+        let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
         column = column.child(
             div()
                 .flex()
@@ -1466,11 +1572,86 @@ impl ShelluneView {
                 )
                 .child(
                     div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "hosts.auth.hint".to_owned())
-                        .child(self.host_auth_hint(draft, MethodChoice::from_kind(auth))),
-                ),
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(metrics.space(spacing::TIGHT))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .debug_selector(|| "hosts.auth.hint".to_owned())
+                                .child(self.host_auth_hint(draft, MethodChoice::from_kind(auth))),
+                        )
+                        .when_some(deploy_host_id, |row, host_id| {
+                            row.child(
+                                components::icon_label_button(
+                                    Icon::Upload,
+                                    minimal.deploy_key_action,
+                                    Variant::Ghost,
+                                    metrics,
+                                )
+                                .h(metrics.compact_control_height())
+                                .id("hosts.auth.deploy_key")
+                                .debug_selector(|| "hosts.auth.deploy_key".to_owned())
+                                .on_click(cx.listener(
+                                    move |this, _event, _window, cx| {
+                                        this.open_deploy_key_modal(
+                                            deploy_key_id,
+                                            vec![host_id],
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        }),
+                )
+                .when_some(inherited_auth, |col, (kind, source)| {
+                    let inheriting = draft.inherits_auth();
+                    let method_name = MethodChoice::from_kind(kind).label(strings);
+                    let summary = if inheriting {
+                        format!("{method_name} · {source}")
+                    } else {
+                        source
+                    };
+                    let toggle_label = if inheriting {
+                        strings.host_edit
+                    } else {
+                        minimal.inherited_use_default
+                    };
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(metrics.space(spacing::TIGHT))
+                            .debug_selector(|| "hosts.auth.inherited".to_owned())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(SharedString::from(summary)),
+                            )
+                            .child(
+                                components::compact_button(toggle_label, Variant::Ghost, metrics)
+                                    .id("hosts.auth.inherit.toggle")
+                                    .debug_selector(|| "hosts.auth.inherit.toggle".to_owned())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(draft) = this.hosts.draft_mut()
+                                            && draft.set_inherit_auth(!inheriting)
+                                        {
+                                            this.mark_host_draft_dirty();
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                }),
         );
 
         // The vault's method names the key the host signs in with: a picker of
@@ -2558,7 +2739,7 @@ impl ShelluneView {
                 return;
             };
             let saved = draft.editing().and_then(|id| self.book.host(id)).cloned();
-            let edit = match draft.build(saved.as_ref()) {
+            let edit = match draft.build_with_groups(saved.as_ref(), &self.groups) {
                 Ok(edit) => edit,
                 Err(reason) => {
                     self.show_host_refusal(&draft, saved.as_ref(), reason, cx);
@@ -2669,7 +2850,7 @@ impl ShelluneView {
             .cloned()
             .collect();
         saved.push(target.clone());
-        let mut chain = ChainDraft::prepare(&saved, &target)
+        let mut chain = ChainDraft::prepare_with_groups(&saved, &target, &self.groups)
             .with_connection_defaults(self.connection_defaults())
             .with_security_profile(self.ssh_security_profile());
 
@@ -2707,45 +2888,46 @@ impl ShelluneView {
             } else {
                 None
             };
-            let auth =
-                match remote::stored_auth(&hop_host, secret.as_ref(), self.security.content()) {
-                    Some(auth) => auth,
-                    None => match hop_host.auth() {
-                        None => {
-                            let preferred = hop_host
-                                .identity_file()
-                                .map(str::trim)
-                                .filter(|p| !p.is_empty())
-                                .map(|p| vec![p.to_owned()])
-                                .unwrap_or_default();
-                            remote::automatic_auth_with(preferred, Vec::new(), None)
-                        }
-                        Some(kind) => {
-                            let reason = self.missing_ssh_test_auth_diagnostic(
-                                &hop_host,
-                                kind,
-                                secret.as_ref(),
-                            );
-                            let detail = if hop_id == target.id() {
-                                reason
-                            } else {
-                                copy::fill(
-                                    wb.host_test_auth_jump_hop,
-                                    &[("name", hop_host.name()), ("reason", reason.as_str())],
-                                )
-                            };
-                            state.outcome = HostTestOutcome::Failed;
-                            state.stages[0].status = HostTestStageStatus::Skipped;
-                            state.stages[1].status = HostTestStageStatus::Skipped;
-                            state.stages[2].status = HostTestStageStatus::Failed;
-                            state.stages[2].detail = Some(detail);
-                            state.summary = wb.host_test_failed.to_owned();
-                            self.host_test_state = Some(state);
-                            cx.notify();
-                            return;
-                        }
-                    },
-                };
+            let auth = match remote::stored_auth_with_groups(
+                &hop_host,
+                &self.groups,
+                secret.as_ref(),
+                self.security.content(),
+            ) {
+                Some(auth) => auth,
+                None => match hop_host.auth() {
+                    None => {
+                        let preferred = hop_host
+                            .identity_file()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(|p| vec![p.to_owned()])
+                            .unwrap_or_default();
+                        remote::automatic_auth_with(preferred, Vec::new(), None)
+                    }
+                    Some(kind) => {
+                        let reason =
+                            self.missing_ssh_test_auth_diagnostic(&hop_host, kind, secret.as_ref());
+                        let detail = if hop_id == target.id() {
+                            reason
+                        } else {
+                            copy::fill(
+                                wb.host_test_auth_jump_hop,
+                                &[("name", hop_host.name()), ("reason", reason.as_str())],
+                            )
+                        };
+                        state.outcome = HostTestOutcome::Failed;
+                        state.stages[0].status = HostTestStageStatus::Skipped;
+                        state.stages[1].status = HostTestStageStatus::Skipped;
+                        state.stages[2].status = HostTestStageStatus::Failed;
+                        state.stages[2].detail = Some(detail);
+                        state.summary = wb.host_test_failed.to_owned();
+                        self.host_test_state = Some(state);
+                        cx.notify();
+                        return;
+                    }
+                },
+            };
             let known = remote::known_host_key(&trust, &hop_host);
             let known_keys = remote::known_host_keys(&trust, &hop_host);
             let profile = hop_host.effective_security_profile(self.ssh_security_profile());
@@ -3445,7 +3627,7 @@ impl ShelluneView {
                 cx.notify();
                 return;
             };
-            let chain_draft = ChainDraft::prepare(&hops, &target_host)
+            let chain_draft = ChainDraft::prepare_with_groups(&hops, &target_host, &self.groups)
                 .with_connection_defaults(self.connection_defaults())
                 .with_security_profile(self.ssh_security_profile());
             match self.start_telnet_jump_chain_for_test(chain_draft, cx) {
@@ -3549,8 +3731,12 @@ impl ShelluneView {
                 return Err(strings.jump_missing.to_owned());
             };
             let secret = self.saved_secret(&host, cx)?;
-            let Some(auth) = remote::stored_auth(&host, secret.as_ref(), self.security.content())
-            else {
+            let Some(auth) = remote::stored_auth_with_groups(
+                &host,
+                &self.groups,
+                secret.as_ref(),
+                self.security.content(),
+            ) else {
                 return Err(strings.jump_needs_sign_in.replace("{name}", host.name()));
             };
             let known = remote::known_host_key(&trust, &host);
@@ -3954,13 +4140,27 @@ impl ShelluneView {
         let metrics = self.metrics();
         let zh = self.workspace.locale() == copy::Locale::Chinese;
         let global = self.auto_reconnect_config();
+        let inherited = self.inherited_group_defaults(draft);
+        let group_reconnect = inherited.as_ref().and_then(|eff| {
+            self.inherited_group_label(&eff.auto_reconnect_source)
+                .map(|src| (eff.auto_reconnect, src))
+        });
         let current = draft.auto_reconnect();
         let current_mode = match current {
             None => 0usize,
             Some(cfg) if cfg.enabled => 1,
             Some(_) => 2,
         };
-        let inherit_label = if zh {
+        let inherit_label = if let Some((cfg, ref src)) = group_reconnect {
+            let state = if cfg.enabled {
+                if zh { "开启" } else { "On" }
+            } else if zh {
+                "关闭"
+            } else {
+                "Off"
+            };
+            format!("{src} ({state})")
+        } else if zh {
             if global.enabled {
                 format!("跟随全局（开启，最多 {} 次）", global.max_attempts)
             } else {
@@ -4035,15 +4235,25 @@ impl ShelluneView {
         let metrics = self.metrics();
         let sec_strings = self.security_strings();
         let global = self.ssh_security_profile();
-        let global_label = match global {
+        let inherited = self.inherited_group_defaults(draft);
+        let group_profile = inherited.as_ref().and_then(|eff| {
+            self.inherited_group_label(&eff.security_profile_source)
+                .map(|src| (eff.security_profile, src))
+        });
+        let profile_label = |profile: shellune_core::SshSecurityProfile| match profile {
             shellune_core::SshSecurityProfile::Modern => sec_strings.ssh_profile_modern,
             shellune_core::SshSecurityProfile::StrictPostQuantum => {
                 sec_strings.ssh_profile_strict_pq
             }
             shellune_core::SshSecurityProfile::LegacyCompat => sec_strings.ssh_profile_legacy,
         };
-        let inherit_label =
-            copy::fill(sec_strings.ssh_profile_global, &[("profile", global_label)]);
+        let inherit_label = match group_profile {
+            Some((profile, ref src)) => format!("{src} ({})", profile_label(profile)),
+            None => copy::fill(
+                sec_strings.ssh_profile_global,
+                &[("profile", profile_label(global))],
+            ),
+        };
         let current = draft.security_profile();
         let choices: [(
             Option<shellune_core::SshSecurityProfile>,
@@ -4081,7 +4291,9 @@ impl ShelluneView {
                 }
             },
         );
-        let effective = current.unwrap_or(global);
+        let effective = current
+            .or_else(|| group_profile.map(|(profile, _)| profile))
+            .unwrap_or(global);
         let note = match effective {
             shellune_core::SshSecurityProfile::Modern => sec_strings.ssh_profile_modern_hint,
             shellune_core::SshSecurityProfile::StrictPostQuantum => {
@@ -4120,6 +4332,14 @@ impl ShelluneView {
         let connection = draft.connection();
         let choice = connection.choice();
         let defaults = self.connection_defaults();
+        let inherited_eff = self.inherited_group_defaults(draft);
+        let group_conn_source = inherited_eff
+            .as_ref()
+            .and_then(|eff| self.inherited_group_label(&eff.connection_source));
+        let eff_policy = inherited_eff
+            .as_ref()
+            .map(|eff| eff.connection_policy)
+            .unwrap_or_else(|| defaults.policy());
         let row = self.host_switch(
             HostSwitch::Keepalive,
             choice,
@@ -4128,23 +4348,36 @@ impl ShelluneView {
             cx,
             Self::set_host_connection_choice,
         );
+        let eff_interval_secs = eff_policy.keepalive_interval().map_or(0, |d| d.as_secs());
+        let eff_misses = eff_policy.keepalive_max();
+        let eff_timeout_secs = eff_policy.connect_timeout().as_secs();
         let inherited = copy::fill(
             ux.connection_summary,
             &[
-                ("interval", &defaults.keepalive_interval_secs().to_string()),
-                ("misses", &defaults.keepalive_max_misses().to_string()),
-                ("timeout", &defaults.connect_timeout_secs().to_string()),
+                ("interval", &eff_interval_secs.to_string()),
+                ("misses", &eff_misses.to_string()),
+                ("timeout", &eff_timeout_secs.to_string()),
             ],
         );
         let note = match choice {
             // With keepalive off everywhere there is no "probes every 0s" to promise;
             // the sentence names the timeout that still applies (R20).
-            ConnectionChoice::Inherit if defaults.keepalive_interval_secs() == 0 => copy::fill(
-                ux.host_connection_inherits_off,
-                &[("timeout", &defaults.connect_timeout_secs().to_string())],
-            ),
+            ConnectionChoice::Inherit if eff_interval_secs == 0 => {
+                let base = copy::fill(
+                    ux.host_connection_inherits_off,
+                    &[("timeout", &eff_timeout_secs.to_string())],
+                );
+                match group_conn_source {
+                    Some(src) => format!("{base} · {src}"),
+                    None => base,
+                }
+            }
             ConnectionChoice::Inherit => {
-                copy::fill(ux.host_connection_inherits, &[("summary", &inherited)])
+                let base = copy::fill(ux.host_connection_inherits, &[("summary", &inherited)]);
+                match group_conn_source {
+                    Some(src) => format!("{base} · {src}"),
+                    None => base,
+                }
             }
             ConnectionChoice::Off => ux.host_connection_off_note.to_owned(),
             ConnectionChoice::Override => ux.host_connection_override_note.to_owned(),

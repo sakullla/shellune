@@ -437,7 +437,7 @@ impl ShelluneView {
         let Some(target_host) = hosts.iter().find(|host| host.id() == target).cloned() else {
             return Err(strings.jump_missing.to_owned());
         };
-        let draft = ChainDraft::prepare(hosts, &target_host)
+        let draft = ChainDraft::prepare_with_groups(hosts, &target_host, &self.groups)
             .with_connection_defaults(self.connection_defaults())
             .with_security_profile(self.ssh_security_profile());
         if let Some(fault) = draft.fault() {
@@ -462,8 +462,12 @@ impl ShelluneView {
                 return Err(strings.jump_missing.to_owned());
             };
             let secret = self.saved_secret(&host, cx)?;
-            let Some(auth) = remote::stored_auth(&host, secret.as_ref(), self.security.content())
-            else {
+            let Some(auth) = remote::stored_auth_with_groups(
+                &host,
+                &self.groups,
+                secret.as_ref(),
+                self.security.content(),
+            ) else {
                 return Err(strings.jump_needs_sign_in.replace("{name}", host.name()));
             };
             let known = remote::known_host_key(&trust, &host);

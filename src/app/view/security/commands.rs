@@ -282,9 +282,16 @@ impl ShelluneView {
         )];
         match record {
             SecurityRecord::Key(id) => {
+                let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
                 items.push((
                     item("copy", strings.copy_public_key, Icon::Copy),
                     RowCommand::CopyPublicKey(id),
+                ));
+                items.push(start(
+                    "deploy",
+                    minimal.deploy_key_action,
+                    Icon::Upload,
+                    SecurityAction::DeployKey(id),
                 ));
                 items.push(start(
                     "edit",

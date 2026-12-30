@@ -229,16 +229,46 @@ async fn the_vault_is_filtered_and_its_rows_commanded_from_the_keyboard(cx: &mut
         bounds_of(cx, "security.credential.0"),
     );
     assert!(
-        key.top() == password.top() && key.right() < password.left(),
-        "records stand side by side as hosts do"
+        key.bottom() <= password.top() && (key.left() - password.left()).abs() <= px(1.0),
+        "vault renders a centered single-column minimalist list (R2): {key:?} vs {password:?}"
     );
-    press_key(cx, "right");
+    press_key(cx, "down");
     assert!(cx.debug_bounds("security.key.actions.0.hidden").is_some());
     assert!(
         cx.debug_bounds("security.credential.actions.0.shown")
             .is_some()
     );
     assert_eq!(bounds_of(cx, "security.credential.copy-password.0"), place);
+
+    // On 4K wide screens the Vault stays centered at 1120px, expanding to 1320px when
+    // the detail inspector is open (R2).
+    cx.simulate_resize(size(px(2560.0), px(1440.0)));
+    redraw(cx);
+    let list_header = bounds_of(cx, "page.header");
+    let list_cap = cx.update(|_, _| {
+        crate::app::theme::metrics().scale(crate::app::components::PAGE_LIST_MAX_WIDTH)
+    });
+    assert!(
+        list_header.size.width <= list_cap + px(1.5),
+        "vault list capped at 1120px on 4K: {list_header:?}"
+    );
+    click(cx, "security.key.0");
+    redraw(cx);
+    let split_header = bounds_of(cx, "page.header");
+    let split_cap = cx.update(|_, _| {
+        crate::app::theme::metrics().scale(crate::app::components::PAGE_VAULT_SPLIT_MAX_WIDTH)
+    });
+    assert!(
+        split_header.size.width > list_header.size.width
+            && split_header.size.width <= split_cap + px(1.5),
+        "vault split expands to 1320px on 4K: {split_header:?}"
+    );
+    click(cx, "security.detail.close");
+    cx.simulate_resize(size(px(1120.0), px(720.0)));
+    redraw(cx);
+    click(cx, "security.search");
+    press_key(cx, "tab");
+    press_key(cx, "down");
 
     // Tab walks them in order: username, password, edit, menu.
     press_key(cx, "tab");
@@ -406,6 +436,7 @@ async fn a_vault_rows_menu_does_everything_the_row_hides_and_keeps_its_keys(
         [
             "security.menu.open",
             "security.menu.copy",
+            "security.menu.deploy",
             "security.menu.edit",
             "security.menu.rotate",
             "security.menu.export",
@@ -424,6 +455,103 @@ async fn a_vault_rows_menu_does_everything_the_row_hides_and_keeps_its_keys(
     right_click(cx, "security.key.0");
     click(cx, "security.menu.open");
     assert!(cx.debug_bounds("security.detail.key").is_some());
+    assert!(
+        cx.debug_bounds("security.detail.action.4").is_some(),
+        "Vault key inspector exposes one-click Deploy public key action (R6)"
+    );
+
+    // R6: One-click SSH public key deployment modal — multi-host selection, idempotent
+    // Deployed / AlreadyPresent + Verified reporting, and one-click auth switch.
+    let key_id = cx.update(|_, app| view.read(app).security_keys_for_test()[0].0);
+    let h1 = stored_host("web-01", "10.0.1.1", 22, "ops", Some("Prod"));
+    let h2 = stored_host("web-02", "10.0.1.2", 22, "ops", Some("Prod"));
+    let (h1_id, h2_id) = (h1.id(), h2.id());
+    seed(&dir.store(), vec![h1, h2]);
+    let mut group_book = shellune_core::GroupBook::new();
+    let prod = shellune_core::GroupPath::parse("Prod").expect("group path");
+    group_book.insert(&prod).expect("insert group");
+    let mut g_defaults = shellune_core::GroupDefaults::new();
+    g_defaults.set_managed_key_id(Some(key_id));
+    group_book
+        .set_defaults(&prod, Some(g_defaults))
+        .expect("set group defaults");
+    shellune_storage::GroupStore::at(dir.path())
+        .save(&group_book)
+        .expect("save groups");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx);
+            view.set_deploy_key_test_runner(Arc::new(move |host_id, _key, _cancel| {
+                if host_id == h1_id {
+                    Ok((
+                        shellune_ssh::DeployKeyOutcome::Deployed {
+                            authorized_keys_path: "/home/ops/.ssh/authorized_keys".to_owned(),
+                            fingerprint: "SHA256:test".to_owned(),
+                            algorithm: "ssh-ed25519".to_owned(),
+                        },
+                        true,
+                    ))
+                } else {
+                    Ok((
+                        shellune_ssh::DeployKeyOutcome::AlreadyPresent {
+                            authorized_keys_path: "/home/ops/.ssh/authorized_keys".to_owned(),
+                            fingerprint: "SHA256:test".to_owned(),
+                            algorithm: "ssh-ed25519".to_owned(),
+                        },
+                        true,
+                    ))
+                }
+            }));
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("security.detail.groups").is_some(),
+        "Vault key inspector surfaces group-default references (R5)"
+    );
+    click(cx, "security.detail.action.4");
+    assert!(cx.debug_bounds("security.deploy.body").is_some());
+    click(cx, "security.deploy.toggle-all");
+    click(cx, "security.deploy.start");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("security.deploy.summary").is_some());
+    assert!(cx.debug_bounds("security.deploy.host.status.0").is_some());
+    assert!(cx.debug_bounds("security.deploy.host.status.1").is_some());
+    click(cx, "security.deploy.switch-auth");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("security.deploy.switched").is_some());
+    cx.update(|_, app| {
+        let current = view.read(app);
+        for id in [h1_id, h2_id] {
+            let host = current.book().host(id).expect("saved host");
+            assert_eq!(host.auth(), Some(shellune_core::AuthMethodKind::ManagedKey));
+            assert_eq!(host.managed_key_id(), Some(key_id));
+        }
+    });
+    click(cx, "security.deploy.close");
+    assert!(cx.debug_bounds("security.deploy.body").is_none());
+
+    // R5: Vault deletion review warns about group-default references too.
+    click(cx, "security.detail.action.3");
+    assert!(cx.debug_bounds("security.delete.groups").is_some());
+    click(cx, "security.dialog.cancel");
+    // Clean up test hosts, group defaults, and vault reference mirror before continuing.
+    seed(&dir.store(), vec![]);
+    shellune_storage::GroupStore::at(dir.path())
+        .save(&shellune_core::GroupBook::new())
+        .expect("reset groups");
+    let mut clean_vault = cx
+        .update(|_, app| view.read(app).security_content_clone_for_test())
+        .expect("open vault");
+    clean_vault.set_references(&[]);
+    save_vault(&dir, &secrets, &clean_vault);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx);
+            view.security_reread_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
 
     // An open menu keeps the keys from the page behind it.
     let security = |cx: &mut VisualTestContext| {

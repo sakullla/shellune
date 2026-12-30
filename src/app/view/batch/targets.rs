@@ -45,6 +45,11 @@ impl ShelluneView {
             .collect();
         let mut all = Vec::new();
         let mut refused = Vec::new();
+        let global = shellune_core::GlobalHostDefaults {
+            connection: defaults,
+            security_profile: self.ssh_security_profile(),
+            auto_reconnect: self.auto_reconnect_config(),
+        };
         for &id in list.ssh_ids_in_scope(SelectionScope::AllHosts) {
             let Some(host) = self.book.host(id) else {
                 refused.push((
@@ -53,7 +58,15 @@ impl ShelluneView {
                 ));
                 continue;
             };
-            match BatchTarget::snapshot(host, defaults) {
+            let effective = shellune_core::resolve_effective_host(host, &self.groups, global);
+            let resolved = match effective.apply_to(host) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    refused.push((host.name().to_owned(), error.to_string()));
+                    continue;
+                }
+            };
+            match BatchTarget::snapshot(&resolved, defaults) {
                 Ok(target) => all.push(target),
                 Err(error) => refused.push((host.name().to_owned(), error.to_string())),
             }

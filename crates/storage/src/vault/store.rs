@@ -394,6 +394,33 @@ impl VaultStore {
         kdf: KdfParams,
         secrets: &dyn SecretStore,
     ) -> Result<(), VaultStoreError> {
+        self.save_records_and_groups(
+            content,
+            records,
+            &shellune_core::GroupBook::new(),
+            sources,
+            kdf,
+            secrets,
+        )
+    }
+
+    /// Seals and writes `content` after verifying it against both `records` and
+    /// `groups` default references (R5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultStoreError::Invalid`] for content that `records` or `groups`
+    /// contradicts, [`VaultStoreError::EmptySecret`] for a blank passphrase, and any
+    /// storage, snapshot, or secret-store failure.
+    pub fn save_records_and_groups(
+        &self,
+        content: &VaultContent,
+        records: &[ConnectionRecord],
+        groups: &shellune_core::GroupBook,
+        sources: &[UnsealSource],
+        kdf: KdfParams,
+        secrets: &dyn SecretStore,
+    ) -> Result<(), VaultStoreError> {
         if sources.is_empty() {
             return Err(VaultStoreError::Invalid {
                 reason: "a vault must be sealed for at least one way to unseal it".to_owned(),
@@ -402,7 +429,7 @@ impl VaultStore {
         for source in sources {
             source.check_not_empty()?;
         }
-        content.validate_for_records(records)?;
+        content.validate_for_records_and_groups(records, groups)?;
 
         let _lock = crate::store::StorageLock::acquire(&self.root).map_err(|error| {
             VaultStoreError::Write {

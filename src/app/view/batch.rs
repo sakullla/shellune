@@ -377,10 +377,18 @@ impl ShelluneView {
                 .chain(target.jumps().iter().copied())
                 .any(|id| {
                     self.book.host(id).is_some_and(|host| {
-                        (host.remembers_secret() && host.credential_id().is_none())
+                        let effective = shellune_core::resolve_effective_host(
+                            host,
+                            &self.groups,
+                            shellune_core::GlobalHostDefaults::default(),
+                        );
+                        (host.remembers_secret() && effective.credential_id.is_none())
+                            || effective.managed_key_id.is_some()
+                            || effective.credential_id.is_some()
                             // A proxy password lives in the vault too (R5).
-                            || host
-                                .proxy()
+                            || effective
+                                .proxy
+                                .as_ref()
                                 .and_then(shellune_core::ProxyConfig::credential_id)
                                 .is_some()
                     })
@@ -406,6 +414,7 @@ impl ShelluneView {
         let trust = self.effective_trust();
         let (pending, legacy) = self.batch_remembered();
         let routes = crate::app::batch::StoredRoutes::new(&self.book, &trust, self.secrets.clone())
+            .with_groups(&self.groups)
             .with_vault(self.security.content().cloned())
             .with_remembered(pending, legacy)
             .with_security_profile(self.ssh_security_profile());

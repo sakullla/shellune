@@ -1751,7 +1751,7 @@ impl SyncService {
                 // written anywhere: a binding that cannot hold fails the whole
                 // vault (R8), and a half vault is never applied.
                 content
-                    .validate_for_records(&records)
+                    .validate_for_records_and_groups(&records, &final_state.groups)
                     .map_err(SyncError::Vault)?;
                 let cipher = self.seal_vault(&content, Some(&write.vault_id), source)?;
                 options = options.with_vault(cipher);
@@ -1868,9 +1868,10 @@ impl SyncService {
             }
         }
         store
-            .save_records(
+            .save_records_and_groups(
                 &local_content,
                 &connection_book(state),
+                &state.groups,
                 &[self.local_unseal_source(), unseal.clone()],
                 self.kdf,
                 &*self.secrets,
@@ -1913,7 +1914,7 @@ impl SyncService {
         let records = connection_book(plan.result());
         content.set_references(&HostReference::snapshot_records(&records));
         content
-            .validate_for_records(&records)
+            .validate_for_records_and_groups(&records, &plan.result().groups)
             .map_err(SyncError::Vault)?;
         let unseal = source.unseal_source();
         let applied = plan.apply_with_vault(

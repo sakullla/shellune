@@ -271,7 +271,8 @@ impl ShelluneView {
             .hosts()
             .iter()
             .filter(|host| host.managed_key_id() == Some(pending.previous_key))
-            .count();
+            .count()
+            + self.groups.groups_using_key(pending.previous_key).len();
         (remaining > 0).then(|| {
             copy::fill(
                 strings.rotate_remaining,
@@ -328,16 +329,47 @@ impl ShelluneView {
         let pending = self.security.pending_rotation.as_ref();
         let problem = pending.and_then(|p| self.retirement_problem(p));
         let blocked = self.security.busy() || problem.is_some();
+        let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+        let rotated_key_id = pending.map(|p| p.new_key).or_else(|| {
+            self.security.content().and_then(|vault| {
+                vault
+                    .keys()
+                    .find(|k| k.meta().is_live() && k.meta().public_key() == public_key)
+                    .map(|k| k.meta().id())
+            })
+        });
         let copy = public_key.to_owned();
         let gap = metrics.space(spacing::TIGHT);
-        let mut actions = div().flex().items_center().flex_wrap().gap(gap).child(
-            components::compact_button(strings.copy_public_key, Variant::Ghost, metrics)
-                .id("security.rotation.copy")
-                .debug_selector(|| "security.rotation.copy".to_owned())
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.copy_text_with_feedback(copy.clone(), "security.rotation.copy", cx)
-                })),
-        );
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(gap)
+            .when_some(rotated_key_id, |row, key_id| {
+                row.child(
+                    components::compact_button(minimal.deploy_key_action, Variant::Ghost, metrics)
+                        .id("security.rotation.deploy")
+                        .debug_selector(|| "security.rotation.deploy".to_owned())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let preselected: Vec<HostId> = view
+                                .book
+                                .hosts()
+                                .iter()
+                                .filter(|h| h.managed_key_id() == Some(key_id))
+                                .map(HostConfig::id)
+                                .collect();
+                            view.open_deploy_key_modal(Some(key_id), preselected, cx);
+                        })),
+                )
+            })
+            .child(
+                components::compact_button(strings.copy_public_key, Variant::Ghost, metrics)
+                    .id("security.rotation.copy")
+                    .debug_selector(|| "security.rotation.copy".to_owned())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.copy_text_with_feedback(copy.clone(), "security.rotation.copy", cx)
+                    })),
+            );
         if pending.is_some() {
             let state = if blocked {
                 ControlState::Disabled

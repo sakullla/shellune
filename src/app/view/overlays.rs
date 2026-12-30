@@ -2017,6 +2017,17 @@ impl ShelluneView {
                 );
         }
         if is_ssh {
+            let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+            let host_key_id = self.book.host(id).and_then(|h| {
+                h.managed_key_id().or_else(|| {
+                    shellune_core::resolve_effective_host(
+                        h,
+                        &self.groups,
+                        shellune_core::GlobalHostDefaults::default(),
+                    )
+                    .managed_key_id
+                })
+            });
             menu = menu
                 .child(
                     item(
@@ -2040,6 +2051,18 @@ impl ShelluneView {
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.close_host_menu(window, cx);
                         this.open_saved_forwards(id, cx);
+                    })),
+                )
+                .child(
+                    item(
+                        minimal.deploy_key_action,
+                        "host.menu.deploy_key",
+                        Icon::Upload,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.close_host_menu(window, cx);
+                        this.open_deploy_key_modal(host_key_id, vec![id], cx);
                     })),
                 );
         }

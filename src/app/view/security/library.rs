@@ -3,7 +3,7 @@ use super::catalog::{Entry, Matches, Visible};
 use super::commands::Tool;
 use super::*;
 use crate::app::icons;
-use crate::app::view::home::{entry_columns, entry_line, entry_list_frame, entry_menu_position};
+use crate::app::view::home::{entry_line, entry_list_frame, entry_menu_position};
 use crate::app::view::shell::{PickerItem, PickerKind};
 use gpui::{Pixels, Point, ScrollStrategy};
 
@@ -24,14 +24,9 @@ impl ShelluneView {
             .max(metrics.scale(crate::app::view::HOST_AVATAR_SIZE) + metrics.space(spacing::NARROW))
     }
 
-    /// How many records stand side by side: as many hosts as would, and one beside the card
-    /// of an open record.
-    pub(super) fn vault_columns(&self, cx: &gpui::App) -> usize {
-        if self.vault_detail_drawn(cx) {
-            1
-        } else {
-            entry_columns(self.home_records_width(), self.metrics())
-        }
+    /// The Vault always presents a clean centered single-column minimalist list (R2).
+    pub(super) fn vault_columns(&self, _cx: &gpui::App) -> usize {
+        1
     }
 
     /// Where the keyboard opens the menu of the record at `place`.
@@ -313,10 +308,14 @@ impl ShelluneView {
             .filter(|detail| matches.rows.iter().any(|row| row.record == *detail))
     }
 
-    /// The width of the card of the open record.
+    /// The width of the card of the open record inside the centered Vault split column (R2).
     fn vault_detail_width(&self) -> Pixels {
         let metrics = self.metrics();
-        let page = self.home_records_width();
+        let left_width = self.workbench_left_inline_width();
+        let page = ((self.viewport_width - left_width)
+            .min(metrics.scale(components::PAGE_VAULT_SPLIT_MAX_WIDTH))
+            - metrics.space(components::PAGE_MARGIN * 2.0))
+        .max(px(0.0));
         (page * VAULT_DETAIL_SHARE)
             .max(metrics.scale(VAULT_DETAIL_WIDTH))
             .min(metrics.scale(VAULT_DETAIL_MAX_WIDTH))
@@ -446,13 +445,17 @@ impl ShelluneView {
         let selected = self.security.detail == Some(record);
         let cursor = self.security.cursor == Some(record);
         let query = &self.security.query;
-        let (kind, icon, tone) = if entry.is_key() {
-            ("key", Icon::Key, Tone::Accent)
+        let (kind, icon) = if entry.is_key() {
+            ("key", Icon::Key)
         } else {
-            ("credential", Icon::Lock, Tone::Neutral)
+            ("credential", Icon::Lock)
         };
         let number = row.number;
-        let highlight = if entry.attention { Tone::Warning } else { tone };
+        let highlight = if entry.attention {
+            Tone::Warning
+        } else {
+            Tone::Neutral
+        };
         let usage = match (&row.example, row.hosts) {
             (Some(name), n) if n > 1 => format!("{name}  +{}", n - 1),
             (Some(name), _) => name.clone(),
@@ -527,15 +530,11 @@ impl ShelluneView {
         } else {
             ControlState::Resting
         };
-        // The open record is told from the cursor's by its tint.
-        let frame = if selected && !cursor {
-            components::entry_card(ControlState::Hovered, metrics)
-        } else {
-            components::entry_card(state, metrics)
-        };
+        // Minimalist borderless list row; the open record is softly tinted (R2).
+        let frame = components::minimal_list_row(state, metrics);
         frame
             .when(selected, |row| {
-                row.bg(theme::swatch_over(palette::ACCENT_TINT, palette::CARD))
+                row.bg(theme::swatch_over(palette::ACCENT_TINT, palette::PAGE))
             })
             .group(components::ROW_GROUP)
             .w_full()

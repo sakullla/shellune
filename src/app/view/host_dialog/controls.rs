@@ -228,7 +228,7 @@ impl ShelluneView {
         reason: String,
         cx: &mut Context<Self>,
     ) {
-        let problem = draft.first_problem(saved);
+        let problem = draft.first_problem_with_groups(saved, &self.groups);
         let located = problem.as_ref().map(|(which, _)| *which);
         let reason = problem.map_or(reason, |(_, text)| text);
         self.clear_all_host_field_invalids(cx);

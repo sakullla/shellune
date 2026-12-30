@@ -50,6 +50,7 @@ pub(crate) struct DeleteImpact {
     record: SecurityRecord,
     identity: Identity,
     affected: Arc<[Affected]>,
+    affected_groups: Arc<[shellune_core::GroupPath]>,
 }
 
 impl ShelluneView {
@@ -58,9 +59,15 @@ impl ShelluneView {
             return None;
         }
         let identity = Identity::read(self.security.content.as_ref()?, record)?;
-        let records = match record {
-            SecurityRecord::Key(id) => self.referencing_records(Some(id), None),
-            SecurityRecord::Credential(id) => self.referencing_records(None, Some(id)),
+        let (records, groups) = match record {
+            SecurityRecord::Key(id) => (
+                self.referencing_records(Some(id), None),
+                self.referencing_groups(Some(id), None),
+            ),
+            SecurityRecord::Credential(id) => (
+                self.referencing_records(None, Some(id)),
+                self.referencing_groups(None, Some(id)),
+            ),
         };
         let affected = records
             .iter()
@@ -75,6 +82,7 @@ impl ShelluneView {
             record,
             identity,
             affected,
+            affected_groups: groups.into(),
         })
     }
 
@@ -175,7 +183,8 @@ impl ShelluneView {
                     }),
             );
         let n = impact.affected.len();
-        let warning = if n == 0 {
+        let g = impact.affected_groups.len();
+        let warning = if n == 0 && g == 0 {
             strings.delete_none_affected
         } else if impact.affected.iter().any(|item| item.usage.indirect()) {
             strings.delete_indirect
@@ -188,6 +197,37 @@ impl ShelluneView {
                 .text_color(theme::swatch(palette::TEXT_PRIMARY))
                 .child(warning),
         );
+        if g > 0 {
+            let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+            let headline = copy::fill(minimal.vault_used_by_groups, &[("count", &g.to_string())]);
+            let names = impact
+                .affected_groups
+                .iter()
+                .map(shellune_core::GroupPath::to_canonical)
+                .collect::<Vec<_>>()
+                .join(", ");
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .debug_selector(|| "security.delete.groups".to_owned())
+                    .child(
+                        div()
+                            .text_size(metrics.label_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(headline),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .whitespace_normal()
+                            .child(names),
+                    ),
+            );
+        }
         if n > 0 {
             let affected = impact.affected.clone();
             let row_height = metrics.scale(CONNECTION_HEIGHT);

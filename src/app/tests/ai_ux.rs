@@ -415,7 +415,7 @@ fn chat_and_notes_start_at_the_page_title_and_put_the_rest_in_menus(cx: &mut Tes
         let wide = window.width > px(1000.);
         click(cx, "nav.hosts");
         redraw(cx);
-        let sheet = bounds_of(cx, "home.card").origin;
+        let sheet = bounds_of(cx, "page.header").origin;
         let place = bounds_of(cx, "header.title").origin - sheet;
         let hosts_top = bounds_of(cx, "header.title").top();
 

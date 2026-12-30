@@ -372,22 +372,61 @@ fn columns(cx: &mut VisualTestContext, label: &str) -> usize {
 async fn hosts_fill_the_page_in_columns_the_arrows_walk_and_only_visible_lines_are_built(
     cx: &mut TestAppContext,
 ) {
-    let (view, cx) = listed(cx, "home-columns", 5000);
-    for (window, wanted) in [
-        ((720.0, 480.0), 1),
-        ((1120.0, 720.0), 2),
-        ((1536.0, 864.0), 3),
-        ((2560.0, 1440.0), 4),
+    let dir = TempDir::new("home-columns");
+    seed_many(&dir.store(), 5000);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    cx.update(|_, app| {
+        app.bind_keys(key_bindings(Platform::current()));
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&shellune_storage::Preferences::default(), cx);
+        });
+    });
+    redraw(cx);
+
+    // Default mode is the centered minimalist 1-column list at every viewport width (R2).
+    for window in [
+        (720.0, 480.0),
+        (1120.0, 720.0),
+        (1536.0, 864.0),
+        (2560.0, 1440.0),
     ] {
         cx.simulate_resize(size(px(window.0), px(window.1)));
         redraw(cx);
-        assert_eq!(columns(cx, &format!("{window:?}")), wanted, "{window:?}");
+        assert_eq!(columns(cx, &format!("list {window:?}")), 1, "{window:?}");
     }
-    // Twenty lines fill the tallest of these windows.
+    let wide_row = bounds_of(cx, "hosts.row.0");
+    assert!(
+        wide_row.size.width <= px(crate::app::components::PAGE_LIST_MAX_WIDTH + 1.0),
+        "default list stays capped to centered reading width on 4K: {wide_row:?}"
+    );
+    // Only visible lines of 5000 hosts are built.
     let drawn = cx.update(|_, app| view.read(app).hosts_rows_drawn_for_test());
-    assert!((5..=30).contains(&drawn), "{drawn} lines of 5000 hosts");
+    assert!((5..=35).contains(&drawn), "{drawn} lines of 5000 hosts");
 
-    cx.simulate_resize(size(px(1536.0), px(864.0)));
+    // Switching to optional spacious 2–3 column grid via the Home "…" menu persists locally (R2).
+    click(cx, "hosts.more");
+    click(cx, "hosts.more.view.grid");
+    assert!(cx.update(|_, app| view.read(app).hosts_grid_mode()));
+    let saved_prefs = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert_eq!(saved_prefs.hosts_view_mode(), "grid");
+
+    for (window, wanted) in [
+        ((720.0, 480.0), 1),
+        ((1280.0, 720.0), 2),
+        ((1920.0, 1080.0), 3),
+        ((2560.0, 1440.0), 3),
+    ] {
+        cx.simulate_resize(size(px(window.0), px(window.1)));
+        redraw(cx);
+        assert_eq!(
+            columns(cx, &format!("grid {window:?}")),
+            wanted,
+            "{window:?}"
+        );
+    }
+
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    redraw(cx);
     let ids: Vec<HostId> = cx.update(|_, app| {
         let rows = view.read(app).connectable_host_rows();
         rows.into_iter().map(|(_, id)| id).collect()
@@ -470,6 +509,18 @@ async fn hosts_fill_the_page_in_columns_the_arrows_walk_and_only_visible_lines_a
     assert_eq!(place(cx), None, "the address is what Enter means again");
     assert!(!dialled(&view, cx));
 
+    // Switch back to default List view and verify persistence.
+    cx.update(|_, app| view.update(app, |view, cx| view.search_hosts("", cx)));
+    click(cx, "hosts.more");
+    click(cx, "hosts.more.view.list");
+    assert!(!cx.update(|_, app| view.read(app).hosts_grid_mode()));
+    assert_eq!(
+        shellune_storage::PreferencesStore::at(dir.path())
+            .load()
+            .hosts_view_mode(),
+        "list"
+    );
+
     // From the search the arrows reach every host of a single line: Left and Right are the
     // caret's there.
     cx.update(|_, app| view.update(app, |view, cx| view.search_hosts("node-000", cx)));
@@ -487,6 +538,7 @@ async fn hosts_fill_the_page_in_columns_the_arrows_walk_and_only_visible_lines_a
         press_key(cx, "down");
     }
     assert_eq!(cursor(cx), found.last().copied());
+    std::mem::forget(dir);
 }
 
 /// A preferences file that asks for the removed card view opens as the list with every
@@ -540,7 +592,10 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
     hover(cx, "header.title");
     assert!(cx.debug_bounds("hosts.layout").is_none());
     let (first, second) = (bounds_of(cx, "hosts.row.0"), bounds_of(cx, "hosts.row.1"));
-    assert_eq!(first.top(), second.top(), "hosts stand side by side");
+    assert!(
+        first.bottom() <= second.top() && (first.left() - second.left()).abs() <= px(1.0),
+        "default mode renders a vertical minimalist list: {first:?} vs {second:?}"
+    );
     assert!(cx.debug_bounds("hosts.actions.0.hidden").is_some());
     assert!(cx.debug_bounds("header.count").is_none(), "nothing narrows");
     // Under the pointer the commands lie over the end of the text, which stays in place.
@@ -555,6 +610,114 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
     click(cx, "hosts.view.vault");
     assert_eq!(bounds_of(cx, "header.title").origin, title);
     click(cx, "hosts.view.all");
+
+    // R5: Group default configuration modal, persistence (v2), and host dialog inheritance.
+    let prod = shellune_core::GroupPath::parse("Prod").expect("group path");
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.open_group_defaults_dialog(prod.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("group.defaults.body").is_some());
+    click(cx, "group.defaults.user");
+    cx.simulate_input("ops");
+    scroll_wholly_into_view(
+        cx,
+        "group.defaults.dialog.body",
+        "group.defaults.profile.strict_pq",
+    );
+    click(cx, "group.defaults.profile.strict_pq");
+    scroll_wholly_into_view(
+        cx,
+        "group.defaults.dialog.body",
+        "group.defaults.reconnect.enabled",
+    );
+    click(cx, "group.defaults.reconnect.enabled");
+    click(cx, "group.defaults.save");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("group.defaults.body").is_none());
+    let reloaded_groups = shellune_storage::GroupStore::at(dir.path())
+        .load()
+        .expect("saved group defaults");
+    assert_eq!(reloaded_groups.effective_version(), 2);
+    assert_eq!(
+        reloaded_groups
+            .defaults_for(&prod)
+            .and_then(shellune_core::GroupDefaults::user),
+        Some("ops")
+    );
+    // Opening a new host inside `Prod` shows the inherited user note and saves without
+    // requiring a redundant host-level username; per-tab numeric badges are gone.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.open_create_host_in_group(Some(prod.clone()), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("hosts.field.user.inherited").is_some(),
+        "blank user field shows inherited group provenance"
+    );
+    click(cx, "hosts.editor.advanced");
+    assert!(
+        cx.debug_bounds("hosts.editor.tab.general.count").is_none(),
+        "numeric tab badges are removed"
+    );
+    click(cx, "hosts.field.address");
+    cx.simulate_input("db-inherit.internal");
+    click(cx, "hosts.save");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("hosts.editor.body").is_none(),
+        "host inheriting group default user saves cleanly"
+    );
+    let saved_inherited = cx.update(|_, app| {
+        view.read(app)
+            .book()
+            .hosts()
+            .iter()
+            .find(|h| h.address() == "db-inherit.internal")
+            .cloned()
+    });
+    let saved_inherited = saved_inherited.expect("inherited host saved");
+    let effective = shellune_core::resolve_effective_host(
+        &saved_inherited,
+        &reloaded_groups,
+        shellune_core::GlobalHostDefaults::default(),
+    );
+    assert_eq!(effective.user.as_deref(), Some("ops"));
+    assert_eq!(
+        effective.security_profile,
+        shellune_core::SshSecurityProfile::StrictPostQuantum
+    );
+    assert!(effective.auto_reconnect.enabled);
+    // Clear group defaults back to version 1 and remove the temporary test host so
+    // subsequent row-count assertions stay exact.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.open_group_defaults_dialog(prod.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "group.defaults.clear");
+    cx.run_until_parked();
+    assert_eq!(
+        shellune_storage::GroupStore::at(dir.path())
+            .load()
+            .expect("cleared groups")
+            .effective_version(),
+        1
+    );
+    let mut book = dir.store().load().expect("reload hosts");
+    book.remove(saved_inherited.id()).expect("remove temp host");
+    dir.store().save(&book).expect("save hosts");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx);
+        });
+    });
+    cx.run_until_parked();
 
     // The group or tag that matched is said, in a narrow window too; a name or an address
     // that matched says itself.

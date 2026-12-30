@@ -220,6 +220,7 @@ fn apply_into_vault(
     };
     let previous = content.clone();
     let records = preview.plan.result().hosts.records();
+    let groups = &preview.plan.result().groups;
     let providers = preview.plan.result().ai_providers.providers();
     let sources = super::security::vault_unseal_sources_with_local(&store, secrets, local_secret);
     let mut commit = |written: &VaultContent| {
@@ -229,7 +230,14 @@ fn apply_into_vault(
         written.prune_host_secrets(&records);
         written.prune_ai_secrets(providers);
         store
-            .save_records(&written, &mirror, &sources, KdfParams::default(), secrets)
+            .save_records_and_groups(
+                &written,
+                &mirror,
+                groups,
+                &sources,
+                KdfParams::default(),
+                secrets,
+            )
             .map_err(|error| error.to_string())
     };
     match preview
@@ -262,6 +270,7 @@ fn restore_into_vault(
 ) -> (Result<ApplyOutcome, PortableError>, BackupVaultOutcome) {
     let store = VaultStore::at(root);
     let records = preview.plan.result().hosts.records();
+    let groups = &preview.plan.result().groups;
     let providers = preview.plan.result().ai_providers.providers();
     let local_source = match local_secret {
         Some(secret) => UnsealSource::LocalSecret(secret.clone()),
@@ -301,7 +310,14 @@ fn restore_into_vault(
             written.prune_ai_secrets(providers);
             saved = Some(
                 store
-                    .save_records(&written, &records, &sources, backup_kdf(), secrets)
+                    .save_records_and_groups(
+                        &written,
+                        &records,
+                        groups,
+                        &sources,
+                        backup_kdf(),
+                        secrets,
+                    )
                     .map_err(|error| error.to_string()),
             );
             // The files stay applied whatever the vault did; the outcome
@@ -1494,7 +1510,9 @@ impl ShelluneView {
                 let records = preview.plan.result().hosts.records();
                 let mut content = vault.content.clone();
                 content.set_references(&HostReference::snapshot_records(&records));
-                if let Err(error) = content.validate_for_records(&records) {
+                if let Err(error) =
+                    content.validate_for_records_and_groups(&records, &preview.plan.result().groups)
+                {
                     return (
                         preview,
                         Err(PortableError::Corrupt {

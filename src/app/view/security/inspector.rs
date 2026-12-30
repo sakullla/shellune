@@ -153,12 +153,18 @@ impl ShelluneView {
                         cx,
                     ))
                     .debug_selector(|| "security.detail.key".to_owned());
+                let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
                 let actions = self.security_actions_row(
                     &[
                         (SecurityAction::EditKey(id), strings.edit, None),
                         (SecurityAction::RotateKey(id), strings.rotate, disabled),
                         (SecurityAction::ExportKey(id), strings.export_short, None),
                         (SecurityAction::DeleteKey(id), strings.delete, None),
+                        (
+                            SecurityAction::DeployKey(id),
+                            minimal.deploy_key_action,
+                            None,
+                        ),
                     ],
                     busy,
                     cx,
@@ -482,6 +488,10 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.security_strings();
         let busy = self.security.busy() || self.security.dialog.is_some();
+        let groups = match record {
+            SecurityRecord::Key(id) => self.referencing_groups(Some(id), None),
+            SecurityRecord::Credential(id) => self.referencing_groups(None, Some(id)),
+        };
         let mut column = div()
             .flex()
             .flex_col()
@@ -499,13 +509,49 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .child(format!("{}  {}", strings.referenced_by, hosts.len())),
             );
-        if hosts.is_empty() {
-            return column.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(strings.not_referenced),
+        if !groups.is_empty() {
+            let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+            let headline = copy::fill(
+                minimal.vault_used_by_groups,
+                &[("count", &groups.len().to_string())],
             );
+            let names = groups
+                .iter()
+                .map(shellune_core::GroupPath::to_canonical)
+                .collect::<Vec<_>>()
+                .join(", ");
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .debug_selector(|| "security.detail.groups".to_owned())
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(headline),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .whitespace_normal()
+                            .child(names),
+                    ),
+            );
+        }
+        if hosts.is_empty() {
+            if groups.is_empty() {
+                return column.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(strings.not_referenced),
+                );
+            }
+            return column;
         }
         for (i, host) in hosts.iter().enumerate() {
             let id = host.id();

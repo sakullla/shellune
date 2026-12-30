@@ -1464,8 +1464,17 @@ pub struct ShelluneView {
     compiled_global_highlights: std::sync::Arc<shellune_terminal::CompiledCustomRules>,
     /// Active custom keyword highlight rules manager modal (R5).
     custom_highlights_modal: Option<CustomHighlightsModal>,
+    /// Active per-group default configuration modal (R5).
+    group_defaults_modal: Option<home::GroupDefaultsModal>,
+    /// Active one-click SSH public key deployment (`ssh-copy-id`) modal (R6).
+    deploy_key_modal: Option<security::DeployKeyModal>,
+    /// Optional scripted runner for headless UI tests of public key deployment (R6).
+    #[cfg(test)]
+    deploy_key_test_runner: Option<security::DeployTestRunner>,
     /// Persisted interface density mode (`auto` | `compact` | `regular` | `comfortable`, R1).
     ui_density_pref: Option<String>,
+    /// Persisted Home list view mode (`list` default | `grid` spacious 2–3 columns, R2).
+    hosts_view_mode_pref: Option<String>,
     /// Persisted unified left workbench sidebar mode (`expanded` | `rail` | `hidden`, R2).
     workbench_left_mode_pref: Option<String>,
     /// Persisted terminal viewport inner padding preset (`compact` | `regular` | `relaxed`, R4).
@@ -4793,7 +4802,12 @@ impl ShelluneView {
                 shellune_terminal::CompiledCustomRules::empty(),
             ),
             custom_highlights_modal: None,
+            group_defaults_modal: None,
+            deploy_key_modal: None,
+            #[cfg(test)]
+            deploy_key_test_runner: None,
             ui_density_pref: None,
+            hosts_view_mode_pref: None,
             workbench_left_mode_pref: None,
             terminal_padding_pref: None,
             bottom_drawer_open_pref: None,
@@ -5451,6 +5465,7 @@ impl ShelluneView {
             .filter(|width| width.is_finite() && *width >= FILES_PANEL_WIDTH);
         self.files_layout_override = saved.files_dual_pane;
         self.ui_density_pref.clone_from(&saved.ui_density);
+        self.hosts_view_mode_pref.clone_from(&saved.hosts_view_mode);
         let density = saved
             .ui_density
             .as_deref()
@@ -5683,11 +5698,7 @@ impl ShelluneView {
             && *ui_theme_preset == self.ui_theme_preset_pref
             && language.as_deref() == Some(expected_language)
             && *text_size == Some(zoom_percent(self.workspace.zoom()))
-            && *hosts_view_mode
-                == self
-                    .saved_preferences
-                    .as_ref()
-                    .and_then(|saved| saved.hosts_view_mode.clone())
+            && *hosts_view_mode == self.hosts_view_mode_pref
             && *ui_density == self.ui_density_pref
             && motion.as_deref() == Some(expected_motion)
             && *sidebar_collapsed == self.home_sidebar_fold
@@ -5776,10 +5787,7 @@ impl ShelluneView {
                 .to_owned(),
             ),
             text_size: Some(zoom_percent(self.workspace.zoom())),
-            hosts_view_mode: self
-                .saved_preferences
-                .as_ref()
-                .and_then(|saved| saved.hosts_view_mode.clone()),
+            hosts_view_mode: self.hosts_view_mode_pref.clone(),
             ui_density: self.ui_density_pref.clone(),
             motion: Some(
                 if self.workspace.motion().allows_animation() {
@@ -6672,6 +6680,8 @@ impl ShelluneView {
             || self.snippet_fill_open()
             || self.command_history_modal_blocking()
             || self.custom_highlights_modal.is_some()
+            || self.group_defaults_modal.is_some()
+            || self.deploy_key_modal.is_some()
             || self.batch.template_browser.is_some()
             || self.custom_shell_open
             || self.tab_rename.is_some()
@@ -11611,10 +11621,14 @@ impl ShelluneView {
     ) -> Option<shellune_core::AutoReconnectConfig> {
         let global = self.auto_reconnect_config();
         let effective = match self.workspace.session(id)?.kind() {
-            SessionKind::Remote { host } => self
-                .book
-                .host(*host)
-                .map_or(global, |saved| saved.effective_auto_reconnect(global)),
+            SessionKind::Remote { host } => self.book.host(*host).map_or(global, |saved| {
+                let defaults = shellune_core::GlobalHostDefaults {
+                    connection: self.connection_defaults(),
+                    security_profile: self.ssh_security_profile(),
+                    auto_reconnect: global,
+                };
+                shellune_core::resolve_effective_host(saved, &self.groups, defaults).auto_reconnect
+            }),
             // A Telnet record carries the same override an SSH host does (R6).
             SessionKind::Telnet { host } => match self.book.connection(*host) {
                 Some(ConnectionRecord::Telnet(saved)) => saved.effective_auto_reconnect(global),
@@ -11920,8 +11934,12 @@ impl ShelluneView {
                 self.drop_pane_with(id, FilesEndMode::Restarting, cx);
                 self.reconnect = Some(id);
                 self.form_session = Some(id);
-                self.chain = Some(ChainDraft::prepare(self.book.hosts(), &host));
-                self.remote = Some(RemotePanel::new(&host));
+                self.chain = Some(ChainDraft::prepare_with_groups(
+                    self.book.hosts(),
+                    &host,
+                    &self.groups,
+                ));
+                self.remote = Some(RemotePanel::new_with_groups(&host, &self.groups));
                 self.showing_connection_form = true;
                 self.sync_remote_fields(cx);
                 // A host that remembers how to sign in reconnects in one click too.
@@ -12845,6 +12863,11 @@ impl ShelluneView {
     /// Opens the form filled with a saved host.
     fn open_edit_host(&mut self, host: &HostConfig, cx: &mut Context<Self>) {
         self.hosts.open_edit(host);
+        if HostDraft::edit_with_groups(host, &self.groups).inherits_auth()
+            && let Some(draft) = self.hosts.draft_mut()
+        {
+            draft.set_inherit_auth(true);
+        }
         self.open_host_fields(cx);
     }
 
@@ -13679,7 +13702,7 @@ impl ShelluneView {
                 ));
         let now_valid = self.hosts.draft().is_some_and(|draft| {
             let saved = draft.editing().and_then(|id| self.book.host(id));
-            draft.build(saved).is_ok()
+            draft.build_with_groups(saved, &self.groups).is_ok()
         });
         if matches_last || now_valid {
             self.clear_all_host_field_invalids(cx);
@@ -13695,7 +13718,9 @@ impl ShelluneView {
         }
         let resolved = self.hosts.draft().is_some_and(|draft| {
             let saved = draft.editing().and_then(|id| self.book.host(id));
-            let current = draft.first_problem(saved).map(|(which, _)| which);
+            let current = draft
+                .first_problem_with_groups(saved, &self.groups)
+                .map(|(which, _)| which);
             current.is_none()
                 || (self.last_invalid_host_field.is_some()
                     && current != self.last_invalid_host_field)
@@ -13913,7 +13938,7 @@ impl ShelluneView {
         }
         let draft = self.hosts.draft().cloned()?;
         let saved = draft.editing().and_then(|id| self.book.host(id)).cloned();
-        let edit = match draft.build(saved.as_ref()) {
+        let edit = match draft.build_with_groups(saved.as_ref(), &self.groups) {
             Ok(edit) => edit,
             Err(reason) => {
                 self.show_host_refusal(&draft, saved.as_ref(), reason, cx);
@@ -15093,14 +15118,29 @@ impl ShelluneView {
         self.chain = Some(if is_unsaved {
             ChainDraft::single(host.clone())
         } else {
-            ChainDraft::prepare(self.book.hosts(), host)
+            ChainDraft::prepare_with_groups(self.book.hosts(), host, &self.groups)
         });
-        self.remote = Some(RemotePanel::new(host));
+        self.remote = Some(if is_unsaved {
+            RemotePanel::new(host)
+        } else {
+            RemotePanel::new_with_groups(host, &self.groups)
+        });
         self.remote_more = false;
         self.remote_edit_auth = false;
         self.showing_connection_form = true;
         self.sync_remote_fields(cx);
         let new_id = self.workspace.register_remote_session(host).id();
+        if !is_unsaved
+            && let Some(accent) = shellune_core::resolve_effective_host(
+                host,
+                &self.groups,
+                shellune_core::GlobalHostDefaults::default(),
+            )
+            .accent_color
+            && let Some(tab) = self.workspace.tab_of_session(new_id)
+        {
+            self.workspace.recolor_tab(tab, Some(accent));
+        }
         if is_unsaved {
             self.unsaved.push((new_id, host.clone()));
         }
@@ -15120,8 +15160,12 @@ impl ShelluneView {
         self.reconnect = None;
         self.form_session = None;
         self.pending_ephemeral = None;
-        self.chain = Some(ChainDraft::prepare(self.book.hosts(), host));
-        self.remote = Some(RemotePanel::new(host));
+        self.chain = Some(ChainDraft::prepare_with_groups(
+            self.book.hosts(),
+            host,
+            &self.groups,
+        ));
+        self.remote = Some(RemotePanel::new_with_groups(host, &self.groups));
         self.remote_more = false;
         self.remote_edit_auth = false;
         self.showing_connection_form = true;
@@ -15170,7 +15214,11 @@ impl ShelluneView {
     /// that cannot be read - leaves the form open, saying why when there is a reason.
     fn connect_when_ready(&mut self, host: &HostConfig, cx: &mut Context<Self>) {
         if self.chain.is_none() {
-            self.chain = Some(ChainDraft::prepare(self.book.hosts(), host));
+            self.chain = Some(ChainDraft::prepare_with_groups(
+                self.book.hosts(),
+                host,
+                &self.groups,
+            ));
         }
         self.finish_chain(false, cx);
     }
@@ -15357,7 +15405,7 @@ impl ShelluneView {
             {
                 ChainDraft::single(host)
             } else {
-                ChainDraft::prepare(self.book.hosts(), &host)
+                ChainDraft::prepare_with_groups(self.book.hosts(), &host, &self.groups)
             };
             self.chain = Some(draft);
         }
@@ -15613,7 +15661,9 @@ impl ShelluneView {
         background: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if remote::stored_auth(host, secret, self.security.content()).is_none() {
+        if remote::stored_auth_with_groups(host, &self.groups, secret, self.security.content())
+            .is_none()
+        {
             return false;
         }
         let shown = self
@@ -15666,7 +15716,12 @@ impl ShelluneView {
                 _ => return false,
             }
         } else {
-            match remote::stored_auth(host, secret, self.security.content()) {
+            match remote::stored_auth_with_groups(
+                host,
+                &self.groups,
+                secret,
+                self.security.content(),
+            ) {
                 Some(auth) => auth,
                 None => return false,
             }
@@ -15693,7 +15748,7 @@ impl ShelluneView {
             .as_ref()
             .is_some_and(|panel| panel.host().id() == host.id());
         if !same {
-            self.remote = Some(RemotePanel::new(&host));
+            self.remote = Some(RemotePanel::new_with_groups(&host, &self.groups));
             if !background {
                 self.showing_connection_form = true;
                 self.sync_remote_fields(cx);
@@ -18987,6 +19042,29 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Injects a scripted runner for headless UI tests of one-click public key deployment (R6).
+    #[cfg(test)]
+    pub(crate) fn set_deploy_key_test_runner(&mut self, runner: security::DeployTestRunner) {
+        self.deploy_key_test_runner = Some(runner);
+    }
+
+    /// Whether the Home hosts list is currently in optional spacious 2–3 column grid mode (R2).
+    #[must_use]
+    pub(crate) fn hosts_grid_mode(&self) -> bool {
+        self.hosts_view_mode_pref.as_deref() == Some("grid")
+    }
+
+    /// Switches Home between the default borderless minimalist list (`grid == false`)
+    /// and the optional spacious 2–3 column grid (`grid == true`) and persists it locally (R2).
+    pub(crate) fn set_hosts_view_mode(&mut self, grid: bool, cx: &mut Context<Self>) {
+        let next = Some(if grid { "grid" } else { "list" }.to_owned());
+        if self.hosts_view_mode_pref == next {
+            return;
+        }
+        self.hosts_view_mode_pref = next;
+        cx.notify();
+    }
+
     /// Sets the interface density preference (`Auto` / `Compact` / `Regular` / `Comfortable`)
     /// independently of text scale (R1).
     pub(super) fn set_ui_density(&mut self, choice: theme::UiDensity, cx: &mut Context<Self>) {
@@ -19190,6 +19268,14 @@ impl ShelluneView {
                 .iter()
                 .any(|weak| weak.upgrade().as_ref() == Some(handle))
             || self.security_dialog_owns_focus(handle, cx)
+            || self
+                .group_defaults_modal
+                .as_ref()
+                .is_some_and(|modal| modal.owns_focus(handle, cx))
+            || self
+                .deploy_key_modal
+                .as_ref()
+                .is_some_and(|modal| modal.owns_focus(handle))
             || self.snippet_use_owns_focus(handle, cx)
             || self.snippet_panel.editor().is_some_and(|editor| {
                 editor.tags.read(cx).focus_handle() == handle
@@ -19232,6 +19318,8 @@ impl ShelluneView {
             || self.snippet_fill_open()
             || self.command_history_modal_blocking()
             || self.custom_highlights_modal.is_some()
+            || self.group_defaults_modal.is_some()
+            || self.deploy_key_modal.is_some()
             || self.batch.template_browser.is_some()
             || self.import.is_open()
             || self.quick_open
@@ -19279,6 +19367,12 @@ impl ShelluneView {
             return modal.search.read(cx).focus_handle().clone();
         }
         if let Some(modal) = self.custom_highlights_modal.as_ref() {
+            return modal.focus.clone();
+        }
+        if let Some(modal) = self.group_defaults_modal.as_ref() {
+            return modal.focus.clone();
+        }
+        if let Some(modal) = self.deploy_key_modal.as_ref() {
             return modal.focus.clone();
         }
         if let Some(field) = self.palette.as_ref() {
@@ -19807,6 +19901,14 @@ impl ShelluneView {
         }
         if self.custom_highlights_modal.is_some() {
             self.step_back_custom_highlights(cx);
+            return true;
+        }
+        if self.deploy_key_modal.is_some() {
+            self.close_deploy_key_modal(cx);
+            return true;
+        }
+        if self.group_defaults_modal.is_some() {
+            self.close_group_defaults_dialog(cx);
             return true;
         }
         if self.app_close_question_active() {
@@ -22516,6 +22618,8 @@ impl ShelluneView {
             || self.snippet_fill_open()
             || self.command_history_modal_blocking()
             || self.custom_highlights_modal.is_some()
+            || self.group_defaults_modal.is_some()
+            || self.deploy_key_modal.is_some()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -31810,11 +31914,13 @@ impl Render for ShelluneView {
         push_layer(host_dialog);
         push_layer(connection_dialog);
         push_layer(self.group_dialog_overlay(window, cx));
+        push_layer(self.group_defaults_overlay(window, cx));
         push_layer(self.host_delete_overlay(window, cx));
         push_layer(self.telnet_confirm_overlay(window, cx));
         push_layer(self.chat_models_overlay(window, cx));
         push_layer(self.backup_overlay(window, cx));
         push_layer(self.security_overlay(window, cx));
+        push_layer(self.deploy_key_overlay(window, cx));
         push_layer(self.sync_overlay(window, cx));
         push_layer(self.update_overlay(window, cx));
         push_layer(self.custom_shell_overlay(window, cx));
@@ -32340,12 +32446,6 @@ pub(super) fn workspace_page(content: impl IntoElement, selector: Option<&'stati
         .bg(theme::swatch(PAGE_FLOOR))
         .child(content)
 }
-
-/// How much of its own hue a host tile is washed with on light paper.
-const AVATAR_WASH_LIGHT: f32 = 0.12;
-
-/// How much of its own hue a host tile is washed with in the dark.
-const AVATAR_WASH_DARK: f32 = 0.16;
 
 /// How far a scroll offset may be from the one wanted, in pixels, before it is set
 /// again: closer than half a pixel draws the same frame.
@@ -33132,34 +33232,23 @@ fn host_avatar(
     host_avatar_sized(name, monogram, platform, reached, HOST_AVATAR_SIZE, metrics)
 }
 
-/// [`host_avatar`] at `size` logical pixels: the letters, the mark and the corner keep
-/// the list tile's proportions, so a tab's small tile is the same tile.
+/// [`host_avatar`] at `size` logical pixels: a calm, low-contrast neutral tile with an
+/// OS mark or clean monogram letters so host lists stay uncluttered (R2).
 fn host_avatar_sized(
-    name: &str,
+    _name: &str,
     monogram: &str,
     platform: Option<&str>,
     reached: bool,
     size: f32,
     metrics: Metrics,
 ) -> Div {
-    // A quiet tile, not a coloured block: a veil of the ink over whatever it sits on and
-    // a hairline edge at list size. Only the mark - the system's or the letters - carries
-    // a hue, a soft one chosen by the record's name, so hosts are still told apart at a
-    // glance without twelve saturated squares down a list. A picked row's tile takes
-    // the accent, with the row.
     let (fill, ink) = if reached {
         (theme::swatch(palette::ACCENT_TINT), palette::ACCENT_ON_TINT)
     } else {
-        let inks = palette::HOST_INKS;
-        let ink = inks[crate::app::monogram::colour_index(name, inks.len())];
-        // The tile wears a wash of its own hue: a list reads as a set of distinct
-        // records at a glance, and the letters keep their contrast on the wash.
-        let wash = if theme::appearance() == theme::Appearance::Dark {
-            AVATAR_WASH_DARK
-        } else {
-            AVATAR_WASH_LIGHT
-        };
-        (theme::faded(theme::swatch(ink), wash), ink)
+        (
+            theme::swatch_over(palette::SURFACE_HOVER, palette::PAGE),
+            palette::TEXT_SECONDARY,
+        )
     };
     let share = size / HOST_AVATAR_SIZE;
     let tile = div()

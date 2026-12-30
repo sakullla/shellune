@@ -210,6 +210,7 @@ fn row_end(
     host: &SnapshotRow,
     prefix: &'static str,
     weak: &WeakEntity<ShelluneView>,
+    grid_mode: bool,
     metrics: Metrics,
 ) -> Div {
     let number = host.number;
@@ -268,15 +269,18 @@ fn row_end(
     } else {
         palette::SURFACE_HOVER
     };
+    let surface = if grid_mode {
+        palette::CARD
+    } else {
+        palette::PAGE
+    };
     let commands = div()
         .flex()
         .items_center()
         .gap(gap)
         .h(height)
         .when(!attention.holds(), |commands| {
-            commands
-                .pl(lead)
-                .bg(theme::swatch_over(fill, palette::CARD))
+            commands.pl(lead).bg(theme::swatch_over(fill, surface))
         })
         .child(command(RowAction::Favorite))
         .child(command(RowAction::Edit))
@@ -325,14 +329,16 @@ fn row_tooltip(host: &SnapshotRow) -> String {
     lines.join("\n")
 }
 
-/// One host inside the list: who it is, what it dials, when it was reached, its state, and
-/// what can be done with it.
+/// One host inside the list or spacious grid: who it is, what it dials, when it was
+/// reached, its state, and what can be done with it (R2).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn saved_record(
     host: &SnapshotRow,
     weak: &WeakEntity<ShelluneView>,
     row_height: Pixels,
     prefix: &'static str,
     query: &str,
+    grid_mode: bool,
     metrics: Metrics,
     ux: &'static UxStrings,
 ) -> Stateful<Div> {
@@ -409,16 +415,20 @@ pub(super) fn saved_record(
     .into_iter()
     .flatten()
     .collect();
-    // A picked row is a soft tint, also under the pointer: picked rows sit next to each
-    // other, and an outline on each of them would stack into a grid of borders.
-    let frame = if selected && state == ControlState::Resting {
-        components::entry_card(ControlState::Hovered, metrics)
-            .border_color(theme::swatch(palette::BORDER))
+    // Borderless minimalist row in default list mode, or soft borderless tile in
+    // optional spacious 2–3 column grid mode (R2).
+    let base_surface = if grid_mode {
+        palette::CARD
     } else {
-        components::entry_card(state, metrics)
+        palette::PAGE
+    };
+    let frame = if grid_mode {
+        components::spacious_grid_tile(state, metrics)
+    } else {
+        components::minimal_list_row(state, metrics)
     }
     .when(selected, |row| {
-        row.bg(theme::swatch_over(palette::ACCENT_TINT, palette::CARD))
+        row.bg(theme::swatch_over(palette::ACCENT_TINT, base_surface))
     })
     .group(components::ROW_GROUP)
     .cursor_pointer()
@@ -454,7 +464,7 @@ pub(super) fn saved_record(
     let hint = host
         .enter
         .then(|| enter_keycap(format!("{prefix}.enter.{number}"), metrics, ux));
-    let end = row_end(host, prefix, weak, metrics);
+    let end = row_end(host, prefix, weak, grid_mode, metrics);
     frame
         .child(leading)
         .child(

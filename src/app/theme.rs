@@ -104,6 +104,7 @@ enum PaletteSlot {
     ChartDisk,
     ChartDown,
     ChartUp,
+    #[allow(dead_code)]
     HostInk(u8),
     TabAccent(u8),
 }
@@ -620,6 +621,7 @@ pub mod palette {
         .with_slot(PaletteSlot::SurfacePressed);
 
     /// The inks of host tiles' marks: one per hue, chosen by the record's name.
+    #[allow(dead_code)]
     pub const HOST_INKS: [Token; 12] = {
         let mut inks = [CANVAS; 12];
         let mut index = 0;

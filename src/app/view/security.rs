@@ -20,10 +20,15 @@ mod catalog;
 mod commands;
 mod credentials;
 mod deletion;
+mod deploy;
 mod inspector;
 mod library;
 mod rotation;
 mod trust;
+
+pub(crate) use deploy::DeployKeyModal;
+#[cfg(test)]
+pub(crate) use deploy::DeployTestRunner;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -1322,6 +1327,9 @@ enum SecurityResult {
         records: Vec<ConnectionRecord>,
         /// Which records the edit changed, by identity.
         changed: Vec<HostId>,
+        /// Vault record deleted by this job whose group-default bindings should be
+        /// cleared from `groups.json` when committing (R5).
+        unbind_groups: Option<SecurityRecord>,
         /// What the job did.
         report: SecurityReport,
     },
@@ -1346,6 +1354,8 @@ pub(crate) enum SecurityAction {
     ExportKey(KeyId),
     /// Open the rotate dialog of one key.
     RotateKey(KeyId),
+    /// Open the one-click SSH public key deployment dialog for one key (R6).
+    DeployKey(KeyId),
     /// Open the delete question of one key.
     DeleteKey(KeyId),
     /// Open the edit dialog of one credential.
@@ -1467,16 +1477,14 @@ impl ShelluneView {
             toolbar_right = toolbar_right.child(self.vault_new(cx));
         }
         let independent_split = self.home_vault_independent_split();
-
-        div()
-            .id("home.vault")
-            .debug_selector(|| "home.vault".to_owned())
-            .flex()
-            .flex_col()
+        let max_width = if self.vault_detail_drawn(cx) {
+            components::PAGE_VAULT_SPLIT_MAX_WIDTH
+        } else {
+            components::PAGE_LIST_MAX_WIDTH
+        };
+        let column = components::centered_page_column(max_width, metrics)
             .flex_1()
-            .min_w_0()
             .min_h_0()
-            .overflow_hidden()
             .child(components::page_header(
                 strings.vault_nav_title,
                 state,
@@ -1502,7 +1510,18 @@ impl ShelluneView {
                         col.pb(metrics.space(spacing::BASE))
                     })
                     .child(self.security_workbench(cx)),
-            )
+            );
+
+        div()
+            .id("home.vault")
+            .debug_selector(|| "home.vault".to_owned())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(column)
     }
 
     /// Whether the Home vault area is wide enough for the two-column master-detail split.
@@ -1886,6 +1905,27 @@ impl ShelluneView {
     /// The connections that reference one record of the vault, whatever their
     /// protocol: an SSH host and a desktop record name a record the same way,
     /// so the page counts and lists them together (R1).
+    /// Groups whose [`shellune_core::GroupDefaults`] reference the given Vault key or
+    /// shared credential (R5).
+    pub(super) fn referencing_groups(
+        &self,
+        key: Option<KeyId>,
+        credential: Option<CredentialId>,
+    ) -> Vec<shellune_core::GroupPath> {
+        let mut groups = Vec::new();
+        if let Some(id) = key {
+            groups.extend(self.groups.groups_using_key(id));
+        }
+        if let Some(id) = credential {
+            for path in self.groups.groups_using_credential(id) {
+                if !groups.contains(&path) {
+                    groups.push(path);
+                }
+            }
+        }
+        groups
+    }
+
     fn referencing_records(
         &self,
         key: Option<KeyId>,
@@ -2076,6 +2116,9 @@ impl ShelluneView {
                 });
             }
             SecurityAction::DeleteKey(id) => self.ask_delete_record(SecurityRecord::Key(id), cx),
+            SecurityAction::DeployKey(id) => {
+                self.open_deploy_key_modal(Some(id), Vec::new(), cx);
+            }
             SecurityAction::EditCredential(id) => self.start_password_form(Some(id), cx),
             SecurityAction::DuplicateCredential(id) => self.security_duplicate(id, cx),
             SecurityAction::DeleteCredential(id) => {
@@ -3591,6 +3634,7 @@ impl ShelluneView {
         let local_secret = self.security.local_unseal_secret.clone();
         let hosts = self.book.hosts().to_vec();
         let connections = self.book.connections().to_vec();
+        let groups = self.groups.clone();
         // A book that stands in for an unreadable hosts file says nothing about
         // which passwords are still wanted (R7).
         let prune_hosts = !self.hosts_load_blocked();
@@ -3606,6 +3650,7 @@ impl ShelluneView {
                 SecurityBook {
                     hosts,
                     connections,
+                    groups,
                     prune_hosts,
                 },
                 edit,
@@ -3656,6 +3701,7 @@ impl ShelluneView {
                 previous,
                 records,
                 changed,
+                unbind_groups,
                 report,
             } => {
                 // An old entry whose password this save now holds is deleted,
@@ -3785,6 +3831,27 @@ impl ShelluneView {
                     }
                 }
                 self.security.job_book = None;
+                if let Some(deleted) = unbind_groups {
+                    let mut next_groups = self.groups.clone();
+                    if unbind_record_from_groups(&mut next_groups, deleted) {
+                        match shellune_storage::GroupStore::at(self.store.root()).save(&next_groups)
+                        {
+                            Ok(()) => {
+                                self.groups = next_groups;
+                                self.note_data_changed(cx);
+                            }
+                            Err(error) => {
+                                self.security_rollback(*previous, cx);
+                                self.security_set_notice(
+                                    Tone::Danger,
+                                    format!("{}: {error}", strings.vault_refused),
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
                 if matches!(
                     report,
                     SecurityReport::KeyDeleted | SecurityReport::CredentialDeleted
@@ -3951,6 +4018,7 @@ impl ShelluneView {
         let secrets = self.secrets.clone();
         let local_secret = self.security.local_unseal_secret.clone();
         let records = records_for_vault_mirror(&content, &content, &self.book.records());
+        let groups = groups_for_vault_mirror(&content, &content, &self.groups);
         content.set_references(&HostReference::snapshot_records(&records));
         if !self.hosts_load_blocked() {
             content.prune_host_secrets(&records);
@@ -3958,9 +4026,10 @@ impl ShelluneView {
         self.security.busy = true;
         let work = cx.background_executor().spawn(async move {
             store
-                .save_records(
+                .save_records_and_groups(
                     &content,
                     &records,
+                    &groups,
                     &vault_unseal_sources_with_local(
                         &store,
                         secrets.as_ref(),
@@ -4001,12 +4070,14 @@ impl ShelluneView {
         let secrets = self.secrets.clone();
         let local_secret = self.security.local_unseal_secret.clone();
         let records = records_for_vault_mirror(&previous, &previous, &self.book.records());
+        let groups = groups_for_vault_mirror(&previous, &previous, &self.groups);
         self.security.busy = true;
         let work = cx.background_executor().spawn(async move {
             store
-                .save_records(
+                .save_records_and_groups(
                     &previous,
                     &records,
+                    &groups,
                     &vault_unseal_sources_with_local(
                         &store,
                         secrets.as_ref(),
@@ -4247,6 +4318,9 @@ impl ShelluneView {
         if self.security.dialog.is_some() {
             self.field_focus_pending = None;
             self.dismiss_security_dialog(cx);
+        }
+        if self.deploy_key_modal.is_some() {
+            self.close_deploy_key_modal(cx);
         }
         cx.notify();
     }
@@ -8286,6 +8360,7 @@ pub(super) fn vault_unseal_sources_with_local(
 struct SecurityBook {
     hosts: Vec<HostConfig>,
     connections: Vec<ConnectionRecord>,
+    groups: shellune_core::GroupBook,
     /// Whether passwords the book no longer asks for become tombstones. False
     /// while the hosts file could not be read: the book is then a stand-in.
     prune_hosts: bool,
@@ -8304,6 +8379,7 @@ fn security_apply(
     let SecurityBook {
         hosts,
         connections,
+        groups,
         prune_hosts,
     } = book;
     let open_source = match &local_secret {
@@ -8329,6 +8405,7 @@ fn security_apply(
                 all
             },
             changed: Vec::new(),
+            unbind_groups: None,
             report,
         },
         Ok(SecurityChange::Save {
@@ -8361,14 +8438,40 @@ fn security_apply(
             }
             // The reference snapshot and the catalog checks run inside the
             // save: an edit that removed a live record without unbinding its
-            // hosts is refused before any file is touched, while pre-existing
-            // orphan references in `hosts.json` (already absent before this
-            // edit) do not deadlock creating a new record to heal them (R2).
+            // hosts or group defaults is refused before any file is touched,
+            // while pre-existing orphan references (already absent before this
+            // edit) do not deadlock creating a new record to heal them (R2, R5).
             let mirror_records = records_for_vault_mirror(&previous, &content, &all);
+            let mut mirror_groups = groups_for_vault_mirror(&previous, &content, &groups);
+            let unbind_groups = match report {
+                SecurityReport::KeyDeleted => previous
+                    .keys()
+                    .find(|record| {
+                        record.meta().is_live()
+                            && !content
+                                .key(record.meta().id())
+                                .is_some_and(|after| after.meta().is_live())
+                    })
+                    .map(|record| SecurityRecord::Key(record.meta().id())),
+                SecurityReport::CredentialDeleted => previous
+                    .credentials()
+                    .find(|record| {
+                        record.meta().is_live()
+                            && !content
+                                .credential(record.meta().id())
+                                .is_some_and(|after| after.meta().is_live())
+                    })
+                    .map(|record| SecurityRecord::Credential(record.meta().id())),
+                _ => None,
+            };
+            if let Some(deleted) = unbind_groups {
+                unbind_record_from_groups(&mut mirror_groups, deleted);
+            }
             content.set_references(&HostReference::snapshot_records(&mirror_records));
-            if let Err(error) = store.save_records(
+            if let Err(error) = store.save_records_and_groups(
                 &content,
                 &mirror_records,
+                &mirror_groups,
                 &vault_unseal_sources_with_local(&store, secrets.as_ref(), local_secret.as_ref()),
                 KdfParams::default(),
                 secrets.as_ref(),
@@ -8381,11 +8484,115 @@ fn security_apply(
                 previous,
                 records: all,
                 changed,
+                unbind_groups,
                 report,
             }
         }
         Err(reason) => SecurityResult::Refused(reason),
     }
+}
+
+/// Clears every group-default reference to `record`, returning whether any group changed (R5).
+fn unbind_record_from_groups(
+    groups: &mut shellune_core::GroupBook,
+    record: SecurityRecord,
+) -> bool {
+    let entries: Vec<(shellune_core::GroupPath, shellune_core::GroupDefaults)> = groups
+        .defaults()
+        .iter()
+        .map(|(path, defaults)| (path.clone(), defaults.clone()))
+        .collect();
+    let mut changed = false;
+    for (path, mut defaults) in entries {
+        let mut modified = false;
+        match record {
+            SecurityRecord::Key(id) => {
+                if defaults.managed_key_id() == Some(id) {
+                    defaults.set_managed_key_id(None);
+                    if defaults.auth() == Some(shellune_core::AuthMethodKind::ManagedKey) {
+                        defaults.set_auth(None);
+                    }
+                    modified = true;
+                }
+            }
+            SecurityRecord::Credential(id) => {
+                if defaults.credential_id() == Some(id) {
+                    defaults.set_credential_id(None);
+                    if defaults.auth() == Some(shellune_core::AuthMethodKind::Password) {
+                        defaults.set_auth(None);
+                    }
+                    modified = true;
+                }
+                if let Some(mut proxy) = defaults.proxy().cloned()
+                    && proxy.credential_id() == Some(id)
+                {
+                    proxy.set_credential_id(None);
+                    let _ = defaults.set_proxy(Some(proxy));
+                    modified = true;
+                }
+            }
+        }
+        if modified {
+            let next = (!defaults.is_empty()).then_some(defaults);
+            let _ = groups.set_defaults(&path, next);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Parallel to [`records_for_vault_mirror`] for group default references (R5): strips
+/// pre-existing orphans already missing in `previous` while preserving references to
+/// records that were live before this edit.
+fn groups_for_vault_mirror(
+    previous: &VaultContent,
+    content: &VaultContent,
+    groups: &shellune_core::GroupBook,
+) -> shellune_core::GroupBook {
+    let key_live = |vault: &VaultContent, id: KeyId| {
+        vault.key(id).is_some_and(|record| record.meta().is_live())
+    };
+    let cred_live = |vault: &VaultContent, id: CredentialId| {
+        vault
+            .credential(id)
+            .is_some_and(|record| record.meta().is_live())
+    };
+    let mut mirror = groups.clone();
+    let entries: Vec<(shellune_core::GroupPath, shellune_core::GroupDefaults)> = groups
+        .defaults()
+        .iter()
+        .map(|(path, defaults)| (path.clone(), defaults.clone()))
+        .collect();
+    for (path, mut defaults) in entries {
+        let mut modified = false;
+        if let Some(id) = defaults.managed_key_id()
+            && !key_live(previous, id)
+            && !key_live(content, id)
+        {
+            defaults.set_managed_key_id(None);
+            modified = true;
+        }
+        if let Some(id) = defaults.credential_id()
+            && !cred_live(previous, id)
+            && !cred_live(content, id)
+        {
+            defaults.set_credential_id(None);
+            modified = true;
+        }
+        if let Some(mut proxy) = defaults.proxy().cloned()
+            && let Some(id) = proxy.credential_id()
+            && !cred_live(previous, id)
+            && !cred_live(content, id)
+        {
+            proxy.set_credential_id(None);
+            let _ = defaults.set_proxy(Some(proxy));
+            modified = true;
+        }
+        if modified {
+            let _ = mirror.set_defaults(&path, (!defaults.is_empty()).then_some(defaults));
+        }
+    }
+    mirror
 }
 
 /// Filters pre-existing orphan vault references (already missing in `previous` and still

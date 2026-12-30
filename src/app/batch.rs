@@ -2990,6 +2990,7 @@ pub type BatchMigrations = Arc<std::sync::Mutex<BTreeMap<HostId, shellune_core::
 /// [`Self::migrations`] for the window to move into the vault after the run.
 pub struct StoredRoutes {
     hosts: Vec<HostConfig>,
+    groups: shellune_core::GroupBook,
     trust: HostTrust,
     secrets: Arc<dyn SecretStore>,
     /// The unlocked vault the run started with, when the window had one: a
@@ -3019,6 +3020,7 @@ impl StoredRoutes {
     pub fn new(book: &HostBook, trust: &HostTrust, secrets: Arc<dyn SecretStore>) -> Self {
         Self {
             hosts: book.hosts().to_vec(),
+            groups: shellune_core::GroupBook::new(),
             trust: trust.clone(),
             secrets,
             vault: None,
@@ -3030,6 +3032,14 @@ impl StoredRoutes {
         }
     }
 
+    /// Supplies the saved [`shellune_core::GroupBook`] so batch execution resolves
+    /// three-layer group default inheritance (host -> nearest ancestor group -> global, R5).
+    #[must_use]
+    pub fn with_groups(mut self, groups: &shellune_core::GroupBook) -> Self {
+        self.groups = groups.clone();
+        self
+    }
+
     /// The same routes, with the global SSH transport security profile applied to every
     /// hop that does not define its own per-host override (R2).
     #[must_use]
@@ -3038,10 +3048,14 @@ impl StoredRoutes {
         self
     }
 
-    /// Resolves the effective SSH security profile for one hop (per-host override or global).
+    /// Resolves the effective SSH security profile for one hop (host -> group -> global, R2, R5).
     #[must_use]
     pub fn effective_profile_for(&self, host: &HostConfig) -> shellune_core::SshSecurityProfile {
-        host.effective_security_profile(self.security_profile)
+        let global = shellune_core::GlobalHostDefaults {
+            security_profile: self.security_profile,
+            ..Default::default()
+        };
+        shellune_core::resolve_effective_host(host, &self.groups, global).security_profile
     }
 
     /// The same routes, with the vault the run may sign in from.
@@ -3072,11 +3086,17 @@ impl StoredRoutes {
     }
 
     fn host(&self, id: HostId) -> Result<HostConfig, String> {
-        self.hosts
+        let saved = self
+            .hosts
             .iter()
             .find(|host| host.id() == id)
-            .cloned()
-            .ok_or_else(|| copy::ux().batch_reason_missing_host.to_owned())
+            .ok_or_else(|| copy::ux().batch_reason_missing_host.to_owned())?;
+        let global = shellune_core::GlobalHostDefaults {
+            security_profile: self.security_profile,
+            ..Default::default()
+        };
+        let effective = shellune_core::resolve_effective_host(saved, &self.groups, global);
+        effective.apply_to(saved).map_err(|err| err.to_string())
     }
 
     fn secret(&self, host: &HostConfig) -> Option<shellune_core::SecretString> {
@@ -3138,12 +3158,13 @@ impl StoredRoutes {
     }
     fn auth(&self, host: &HostConfig) -> Result<shellune_core::AuthMethod, String> {
         let secret = self.secret(host);
-        remote::stored_auth(host, secret.as_ref(), self.vault.as_ref()).ok_or_else(|| {
-            copy::fill(
-                copy::ux().batch_reason_no_credential,
-                &[("host", host.name())],
-            )
-        })
+        remote::stored_auth_with_groups(host, &self.groups, secret.as_ref(), self.vault.as_ref())
+            .ok_or_else(|| {
+                copy::fill(
+                    copy::ux().batch_reason_no_credential,
+                    &[("host", host.name())],
+                )
+            })
     }
 }
 

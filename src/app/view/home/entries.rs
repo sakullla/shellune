@@ -1,48 +1,47 @@
-//! The grid the hosts page and the vault list their records in: cards of one height, one to
-//! four side by side.
+//! The minimalist list and optional spacious 2–3 column grid used by the hosts page
+//! and the vault (R2).
 //!
-//! The list under it is a `uniform_list` whose item is one line of cards, so it still
+//! The list under it is a `uniform_list` whose item is one line of entries, so it still
 //! builds only what is on screen. Records are read from left to right and then down, and
 //! every index here is a record's place in that order.
 use super::*;
 
-/// The narrowest an entry becomes before the page has one column fewer, before zoom: room
-/// for a name with its address, the time and the commands.
-const ENTRY_MIN_WIDTH: f32 = 340.0;
-
-/// The most entries side by side.
-const ENTRY_MAX_COLUMNS: usize = 4;
-
-/// The room between the cards and the edge that clips the list, for their shadow.
+/// The room between the entries and the edge that clips the list.
 const ENTRY_INSET: f32 = spacing::HAIRLINE;
 
-/// The same at the end of a line, which holds the scrollbar clear of the cards.
+/// The same at the end of a line, which holds the scrollbar clear of the entries.
 const ENTRY_INSET_END: f32 = spacing::BASE;
 
-/// The space between two entries, in both directions.
-fn entry_gap(metrics: Metrics) -> Pixels {
-    metrics.space(spacing::SNUG)
+/// The space between two entries: generous `16px` (`SPACIOUS_GRID_GAP`) in spacious
+/// grid mode and a quiet hairline step between borderless list rows (R2).
+fn entry_gap_for(columns: usize, metrics: Metrics) -> Pixels {
+    if columns > 1 {
+        metrics.space(components::SPACIOUS_GRID_GAP)
+    } else {
+        metrics.space(spacing::HAIRLINE)
+    }
 }
 
-/// How many entries stand side by side in `width`.
+/// How many entries stand side by side in `width` in spacious grid mode (`1..=3`, R2).
 pub(in crate::app::view) fn entry_columns(width: Pixels, metrics: Metrics) -> usize {
-    let gap = entry_gap(metrics);
-    (1..=ENTRY_MAX_COLUMNS)
-        .rev()
-        .find(|columns| {
-            #[allow(clippy::cast_precision_loss)]
-            let columns = *columns as f32;
-            metrics.scale(ENTRY_MIN_WIDTH) * columns + gap * (columns - 1.0) <= width
-        })
-        .unwrap_or(1)
+    components::spacious_grid_columns(width, metrics)
 }
 
-/// The height of one item of the list: a line of cards and the space under it.
+/// The height of one item of the list in single-column mode.
 pub(in crate::app::view) fn entry_line_height(card_height: Pixels, metrics: Metrics) -> Pixels {
-    card_height + entry_gap(metrics)
+    entry_line_height_for(card_height, 1, metrics)
 }
 
-/// What clips the list. It reaches a little out of the page's column, so that the cards
+/// The height of one item of the list: a line of `columns` entries and the space under it.
+pub(in crate::app::view) fn entry_line_height_for(
+    card_height: Pixels,
+    columns: usize,
+    metrics: Metrics,
+) -> Pixels {
+    card_height + entry_gap_for(columns, metrics)
+}
+
+/// What clips the list. It reaches a little out of the page's column, so that the entries
 /// themselves line up with the title and the search.
 pub(in crate::app::view) fn entry_list_frame(metrics: Metrics) -> Div {
     div()
@@ -55,7 +54,7 @@ pub(in crate::app::view) fn entry_list_frame(metrics: Metrics) -> Div {
         .overflow_hidden()
 }
 
-/// One item of the list: up to `columns` cards of one width. A line that is not full keeps
+/// One item of the list: up to `columns` entries of one width. A line that is not full keeps
 /// the places of the missing ones.
 pub(in crate::app::view) fn entry_line(
     cards: impl IntoIterator<Item = AnyElement>,
@@ -64,13 +63,14 @@ pub(in crate::app::view) fn entry_line(
     metrics: Metrics,
 ) -> AnyElement {
     let mut cards = cards.into_iter();
+    let gap = entry_gap_for(columns, metrics);
     div()
         .flex()
         .w_full()
-        .h(entry_line_height(card_height, metrics))
+        .h(entry_line_height_for(card_height, columns, metrics))
         .pl(metrics.space(ENTRY_INSET))
         .pr(metrics.space(ENTRY_INSET_END))
-        .gap(entry_gap(metrics))
+        .gap(gap)
         .children((0..columns).map(|_| {
             div()
                 .flex()
@@ -82,8 +82,8 @@ pub(in crate::app::view) fn entry_line(
         .into_any_element()
 }
 
-/// Where the keyboard opens the menu of the record at `place`: just under its card, or at
-/// the edge of the list when the card was scrolled away.
+/// Where the keyboard opens the menu of the record at `place`: just under its entry, or at
+/// the edge of the list when the entry was scrolled away.
 pub(in crate::app::view) fn entry_menu_position(
     scroll: &gpui::UniformListScrollHandle,
     place: usize,
@@ -93,17 +93,19 @@ pub(in crate::app::view) fn entry_menu_position(
 ) -> Point<Pixels> {
     let list = scroll.0.borrow().base_handle.clone();
     let (area, offset) = (list.bounds(), list.offset());
-    let gap = entry_gap(metrics);
+    let gap = entry_gap_for(columns, metrics);
     let inside = area.size.width - metrics.space(ENTRY_INSET) - metrics.space(ENTRY_INSET_END);
     #[allow(clippy::cast_precision_loss)]
-    let (line, column, columns) = (
+    let (line, column, columns_f) = (
         (place / columns) as f32,
         (place % columns) as f32,
         columns as f32,
     );
-    let stride = (inside + gap) / columns;
-    let below =
-        area.top() + offset.y + entry_line_height(card_height, metrics) * line + card_height;
+    let stride = (inside + gap) / columns_f;
+    let below = area.top()
+        + offset.y
+        + entry_line_height_for(card_height, columns, metrics) * line
+        + card_height;
     gpui::point(
         area.left() + metrics.space(ENTRY_INSET) + stride * column + metrics.space(spacing::LOOSE),
         below.clamp(area.top(), area.bottom().max(area.top())),
