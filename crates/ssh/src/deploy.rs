@@ -420,9 +420,9 @@ async fn deploy_over_sftp(
         && contains_key_identity(&current.bytes, &parsed.algorithm, &parsed.key_blob)
     {
         if !current.is_symlink
-            && current.permissions.map(|m| m & 0o7777) != Some(AUTHORIZED_KEYS_MODE)
+            && let Some(target_mode) = tightened_existing_authorized_keys_mode(current.permissions)
         {
-            set_mode(session, &auth_keys_path, AUTHORIZED_KEYS_MODE).await?;
+            set_mode(session, &auth_keys_path, target_mode).await?;
         }
         return Ok(DeployKeyOutcome::AlreadyPresent {
             authorized_keys_path: auth_keys_path,
@@ -486,8 +486,14 @@ async fn ensure_ssh_dir(
                     reason: format!("{ssh_dir} exists and is not a directory"),
                 });
             }
-            if effective.permissions.map(|m| m & 0o7777) != Some(SSH_DIR_MODE) {
-                set_mode(session, ssh_dir, SSH_DIR_MODE).await?;
+            if let Some(raw_mode) = effective.permissions {
+                let mode = raw_mode & 0o7777;
+                // Never grant owner write (0o200) to an existing read-only ~/.ssh directory
+                // (e.g. 0o500); only tighten writable directories that carry overly permissive
+                // or special mode bits.
+                if (mode & 0o200) != 0 && mode != SSH_DIR_MODE {
+                    set_mode(session, ssh_dir, SSH_DIR_MODE).await?;
+                }
             }
             Ok(())
         }
@@ -814,6 +820,26 @@ async fn overwrite_existing_in_place(
     ensure_authorized_keys_mode(session, auth_keys_path).await
 }
 
+/// Computes a tightened mode for an existing `authorized_keys` file during an
+/// `AlreadyPresent` check, or `None` if the mode is already strictly private.
+///
+/// Accepts `0o600` and stricter owner-readable-only modes such as `0o400` without
+/// calling `setstat` (avoiding both loosening read-only permissions and spurious
+/// failures on read-only filesystems). When tightening a permissive read-only file
+/// (e.g. `0o444`), preserves read-only semantics (`0o400`) instead of granting `0o200`.
+fn tightened_existing_authorized_keys_mode(permissions: Option<u32>) -> Option<u32> {
+    let mode = permissions? & 0o7777;
+    // Already owner-readable with no group/other/exec/special bits (i.e. 0o400 or 0o600).
+    if (mode & 0o7177) == 0 && (mode & 0o400) != 0 {
+        return None;
+    }
+    if (mode & 0o200) != 0 {
+        Some(AUTHORIZED_KEYS_MODE)
+    } else {
+        Some(0o400)
+    }
+}
+
 async fn ensure_authorized_keys_mode(
     session: &SftpSession,
     auth_keys_path: &str,
@@ -1045,6 +1071,35 @@ mod tests {
             }
         }
 
+        fn parent_dir(path: &str) -> Option<&str> {
+            let trimmed = path.trim_end_matches('/');
+            let idx = trimmed.rfind('/')?;
+            if idx == 0 {
+                Some("/")
+            } else {
+                Some(&trimmed[..idx])
+            }
+        }
+
+        fn ensure_parent_writable(&self, path: &str) -> Result<(), StatusReply> {
+            let Some(parent) = Self::parent_dir(path) else {
+                return Ok(());
+            };
+            match self.entries.get(parent) {
+                Some(Entry::Dir { mode }) => {
+                    if (*mode & 0o200) == 0 {
+                        Err(StatusCode::PermissionDenied.with_message("Permission denied"))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Some(Entry::File { .. }) => {
+                    Err(StatusCode::Failure.with_message("parent is not a directory"))
+                }
+                None => Err(StatusCode::NoSuchFile.into()),
+            }
+        }
+
         fn has_temp_files(&self) -> bool {
             self.entries
                 .keys()
@@ -1177,6 +1232,7 @@ mod tests {
             if fs.entries.contains_key(&path) {
                 return Err(StatusCode::Failure.with_message("already exists"));
             }
+            fs.ensure_parent_writable(&path)?;
             let mode = attrs.permissions.unwrap_or(0o755) & 0o7777;
             fs.entries.insert(path, Entry::Dir { mode });
             Ok(Status {
@@ -1264,6 +1320,7 @@ mod tests {
                 if !pflags.contains(OpenFlags::CREATE) {
                     return Err(StatusCode::NoSuchFile.into());
                 }
+                fs.ensure_parent_writable(&filename)?;
                 let mode = attrs.permissions.unwrap_or(0o644) & 0o7777;
                 fs.entries.insert(
                     filename.clone(),
@@ -1272,10 +1329,20 @@ mod tests {
                         mode,
                     },
                 );
-            } else if pflags.contains(OpenFlags::TRUNCATE) {
-                match fs.entries.get_mut(&filename) {
-                    Some(Entry::File { bytes, .. }) => bytes.clear(),
-                    _ => return Err(StatusCode::Failure.with_message("not a regular file")),
+            } else {
+                if wants_write
+                    && matches!(
+                        fs.entries.get(&filename),
+                        Some(Entry::File { mode, .. }) if (*mode & 0o200) == 0
+                    )
+                {
+                    return Err(StatusCode::PermissionDenied.with_message("Permission denied"));
+                }
+                if pflags.contains(OpenFlags::TRUNCATE) {
+                    match fs.entries.get_mut(&filename) {
+                        Some(Entry::File { bytes, .. }) => bytes.clear(),
+                        _ => return Err(StatusCode::Failure.with_message("not a regular file")),
+                    }
                 }
             }
             let handle = format!("h{}", self.next_handle);
@@ -1357,6 +1424,7 @@ mod tests {
 
         async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
             let mut fs = self.fs.lock().unwrap();
+            fs.ensure_parent_writable(&filename)?;
             if fs.entries.remove(&filename).is_none() {
                 return Err(StatusCode::NoSuchFile.into());
             }
@@ -1375,6 +1443,8 @@ mod tests {
             newpath: String,
         ) -> Result<Status, Self::Error> {
             let mut fs = self.fs.lock().unwrap();
+            fs.ensure_parent_writable(&oldpath)?;
+            fs.ensure_parent_writable(&newpath)?;
             if fs.entries.contains_key(&newpath) && !fs.allow_overwrite_rename {
                 fs.overwrite_rename_rejections += 1;
                 return Err(StatusCode::Failure.with_message("target exists (SFTP v3)"));
@@ -1848,6 +1918,78 @@ mod tests {
             );
         }
         fs.lock().unwrap().fault = FaultMode::None;
+
+        // 5b. Owner-read-only ~/.ssh (0o500) must NOT have 0o200 silently granted via setstat;
+        //     deploying a new key must fail with PermissionDenied while keeping ~/.ssh at 0o500
+        //     and authorized_keys untouched. Likewise, an AlreadyPresent key in a 0o400
+        //     authorized_keys (even on a read-only filesystem) must succeed without loosening 0o400.
+        {
+            let mut state = fs.lock().unwrap();
+            state.allow_overwrite_rename = true;
+            state
+                .entries
+                .insert("/home/ops/.ssh".to_owned(), Entry::Dir { mode: 0o500 });
+            state.entries.insert(
+                "/home/ops/.ssh/authorized_keys".to_owned(),
+                Entry::File {
+                    bytes: snapshot_before.clone(),
+                    mode: 0o400,
+                },
+            );
+        }
+        let ro_dir_err = runtime
+            .block_on(deploy_public_key(&transport, &pub2.authorized_key, &cancel))
+            .expect_err("0o500 ~/.ssh must deny creating temp file");
+        assert!(
+            matches!(ro_dir_err, DeployKeyError::PermissionDenied { .. }),
+            "expected PermissionDenied for 0o500 ~/.ssh, got {ro_dir_err:?}"
+        );
+        {
+            let state = fs.lock().unwrap();
+            assert_eq!(
+                state.mode_of("/home/ops/.ssh"),
+                Some(0o500),
+                "~/.ssh must remain 0o500 and never have owner write silently added"
+            );
+            assert_eq!(
+                state.mode_of("/home/ops/.ssh/authorized_keys"),
+                Some(0o400),
+                "authorized_keys must remain 0o400"
+            );
+            assert_eq!(
+                state.file_bytes("/home/ops/.ssh/authorized_keys"),
+                Some(snapshot_before.as_slice()),
+                "authorized_keys bytes must remain intact"
+            );
+            assert!(!state.has_temp_files());
+        }
+        // AlreadyPresent on 0o400 authorized_keys under 0o500 ~/.ssh + read-only FS fault
+        // succeeds without calling setstat or weakening 0o400 to 0o600.
+        fs.lock().unwrap().fault = FaultMode::ReadOnlyViaPermissionDenied;
+        let ro_already = runtime
+            .block_on(deploy_public_key(&transport, &pub1.authorized_key, &cancel))
+            .expect("AlreadyPresent on 0o400 authorized_keys must not write or chmod");
+        assert!(ro_already.is_already_present());
+        {
+            let state = fs.lock().unwrap();
+            assert_eq!(state.mode_of("/home/ops/.ssh"), Some(0o500));
+            assert_eq!(state.mode_of("/home/ops/.ssh/authorized_keys"), Some(0o400));
+        }
+        // Restore writable ~/.ssh and clear fault for subsequent checks.
+        {
+            let mut state = fs.lock().unwrap();
+            state.fault = FaultMode::None;
+            state
+                .entries
+                .insert("/home/ops/.ssh".to_owned(), Entry::Dir { mode: 0o700 });
+            state.entries.insert(
+                "/home/ops/.ssh/authorized_keys".to_owned(),
+                Entry::File {
+                    bytes: snapshot_before.clone(),
+                    mode: 0o600,
+                },
+            );
+        }
 
         // 6. InvalidKey and Cancelled fail before touching the server.
         assert!(matches!(

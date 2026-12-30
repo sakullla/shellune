@@ -286,7 +286,15 @@ fn verify_deploy_public_key_against_real_openssh(server: &Harness) {
         &extra_pub.authorized_key,
         &cancel,
     ));
+    let mode_after_denied = server
+        .as_user("stat -c '%a' ~/.ssh")
+        .expect("stat ~/.ssh after denied deploy");
     let _ = server.as_user("chmod 700 ~/.ssh");
+    assert_eq!(
+        mode_after_denied.trim(),
+        "500",
+        "failed deploy must not silently widen ~/.ssh from 0500"
+    );
     assert!(
         matches!(
             denied,
