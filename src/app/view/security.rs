@@ -2798,6 +2798,15 @@ impl ShelluneView {
 
     /// Chooses whether a rotation deletes the old key once nothing uses it.
     fn security_toggle_retire(&mut self, cx: &mut Context<Self>) {
+        let blocked_by_groups = match self.security.dialog.as_ref() {
+            Some(SecurityDialog::RotateKey { previous, .. }) => {
+                !self.referencing_groups(Some(*previous), None).is_empty()
+            }
+            _ => false,
+        };
+        if blocked_by_groups {
+            return;
+        }
         self.security_dialog_with(
             |dialog| {
                 if let SecurityDialog::RotateKey {
@@ -3078,6 +3087,18 @@ impl ShelluneView {
                 if moving.is_empty() {
                     if let Some(slot) = self.security_refusal_slot() {
                         *slot = Some(strings.rotate_none.to_owned());
+                    }
+                    cx.notify();
+                    return;
+                }
+                if retire && !self.referencing_groups(Some(previous), None).is_empty() {
+                    let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+                    let count = self.referencing_groups(Some(previous), None).len();
+                    if let Some(slot) = self.security_refusal_slot() {
+                        *slot = Some(copy::fill(
+                            minimal.vault_used_by_groups,
+                            &[("count", &count.to_string())],
+                        ));
                     }
                     cx.notify();
                     return;
@@ -6267,7 +6288,7 @@ impl ShelluneView {
                         Some(name),
                     ))
                     .child(self.security_kind_segments(*kind, cx))
-                    .child(self.rotation_targets(hosts, *retire, cx))
+                    .child(self.rotation_targets(*previous, hosts, *retire, cx))
                     .children(
                         refusal
                             .clone()

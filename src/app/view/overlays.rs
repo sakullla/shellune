@@ -124,11 +124,12 @@ pub(super) fn kind_badge_parts(
 /// How a host is described in the palette: its target, then a jump or ProxyCommand.
 fn host_palette_detail(
     host: &HostConfig,
+    groups: &shellune_core::GroupBook,
     locale: crate::app::copy::Locale,
     mut detail: String,
 ) -> String {
     let ux = copy::ux_for(locale);
-    let jumps = host.jumps().len();
+    let jumps = shellune_core::effective_jumps(host, groups).len();
     if jumps == 1 {
         detail.push_str(" · ");
         detail.push_str(ux.palette_host_jumps_one);
@@ -536,7 +537,7 @@ impl ShelluneView {
             seen.insert(record.id());
             let (detail, icon) = match &record {
                 shellune_core::ConnectionRecord::Ssh(host) => (
-                    host_palette_detail(host, locale, self.saved_ssh_target(host)),
+                    host_palette_detail(host, &self.groups, locale, self.saved_ssh_target(host)),
                     Icon::Plug,
                 ),
                 other => (
@@ -569,7 +570,12 @@ impl ShelluneView {
                 command: Command::Connect(host.id()),
                 group: Group::Hosts,
                 title: host.name().to_owned(),
-                detail: host_palette_detail(host, locale, self.saved_ssh_target(host)),
+                detail: host_palette_detail(
+                    host,
+                    &self.groups,
+                    locale,
+                    self.saved_ssh_target(host),
+                ),
                 shortcut: None,
                 icon: Icon::Plug,
                 current: false,

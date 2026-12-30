@@ -179,17 +179,31 @@ impl ShelluneView {
         }
         let mut numbers = [0; 2];
         for (index, entry) in catalog.iter().enumerate() {
-            let hosts = names.get(&entry.record).map_or(&[][..], Vec::as_slice);
-            let mut example = hosts.first().copied();
+            let mut refs: Vec<String> = names
+                .get(&entry.record)
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect();
+            let group_refs = match entry.record {
+                SecurityRecord::Key(id) => self.referencing_groups(Some(id), None),
+                SecurityRecord::Credential(id) => self.referencing_groups(None, Some(id)),
+            };
+            refs.extend(
+                group_refs
+                    .iter()
+                    .map(shellune_core::GroupPath::to_canonical),
+            );
+            let mut example = refs.first().cloned();
             let matches = terms.iter().all(|term| {
                 if entry.search.contains(term) {
                     return true;
                 }
-                let Some(host) = hosts.iter().find(|name| name.to_lowercase().contains(term))
+                let Some(reference) = refs.iter().find(|name| name.to_lowercase().contains(term))
                 else {
                     return false;
                 };
-                example = Some(*host);
+                example = Some(reference.clone());
                 true
             });
             if !matches {
@@ -199,7 +213,7 @@ impl ShelluneView {
                 SecurityFilter::All => true,
                 SecurityFilter::Keys => entry.is_key(),
                 SecurityFilter::Credentials => !entry.is_key(),
-                SecurityFilter::Unused => hosts.is_empty(),
+                SecurityFilter::Unused => refs.is_empty(),
                 SecurityFilter::Attention => entry.attention,
             };
             for (i, filter) in SecurityFilter::ALL.into_iter().enumerate() {
@@ -215,8 +229,8 @@ impl ShelluneView {
                 index,
                 record: entry.record,
                 number: *number,
-                hosts: hosts.len(),
-                example: example.map(str::to_owned),
+                hosts: refs.len(),
+                example,
             });
             *number += 1;
         }
@@ -229,6 +243,24 @@ impl ShelluneView {
             .into_iter()
             .map(|row| row.record)
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn security_unused_count_for_test(&self) -> usize {
+        let unused_idx = SecurityFilter::ALL
+            .iter()
+            .position(|filter| *filter == SecurityFilter::Unused)
+            .unwrap_or(0);
+        self.vault_matches().counts[unused_idx]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn security_row_ref_count_for_test(&self, record: SecurityRecord) -> Option<usize> {
+        self.vault_matches()
+            .rows
+            .into_iter()
+            .find(|row| row.record == record)
+            .map(|row| row.hosts)
     }
 }
 

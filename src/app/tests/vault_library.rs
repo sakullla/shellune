@@ -461,7 +461,8 @@ async fn a_vault_rows_menu_does_everything_the_row_hides_and_keeps_its_keys(
     );
 
     // R6: One-click SSH public key deployment modal — multi-host selection, idempotent
-    // Deployed / AlreadyPresent + Verified reporting, and one-click auth switch.
+    // Deployed / AlreadyPresent + Verified reporting, verified: false warning & auth-switch
+    // guard, group-default reference counting, and rotation deploy preselection.
     let key_id = cx.update(|_, app| view.read(app).security_keys_for_test()[0].0);
     let h1 = stored_host("web-01", "10.0.1.1", 22, "ops", Some("Prod"));
     let h2 = stored_host("web-02", "10.0.1.2", 22, "ops", Some("Prod"));
@@ -481,6 +482,88 @@ async fn a_vault_rows_menu_does_everything_the_row_hides_and_keeps_its_keys(
     cx.update(|_, app| {
         view.update(app, |view, cx| {
             view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx);
+        });
+    });
+    cx.run_until_parked();
+    // P2 regression: a key referenced only by GroupDefaults must NOT be classified as Unused
+    // and must report a non-zero reference count in Vault catalog matches (only the
+    // unreferenced password credential remains in Unused).
+    cx.update(|_, app| {
+        let current = view.read(app);
+        assert_eq!(
+            current.security_row_ref_count_for_test(
+                crate::app::view::security::SecurityRecord::Key(key_id)
+            ),
+            Some(1),
+            "Vault list reference count includes group-default references"
+        );
+        assert_eq!(
+            current.security_unused_count_for_test(),
+            1,
+            "Only the unreferenced credential is Unused; key referenced by GroupDefaults is not"
+        );
+    });
+    assert!(
+        cx.debug_bounds("security.detail.groups").is_some(),
+        "Vault key inspector surfaces group-default references (R5)"
+    );
+
+    // P1 regression: verified: false (both Deployed and AlreadyPresent) renders Warning
+    // detail & verify-warning banner and hides one-click switch-auth when 0 hosts verified.
+    cx.update(|_, app| {
+        view.update(app, |view, _| {
+            view.set_deploy_key_test_runner(Arc::new(move |host_id, _key, _cancel| {
+                if host_id == h1_id {
+                    Ok((
+                        shellune_ssh::DeployKeyOutcome::Deployed {
+                            authorized_keys_path: "/home/ops/.ssh/authorized_keys".to_owned(),
+                            fingerprint: "SHA256:test".to_owned(),
+                            algorithm: "ssh-ed25519".to_owned(),
+                        },
+                        false,
+                        Some("Authentication failed: PubkeyAuthentication disabled".to_owned()),
+                    ))
+                } else {
+                    Ok((
+                        shellune_ssh::DeployKeyOutcome::AlreadyPresent {
+                            authorized_keys_path: "/home/ops/.ssh/authorized_keys".to_owned(),
+                            fingerprint: "SHA256:test".to_owned(),
+                            algorithm: "ssh-ed25519".to_owned(),
+                        },
+                        false,
+                        Some("StrictModes rejected ~/.ssh permissions".to_owned()),
+                    ))
+                }
+            }));
+        });
+    });
+    click(cx, "security.detail.action.4");
+    assert!(cx.debug_bounds("security.deploy.body").is_some());
+    click(cx, "security.deploy.toggle-all");
+    click(cx, "security.deploy.start");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("security.deploy.summary").is_some());
+    assert!(
+        cx.debug_bounds("security.deploy.host.detail.0").is_some(),
+        "Deployed with verified: false displays diagnostic detail"
+    );
+    assert!(
+        cx.debug_bounds("security.deploy.host.detail.1").is_some(),
+        "AlreadyPresent with verified: false displays diagnostic detail"
+    );
+    assert!(
+        cx.debug_bounds("security.deploy.verify-warning").is_some(),
+        "Unverified write displays warning banner"
+    );
+    assert!(
+        cx.debug_bounds("security.deploy.switch-auth").is_none(),
+        "One-click auth switch is withheld when no host passed verification"
+    );
+    click(cx, "security.deploy.close");
+
+    // Mixed run: h1 verified: true, h2 verified: false -> switch-auth only switches h1.
+    cx.update(|_, app| {
+        view.update(app, |view, _| {
             view.set_deploy_key_test_runner(Arc::new(move |host_id, _key, _cancel| {
                 if host_id == h1_id {
                     Ok((
@@ -490,6 +573,7 @@ async fn a_vault_rows_menu_does_everything_the_row_hides_and_keeps_its_keys(
                             algorithm: "ssh-ed25519".to_owned(),
                         },
                         true,
+                        None,
                     ))
                 } else {
                     Ok((
@@ -498,35 +582,37 @@ async fn a_vault_rows_menu_does_everything_the_row_hides_and_keeps_its_keys(
                             fingerprint: "SHA256:test".to_owned(),
                             algorithm: "ssh-ed25519".to_owned(),
                         },
-                        true,
+                        false,
+                        Some("verify failed on web-02".to_owned()),
                     ))
                 }
             }));
         });
     });
-    cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("security.detail.groups").is_some(),
-        "Vault key inspector surfaces group-default references (R5)"
-    );
     click(cx, "security.detail.action.4");
-    assert!(cx.debug_bounds("security.deploy.body").is_some());
     click(cx, "security.deploy.toggle-all");
     click(cx, "security.deploy.start");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("security.deploy.summary").is_some());
-    assert!(cx.debug_bounds("security.deploy.host.status.0").is_some());
-    assert!(cx.debug_bounds("security.deploy.host.status.1").is_some());
+    assert!(cx.debug_bounds("security.deploy.host.detail.0").is_none());
+    assert!(cx.debug_bounds("security.deploy.host.detail.1").is_some());
+    assert!(cx.debug_bounds("security.deploy.verify-warning").is_some());
     click(cx, "security.deploy.switch-auth");
     cx.run_until_parked();
     assert!(cx.debug_bounds("security.deploy.switched").is_some());
     cx.update(|_, app| {
         let current = view.read(app);
-        for id in [h1_id, h2_id] {
-            let host = current.book().host(id).expect("saved host");
-            assert_eq!(host.auth(), Some(shellune_core::AuthMethodKind::ManagedKey));
-            assert_eq!(host.managed_key_id(), Some(key_id));
-        }
+        let h1_saved = current.book().host(h1_id).expect("saved h1");
+        assert_eq!(
+            h1_saved.auth(),
+            Some(shellune_core::AuthMethodKind::ManagedKey)
+        );
+        assert_eq!(h1_saved.managed_key_id(), Some(key_id));
+        let h2_saved = current.book().host(h2_id).expect("saved h2");
+        assert_ne!(
+            h2_saved.managed_key_id(),
+            Some(key_id),
+            "unverified host must not be auto-switched to the new key"
+        );
     });
     click(cx, "security.deploy.close");
     assert!(cx.debug_bounds("security.deploy.body").is_none());
@@ -535,14 +621,45 @@ async fn a_vault_rows_menu_does_everything_the_row_hides_and_keeps_its_keys(
     click(cx, "security.detail.action.3");
     assert!(cx.debug_bounds("security.delete.groups").is_some());
     click(cx, "security.dialog.cancel");
-    // Clean up test hosts, group defaults, and vault reference mirror before continuing.
+
+    // P2 regression: Rotating a key that is also referenced by GroupDefaults surfaces
+    // the group reference warning, blocks immediate retire, and preselects hosts inheriting
+    // the key via GroupDefaults when clicking one-click Deploy on the rotation result.
+    let pre_rotate_vault = cx
+        .update(|_, app| view.read(app).security_content_clone_for_test())
+        .expect("open vault before rotation");
+    click(cx, "security.detail.action.1");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("security.dialog.rotate.groups").is_some(),
+        "Rotate key dialog displays group-default references"
+    );
+    click(cx, "security.dialog.submit");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("security.rotation.result").is_some());
+    assert!(
+        cx.debug_bounds("security.rotation.blocked").is_some(),
+        "Retire remains blocked while Prod group default still references the previous key"
+    );
+    click(cx, "security.rotation.deploy");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let selected = view.read(app).deploy_key_selected_hosts_for_test();
+        assert!(
+            selected.contains(&h1_id) && selected.contains(&h2_id),
+            "Rotation deploy preselects both directly bound (h1) and group-inherited (h2) hosts: {selected:?}"
+        );
+    });
+    click(cx, "security.deploy.close");
+    click(cx, "security.rotation.dismiss");
+    cx.run_until_parked();
+
+    // Clean up test hosts, group defaults, and rotated key before continuing.
     seed(&dir.store(), vec![]);
     shellune_storage::GroupStore::at(dir.path())
         .save(&shellune_core::GroupBook::new())
         .expect("reset groups");
-    let mut clean_vault = cx
-        .update(|_, app| view.read(app).security_content_clone_for_test())
-        .expect("open vault");
+    let mut clean_vault = pre_rotate_vault;
     clean_vault.set_references(&[]);
     save_vault(&dir, &secrets, &clean_vault);
     cx.update(|_, app| {

@@ -716,4 +716,85 @@ async fn a_restart_marks_the_run_interrupted_and_the_history_shows_what_it_finis
         cx.debug_bounds("batch.retry.confirm_note").is_some(),
         "the confirmation says a retry runs only what is owed"
     );
+
+    // R5 regression: a host inheriting group default username and jump host passes
+    // `unavailable_in` consistency check before starting a batch run, and changes to
+    // the group default are still caught.
+    let bastion = stored_host("bastion-jump", "192.0.2.1", 22, "jump", None);
+    let prod = shellune_core::GroupPath::parse("Prod").expect("Prod path");
+    let prod_db = shellune_core::GroupPath::parse("Prod/DB").expect("Prod/DB path");
+    let inherited = HostConfig::new_in_group(
+        "db-inherited",
+        "192.0.2.50",
+        22,
+        None::<String>,
+        prod_db.clone(),
+    )
+    .expect("host with inherited user");
+    let bastion_id = bastion.id();
+    let inherited_id = inherited.id();
+    let mut group_book = shellune_core::GroupBook::new();
+    group_book.insert(&prod).expect("insert Prod");
+    group_book.insert(&prod_db).expect("insert Prod/DB");
+    let mut prod_defaults = shellune_core::GroupDefaults::new();
+    prod_defaults.set_user(Some("ops")).expect("valid user");
+    group_book
+        .set_defaults(&prod, Some(prod_defaults))
+        .expect("set Prod defaults");
+    let mut db_defaults = shellune_core::GroupDefaults::new();
+    db_defaults.set_jumps(Some(vec![bastion_id]));
+    group_book
+        .set_defaults(&prod_db, Some(db_defaults))
+        .expect("set Prod/DB defaults");
+    seed(&dir.store(), vec![bastion, inherited]);
+    shellune_storage::GroupStore::at(dir.path())
+        .save(&group_book)
+        .expect("save group defaults");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx);
+            view.capture_batch_select(2, cx);
+            view.capture_batch_preview(cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        let current = view.read(app);
+        let inherited_target = current
+            .batch_panel()
+            .targets()
+            .iter()
+            .find(|t| t.host_id() == inherited_id)
+            .expect("inherited host included in batch targets");
+        assert_eq!(inherited_target.user(), "ops");
+        assert_eq!(inherited_target.jumps(), &[bastion_id]);
+        assert_eq!(
+            current.batch_unavailable_target_for_test(),
+            None,
+            "hosts inheriting group user & jumps must pass batch unavailable_in check"
+        );
+    });
+    // Mutating the group default user invalidates the previously prepared snapshot.
+    let mut changed_defaults = shellune_core::GroupDefaults::new();
+    changed_defaults
+        .set_user(Some("deploy"))
+        .expect("valid user");
+    group_book
+        .set_defaults(&prod, Some(changed_defaults))
+        .expect("update Prod defaults");
+    shellune_storage::GroupStore::at(dir.path())
+        .save(&group_book)
+        .expect("save updated group defaults");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_window, app| {
+        assert!(
+            view.read(app).batch_unavailable_target_for_test().is_some(),
+            "changing inherited group user must still be detected by unavailable_in"
+        );
+    });
 }

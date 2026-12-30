@@ -1466,6 +1466,8 @@ pub struct ShelluneView {
     custom_highlights_modal: Option<CustomHighlightsModal>,
     /// Active per-group default configuration modal (R5).
     group_defaults_modal: Option<home::GroupDefaultsModal>,
+    /// Whether the user has explicitly modified auth settings in the open SSH host draft (R5).
+    host_auth_touched: bool,
     /// Active one-click SSH public key deployment (`ssh-copy-id`) modal (R6).
     deploy_key_modal: Option<security::DeployKeyModal>,
     /// Optional scripted runner for headless UI tests of public key deployment (R6).
@@ -4803,6 +4805,7 @@ impl ShelluneView {
             ),
             custom_highlights_modal: None,
             group_defaults_modal: None,
+            host_auth_touched: false,
             deploy_key_modal: None,
             #[cfg(test)]
             deploy_key_test_runner: None,
@@ -12585,6 +12588,14 @@ impl ShelluneView {
                 );
             }
             if changed {
+                if field == HostField::Group {
+                    view.sync_host_group_auth_inheritance();
+                } else if matches!(field, HostField::Secret | HostField::IdentityFile) {
+                    view.host_auth_touched = true;
+                    if let Some(draft) = view.hosts.draft_mut() {
+                        draft.set_inherit_auth(false);
+                    }
+                }
                 view.host_draft_dirty = true;
                 view.host_confirm_discard = false;
                 view.set_host_field_invalid(Ok(field), false, cx);
@@ -12856,12 +12867,56 @@ impl ShelluneView {
         self.hosts.open_create();
         if let (Some(group), Some(draft)) = (group, self.hosts.draft_mut()) {
             draft.set_text(HostField::Group, group.to_canonical());
+            if shellune_core::resolve_group_defaults(
+                &group,
+                &self.groups,
+                shellune_core::GlobalHostDefaults::default(),
+            )
+            .auth
+            .is_some()
+            {
+                draft.set_inherit_auth(true);
+            }
         }
         self.open_host_fields(cx);
     }
 
+    /// Keeps group auth inheritance in sync when the host form's Group field changes (R5).
+    ///
+    /// For a new host whose auth has not been manually edited yet, entering a group with
+    /// default auth enables `inherit_auth` automatically; leaving to a group with no default
+    /// auth clears `inherit_auth` so explicit auth controls become active again.
+    pub(super) fn sync_host_group_auth_inheritance(&mut self) {
+        let Some(draft) = self.hosts.draft_mut() else {
+            return;
+        };
+        let has_group_auth = draft.parsed_group_path().is_some_and(|path| {
+            shellune_core::resolve_group_defaults(
+                &path,
+                &self.groups,
+                shellune_core::GlobalHostDefaults::default(),
+            )
+            .auth
+            .is_some()
+        });
+        if !has_group_auth {
+            draft.set_inherit_auth(false);
+        } else if draft.editing().is_none() && !self.host_auth_touched {
+            draft.set_inherit_auth(true);
+        }
+    }
+
+    /// Whether the open SSH host draft is actively inheriting authentication from a group (R5).
+    pub(super) fn host_draft_inherits_group_auth(&self, draft: &HostDraft) -> bool {
+        draft.inherits_auth()
+            && self
+                .inherited_group_defaults(draft)
+                .and_then(|eff| eff.auth.zip(eff.auth_source))
+                .is_some_and(|(_, src)| self.inherited_group_label(&src).is_some())
+    }
+
     /// Opens the form filled with a saved host.
-    fn open_edit_host(&mut self, host: &HostConfig, cx: &mut Context<Self>) {
+    pub(crate) fn open_edit_host(&mut self, host: &HostConfig, cx: &mut Context<Self>) {
         self.hosts.open_edit(host);
         if HostDraft::edit_with_groups(host, &self.groups).inherits_auth()
             && let Some(draft) = self.hosts.draft_mut()
@@ -12875,6 +12930,7 @@ impl ShelluneView {
         self.jump_picker = None;
         self.jump_cursor = None;
         self.host_draft_dirty = false;
+        self.host_auth_touched = false;
         self.host_confirm_discard = false;
         self.group_picker_reveal.set(true);
         self.host_key_search
@@ -13073,14 +13129,16 @@ impl ShelluneView {
         visible.push(TabStop::Field(fields.address.clone()));
         visible.push(TabStop::Field(fields.port.clone()));
         visible.push(TabStop::Field(fields.user.clone()));
-        visible.push(TabStop::Control(controls.methods.clone()));
-        if draft.auth().needs_key_path() {
-            visible.push(TabStop::Field(fields.identity.clone()));
-            visible.push(TabStop::Control(controls.passphrase.clone()));
-        }
-        if draft.needs_secret() {
-            visible.push(TabStop::Field(fields.secret.clone()));
-            visible.push(TabStop::Control(controls.remember.clone()));
+        if !self.host_draft_inherits_group_auth(draft) {
+            visible.push(TabStop::Control(controls.methods.clone()));
+            if draft.auth().needs_key_path() {
+                visible.push(TabStop::Field(fields.identity.clone()));
+                visible.push(TabStop::Control(controls.passphrase.clone()));
+            }
+            if draft.needs_secret() {
+                visible.push(TabStop::Field(fields.secret.clone()));
+                visible.push(TabStop::Control(controls.remember.clone()));
+            }
         }
         visible.push(TabStop::Field(fields.name.clone()));
         visible.extend(controls.advanced_stops());
@@ -13311,6 +13369,7 @@ impl ShelluneView {
         self.jump_picker = None;
         self.jump_cursor = None;
         self.host_draft_dirty = false;
+        self.host_auth_touched = false;
         self.host_confirm_discard = false;
         self.group_picker_reveal.set(true);
         self.host_cred_search
@@ -13919,6 +13978,33 @@ impl ShelluneView {
         self.save_host_inner(false, cx)
     }
 
+    /// Validates that saving `host_id` into `next` introduces no cross-group jump loop or
+    /// missing jump hop for `host_id` or any affected host in `next` (R5).
+    fn validate_saved_host_jumps(
+        &self,
+        next: &shellune_storage::HostBook,
+        host_id: HostId,
+    ) -> Result<(), String> {
+        if let Some(fault) = next.connection_jump_fault_with_groups(&self.groups, host_id) {
+            return Err(fault.message().to_owned());
+        }
+        for other in next.hosts() {
+            if other.id() == host_id {
+                continue;
+            }
+            if let Some(fault @ shellune_core::JumpFault::Cycle { .. }) =
+                next.connection_jump_fault_with_groups(&self.groups, other.id())
+                && self
+                    .book
+                    .connection_jump_fault_with_groups(&self.groups, other.id())
+                    .is_none()
+            {
+                return Err(fault.message().to_owned());
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::save_host`], with whether a save that waits for the vault connects once
     /// it is written.
     fn save_host_inner(&mut self, connect: bool, cx: &mut Context<Self>) -> Option<HostId> {
@@ -13951,6 +14037,13 @@ impl ShelluneView {
         let mut next = self.book.clone();
         if let Err(error) = next.apply(&edit) {
             self.hosts.set_message(error.to_string(), true);
+            cx.notify();
+            return None;
+        }
+        if let Err(reason) = self.validate_saved_host_jumps(&next, edit.id()) {
+            self.hosts.set_message(reason, true);
+            self.host_body_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
             cx.notify();
             return None;
         }
@@ -14000,6 +14093,7 @@ impl ShelluneView {
         let (id, ssh) = match &form.edit {
             HostFormEdit::Ssh(edit) => {
                 next.apply(edit).map_err(|error| error.to_string())?;
+                self.validate_saved_host_jumps(&next, edit.id())?;
                 (edit.id(), true)
             }
             HostFormEdit::Connection(edit) => {
@@ -14878,7 +14972,7 @@ impl ShelluneView {
             .and_then(ChainDraft::target_host)
             .cloned()
             .unwrap_or_else(|| panel.host().clone());
-        let session = self.workspace.register_remote_session(&target);
+        let session = self.register_remote_session_with_group_accent(&target);
         let id = session.id();
         self.security_bind_parked_chain(target.id(), id);
         let generation = self
@@ -15094,6 +15188,25 @@ impl ShelluneView {
         self.open_remote_after_park_inner(host, cx);
     }
 
+    /// Registers a new remote session tab and applies any group-inherited tab accent color
+    /// for saved hosts (R5).
+    fn register_remote_session_with_group_accent(&mut self, host: &HostConfig) -> Session {
+        let is_saved = self.book.host(host.id()).is_some();
+        let session = self.workspace.register_remote_session(host);
+        if is_saved
+            && let Some(accent) = shellune_core::resolve_effective_host(
+                host,
+                &self.groups,
+                shellune_core::GlobalHostDefaults::default(),
+            )
+            .accent_color
+            && let Some(tab) = self.workspace.tab_of_session(session.id())
+        {
+            self.workspace.recolor_tab(tab, Some(accent));
+        }
+        session
+    }
+
     /// Duplicates a remote SSH session directly inside the terminal workspace, opening
     /// and switching to a new session tab immediately even when interactive credentials
     /// are requested before dialling.
@@ -15129,18 +15242,7 @@ impl ShelluneView {
         self.remote_edit_auth = false;
         self.showing_connection_form = true;
         self.sync_remote_fields(cx);
-        let new_id = self.workspace.register_remote_session(host).id();
-        if !is_unsaved
-            && let Some(accent) = shellune_core::resolve_effective_host(
-                host,
-                &self.groups,
-                shellune_core::GlobalHostDefaults::default(),
-            )
-            .accent_color
-            && let Some(tab) = self.workspace.tab_of_session(new_id)
-        {
-            self.workspace.recolor_tab(tab, Some(accent));
-        }
+        let new_id = self.register_remote_session_with_group_accent(host).id();
         if is_unsaved {
             self.unsaved.push((new_id, host.clone()));
         }
@@ -15784,7 +15886,7 @@ impl ShelluneView {
         } else if let Some(id) = self.reconnect.take() {
             id
         } else {
-            let id = self.workspace.register_remote_session(&host).id();
+            let id = self.register_remote_session_with_group_accent(&host).id();
             self.form_session = Some(id);
             id
         };
@@ -16052,7 +16154,7 @@ impl ShelluneView {
         {
             return Some(id);
         }
-        let id = self.workspace.register_remote_session(host).id();
+        let id = self.register_remote_session_with_group_accent(host).id();
         self.checkpoint_layout();
         Some(id)
     }
@@ -28830,9 +28932,39 @@ impl ShelluneView {
                 .workspace
                 .session(id)
                 .is_some_and(|session| match session.kind() {
-                    // Every vault credential counts, the proxy's included (R5).
+                    // Every vault credential counts, including group-inherited keys/credentials/proxies
+                    // and jump-host vault references (R5).
                     SessionKind::Remote { host } => self.book.host(*host).is_some_and(|h| {
-                        h.managed_key_id().is_some() || !h.vault_credentials().is_empty()
+                        let effective = shellune_core::resolve_effective_host(
+                            h,
+                            &self.groups,
+                            shellune_core::GlobalHostDefaults::default(),
+                        );
+                        effective.managed_key_id.is_some()
+                            || effective.credential_id.is_some()
+                            || effective
+                                .proxy
+                                .as_ref()
+                                .and_then(shellune_core::ProxyConfig::credential_id)
+                                .is_some()
+                            || !h.vault_credentials().is_empty()
+                            || effective.jumps.iter().any(|hop_id| {
+                                self.book.host(*hop_id).is_some_and(|hop| {
+                                    let hop_eff = shellune_core::resolve_effective_host(
+                                        hop,
+                                        &self.groups,
+                                        shellune_core::GlobalHostDefaults::default(),
+                                    );
+                                    hop_eff.managed_key_id.is_some()
+                                        || hop_eff.credential_id.is_some()
+                                        || hop_eff
+                                            .proxy
+                                            .as_ref()
+                                            .and_then(shellune_core::ProxyConfig::credential_id)
+                                            .is_some()
+                                        || !hop.vault_credentials().is_empty()
+                                })
+                            })
                     }),
                     SessionKind::Rdp { host } | SessionKind::Vnc { host } => self
                         .book

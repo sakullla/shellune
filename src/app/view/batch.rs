@@ -265,6 +265,11 @@ impl ShelluneView {
     fn unavailable_target(&self) -> Option<String> {
         self.unavailable_in(self.batch.targets())
     }
+
+    #[cfg(test)]
+    pub(crate) fn batch_unavailable_target_for_test(&self) -> Option<String> {
+        self.unavailable_target()
+    }
     fn unavailable_in(&self, targets: &[BatchTarget]) -> Option<String> {
         let saved: std::collections::HashMap<_, _> = self
             .book
@@ -274,19 +279,29 @@ impl ShelluneView {
             .collect();
         targets.iter().find_map(|target| {
             let reason = match saved.get(&target.host_id()) {
-                Some(host)
+                Some(host) => {
+                    let effective = shellune_core::resolve_effective_host(
+                        host,
+                        &self.groups,
+                        shellune_core::GlobalHostDefaults::default(),
+                    );
+                    let effective_user = effective.user.as_deref().unwrap_or("");
                     if host.address() != target.address()
                         || host.port().get() != target.port()
-                        || host.user() != target.user()
-                        || host.jumps() != target.jumps() =>
-                {
-                    self.batch_label(
-                        "The saved destination changed. Review the host and create a new task.",
-                        "主机连接信息已更改，请核对后新建任务。",
-                    )
+                        || effective_user != target.user()
+                        || effective.jumps.as_slice() != target.jumps()
+                    {
+                        self.batch_label(
+                            "The saved destination changed. Review the host and create a new task.",
+                            "主机连接信息已更改，请核对后新建任务。",
+                        )
+                    } else if target.jumps().iter().all(|id| saved.contains_key(id)) {
+                        return None;
+                    } else {
+                        copy::ux().batch_reason_missing_host
+                    }
                 }
-                Some(_) if target.jumps().iter().all(|id| saved.contains_key(id)) => return None,
-                _ => copy::ux().batch_reason_missing_host,
+                None => copy::ux().batch_reason_missing_host,
             };
             Some(format!("{} · {reason}", target.label()))
         })

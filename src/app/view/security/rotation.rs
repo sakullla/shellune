@@ -93,15 +93,19 @@ impl ShelluneView {
 
     pub(super) fn rotation_targets(
         &self,
+        previous: KeyId,
         hosts: &Selection,
         retire: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let strings = self.security_strings();
         let metrics = self.metrics();
+        let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
         let count = hosts.candidates.len();
         let chosen = hosts.chosen.len();
         let all = hosts.all_chosen();
+        let ref_groups = self.referencing_groups(Some(previous), None);
+        let can_retire = all && ref_groups.is_empty();
         let gap = metrics.space(spacing::TIGHT);
         let header = div()
             .flex()
@@ -214,6 +218,34 @@ impl ShelluneView {
                         &hosts.scroll,
                     )),
             );
+        if !ref_groups.is_empty() {
+            let headline = copy::fill(
+                minimal.vault_used_by_groups,
+                &[("count", &ref_groups.len().to_string())],
+            );
+            let names = ref_groups
+                .iter()
+                .map(shellune_core::GroupPath::to_canonical)
+                .collect::<Vec<_>>()
+                .join(", ");
+            body = body.child(
+                div()
+                    .whitespace_normal()
+                    .min_w_0()
+                    .text_size(metrics.caption_size())
+                    .text_color(Tone::Warning.text())
+                    .debug_selector(|| "security.dialog.rotate.groups".to_owned())
+                    .child(SharedString::from(format!("{headline}: {names}"))),
+            );
+        }
+        let retire_tip = if !ref_groups.is_empty() {
+            copy::fill(
+                minimal.vault_used_by_groups,
+                &[("count", &ref_groups.len().to_string())],
+            )
+        } else {
+            strings.rotate_all_required.to_owned()
+        };
         body = body.child(
             checkbox(
                 "security.dialog.rotate.retire",
@@ -221,18 +253,18 @@ impl ShelluneView {
                 retire,
                 metrics,
             )
-            .when(all, |el| {
+            .when(can_retire, |el| {
                 el.on_click(cx.listener(|view, _, _, cx| view.security_toggle_retire(cx)))
             })
-            .when(!all, |el| {
+            .when(!can_retire, |el| {
                 el.opacity(0.5)
                     .cursor_default()
-                    .tooltip(components::tooltip(strings.rotate_all_required))
+                    .tooltip(components::tooltip(retire_tip))
             }),
         );
         let hint = if retire {
             strings.rotate_immediate_warning
-        } else if all {
+        } else if can_retire {
             strings.rotate_stage1_hint
         } else {
             strings.rotate_all_required
@@ -266,18 +298,34 @@ impl ShelluneView {
         {
             return Some(strings.rotate_key_changed.to_owned());
         }
-        let remaining = self
+        let remaining_hosts = self
             .book
             .hosts()
             .iter()
             .filter(|host| host.managed_key_id() == Some(pending.previous_key))
-            .count()
-            + self.groups.groups_using_key(pending.previous_key).len();
+            .count();
+        let remaining_groups = self.referencing_groups(Some(pending.previous_key), None);
+        let remaining = remaining_hosts + remaining_groups.len();
         (remaining > 0).then(|| {
-            copy::fill(
+            let base = copy::fill(
                 strings.rotate_remaining,
                 &[("count", &remaining.to_string())],
-            )
+            );
+            if remaining_groups.is_empty() {
+                base
+            } else {
+                let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+                let group_note = copy::fill(
+                    minimal.vault_used_by_groups,
+                    &[("count", &remaining_groups.len().to_string())],
+                );
+                let names = remaining_groups
+                    .iter()
+                    .map(shellune_core::GroupPath::to_canonical)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{base} · {group_note} ({names})")
+            }
         })
     }
 
@@ -338,6 +386,7 @@ impl ShelluneView {
                     .map(|k| k.meta().id())
             })
         });
+        let previous_key = pending.map(|p| p.previous_key);
         let copy = public_key.to_owned();
         let gap = metrics.space(spacing::TIGHT);
         let mut actions = div()
@@ -355,7 +404,18 @@ impl ShelluneView {
                                 .book
                                 .hosts()
                                 .iter()
-                                .filter(|h| h.managed_key_id() == Some(key_id))
+                                .filter(|h| {
+                                    let eff_key = shellune_core::resolve_effective_host(
+                                        h,
+                                        &view.groups,
+                                        shellune_core::GlobalHostDefaults::default(),
+                                    )
+                                    .managed_key_id;
+                                    eff_key == Some(key_id)
+                                        || (previous_key.is_some()
+                                            && h.managed_key_id().is_none()
+                                            && eff_key == previous_key)
+                                })
                                 .map(HostConfig::id)
                                 .collect();
                             view.open_deploy_key_modal(Some(key_id), preselected, cx);

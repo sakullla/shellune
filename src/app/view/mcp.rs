@@ -3813,6 +3813,25 @@ impl ShelluneView {
         ))
     }
 
+    fn resolve_connection_for_mcp_review(
+        &self,
+        record: shellune_core::ConnectionRecord,
+    ) -> shellune_core::ConnectionRecord {
+        match record {
+            shellune_core::ConnectionRecord::Ssh(host) => {
+                let global = shellune_core::GlobalHostDefaults {
+                    connection: self.connection_defaults(),
+                    security_profile: self.ssh_security_profile(),
+                    auto_reconnect: self.auto_reconnect_config(),
+                };
+                let effective = shellune_core::resolve_effective_host(&host, &self.groups, global);
+                let resolved = effective.apply_to(&host).unwrap_or(host);
+                shellune_core::ConnectionRecord::Ssh(resolved)
+            }
+            other => other,
+        }
+    }
+
     /// Preflights a saved host for `connect_host`, returning only desensitized metadata (R7, R11).
     fn mcp_preflight_connect_host(&self, host_id: &str) -> Result<McpHostSummary, McpBackendError> {
         let Some(id) = parse_host_id(host_id) else {
@@ -3825,7 +3844,20 @@ impl ShelluneView {
                 host_id: host_id.to_owned(),
             });
         };
-        McpHostSummary::for_review(&record, |id| self.book.connection(id))
+        let resolved = self.resolve_connection_for_mcp_review(record);
+        McpHostSummary::for_review(&resolved, |id| {
+            self.book
+                .connection(id)
+                .map(|hop| self.resolve_connection_for_mcp_review(hop))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mcp_preflight_connect_host_for_test(
+        &self,
+        host_id: &str,
+    ) -> Result<McpHostSummary, McpBackendError> {
+        self.mcp_preflight_connect_host(host_id)
     }
 
     /// Opens a saved host connection via Shellune's native local Vault/auth UI

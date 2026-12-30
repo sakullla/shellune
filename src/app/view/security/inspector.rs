@@ -492,6 +492,7 @@ impl ShelluneView {
             SecurityRecord::Key(id) => self.referencing_groups(Some(id), None),
             SecurityRecord::Credential(id) => self.referencing_groups(None, Some(id)),
         };
+        let total_references = hosts.len() + groups.len();
         let mut column = div()
             .flex()
             .flex_col()
@@ -507,7 +508,7 @@ impl ShelluneView {
                 div()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(format!("{}  {}", strings.referenced_by, hosts.len())),
+                    .child(format!("{}  {}", strings.referenced_by, total_references)),
             );
         if !groups.is_empty() {
             let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());

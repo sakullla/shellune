@@ -24,6 +24,8 @@ pub(crate) struct GroupDefaultsModal {
     pub(crate) draft: GroupDefaultsDraft,
     user: Entity<TextField>,
     identity_file: Entity<TextField>,
+    jump_filter: Entity<TextField>,
+    jump_list_scroll: ScrollHandle,
     proxy_host: Entity<TextField>,
     proxy_port: Entity<TextField>,
     proxy_user: Entity<TextField>,
@@ -40,6 +42,7 @@ impl GroupDefaultsModal {
         *handle == self.focus
             || self.user.read(cx).focus_handle() == handle
             || self.identity_file.read(cx).focus_handle() == handle
+            || self.jump_filter.read(cx).focus_handle() == handle
             || self.proxy_host.read(cx).focus_handle() == handle
             || self.proxy_port.read(cx).focus_handle() == handle
             || self.proxy_user.read(cx).focus_handle() == handle
@@ -82,6 +85,10 @@ impl ShelluneView {
         let user = cx.new(|cx| TextField::with_text(user_placeholder, draft.user(), cx));
         let identity_file =
             cx.new(|cx| TextField::with_text(inherit_placeholder, draft.identity_file(), cx));
+        let jump_search_placeholder = copy::ux_for(self.workspace.locale()).host_jump_search;
+        let jump_filter = cx.new(|cx| TextField::with_text(jump_search_placeholder, "", cx));
+        cx.observe(&jump_filter, |_view, _field, cx| cx.notify())
+            .detach();
         let proxy_host = cx.new(|cx| {
             TextField::with_text(
                 copy::proxy().host_label,
@@ -133,6 +140,8 @@ impl ShelluneView {
             draft,
             user,
             identity_file,
+            jump_filter,
+            jump_list_scroll: ScrollHandle::new(),
             proxy_host,
             proxy_port,
             proxy_user,
@@ -634,35 +643,119 @@ impl ShelluneView {
                 );
             }
         }
-        let available_hops: Vec<(HostId, String)> = self
+        let available_hops: Vec<(HostId, String, String)> = self
             .book
             .hosts()
             .iter()
             .filter(|h| !jumps.is_some_and(|list| list.contains(&h.id())))
-            .map(|h| (h.id(), h.name().to_owned()))
+            .map(|h| (h.id(), h.name().to_owned(), self.saved_ssh_target(h)))
             .collect();
         if !available_hops.is_empty() {
-            let mut add_row = div()
+            let query = modal.jump_filter.read(cx).text().trim().to_lowercase();
+            let filtered_hops: Vec<(HostId, String, String)> = available_hops
+                .into_iter()
+                .filter(|(_, name, target)| {
+                    query.is_empty()
+                        || name.to_lowercase().contains(&query)
+                        || target.to_lowercase().contains(&query)
+                })
+                .collect();
+            let mut picker = div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE));
-            for (idx, (hop_id, hop_name)) in available_hops.into_iter().take(8).enumerate() {
-                let selector = format!("group.defaults.jump.add.{idx}");
-                add_row = add_row.child(
-                    components::compact_button(format!("+ {hop_name}"), Variant::Ghost, metrics)
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(move || selector.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(m) = this.group_defaults_modal.as_mut() {
-                                m.draft.add_jump(hop_id);
-                                m.error = None;
-                                cx.notify();
-                            }
-                        })),
+                .flex_col()
+                .gap(metrics.space(spacing::HAIRLINE))
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .debug_selector(|| "group.defaults.jump.search".to_owned())
+                        .child(modal.jump_filter.clone()),
                 );
+            if filtered_hops.is_empty() {
+                picker = picker.child(
+                    div()
+                        .px(metrics.space(spacing::TIGHT))
+                        .py(metrics.space(spacing::HAIRLINE))
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "group.defaults.jump.none".to_owned())
+                        .child(ux.host_jump_no_match),
+                );
+            } else {
+                let hover = theme::swatch(palette::SURFACE_HOVER);
+                let mut list = div()
+                    .id("group.defaults.jump.options")
+                    .debug_selector(|| "group.defaults.jump.options".to_owned())
+                    .flex()
+                    .flex_col()
+                    .gap(px(components::HAIRLINE_WIDTH))
+                    .w_full()
+                    .p(metrics.space(spacing::HAIRLINE))
+                    .rounded(metrics.radius_small())
+                    .bg(theme::swatch(palette::CANVAS))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .max_h(metrics.scale(168.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&modal.jump_list_scroll);
+                for (idx, (hop_id, hop_name, hop_target)) in filtered_hops.into_iter().enumerate() {
+                    let selector = format!("group.defaults.jump.add.{idx}");
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector.clone())
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(metrics.space(spacing::TIGHT))
+                            .h(metrics.compact_control_height())
+                            .px(metrics.space(spacing::TIGHT))
+                            .rounded(metrics.radius_small())
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child(icons::icon(
+                                Icon::Plus,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::TEXT_MUTED),
+                            ))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(metrics.scale(200.0))
+                                    .truncate()
+                                    .text_size(metrics.label_size())
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .child(SharedString::from(hop_name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(crate::app::terminal::monospace_family())
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(SharedString::from(hop_target)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(m) = this.group_defaults_modal.as_mut() {
+                                    m.draft.add_jump(hop_id);
+                                    m.error = None;
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                picker = picker.child(div().relative().w_full().child(list).child(
+                    crate::app::scrollbar::bar(
+                        "group.defaults.jump.scrollbar",
+                        modal.jump_list_scroll.clone(),
+                    ),
+                ));
             }
-            jump_section = jump_section.child(add_row);
+            jump_section = jump_section.child(picker);
         }
 
         // Proxy kind & fields + ProxyCommand

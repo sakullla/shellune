@@ -561,31 +561,35 @@ impl ShelluneView {
 
     /// Chooses how the host in the dialog signs in.
     fn set_host_auth(&mut self, kind: AuthMethodKind, cx: &mut Context<Self>) {
-        if let Some(draft) = self.hosts.draft_mut()
-            && draft.set_auth(kind)
-        {
-            let saved = draft.has_saved_secret();
-            let strings = self.strings();
-            let placeholder = if saved {
-                strings.host_secret_saved_placeholder
-            } else if kind.needs_passphrase() {
-                strings.host_secret_passphrase
-            } else {
-                strings.auth_password
-            };
-            if let Some(fields) = &self.host_fields {
-                fields
-                    .secret
-                    .update(cx, |field, cx| field.set_placeholder(placeholder, cx));
+        self.host_auth_touched = true;
+        if let Some(draft) = self.hosts.draft_mut() {
+            let cleared_inherit = draft.set_inherit_auth(false);
+            if draft.set_auth(kind) || cleared_inherit {
+                let saved = draft.has_saved_secret();
+                let strings = self.strings();
+                let placeholder = if saved {
+                    strings.host_secret_saved_placeholder
+                } else if kind.needs_passphrase() {
+                    strings.host_secret_passphrase
+                } else {
+                    strings.auth_password
+                };
+                if let Some(fields) = &self.host_fields {
+                    fields
+                        .secret
+                        .update(cx, |field, cx| field.set_placeholder(placeholder, cx));
+                }
+                self.mark_host_draft_dirty();
+                self.clear_resolved_host_validation(cx);
+                cx.notify();
             }
-            self.mark_host_draft_dirty();
-            self.clear_resolved_host_validation(cx);
-            cx.notify();
         }
     }
 
     fn toggle_remember(&mut self, cx: &mut Context<Self>) {
+        self.host_auth_touched = true;
         if let Some(draft) = self.hosts.draft_mut() {
+            draft.set_inherit_auth(false);
             let remember = !draft.remember();
             draft.set_remember(remember);
             self.mark_host_draft_dirty();
@@ -959,7 +963,10 @@ impl ShelluneView {
     }
 
     /// Effective group defaults inherited by the host form's current group path, if any (R5).
-    fn inherited_group_defaults(&self, draft: &HostDraft) -> Option<shellune_core::EffectiveHost> {
+    pub(super) fn inherited_group_defaults(
+        &self,
+        draft: &HostDraft,
+    ) -> Option<shellune_core::EffectiveHost> {
         let path = draft.parsed_group_path()?;
         Some(shellune_core::resolve_group_defaults(
             &path,
@@ -973,7 +980,10 @@ impl ShelluneView {
     }
 
     /// Formats a `FieldSource::Group` provenance string in the active window locale (R5).
-    fn inherited_group_label(&self, source: &shellune_core::FieldSource) -> Option<String> {
+    pub(super) fn inherited_group_label(
+        &self,
+        source: &shellune_core::FieldSource,
+    ) -> Option<String> {
         let shellune_core::FieldSource::Group(path) = source else {
             return None;
         };
@@ -1042,26 +1052,47 @@ impl ShelluneView {
         let proxy_set = draft.proxy().is_set();
         let command_set = !draft.text(HostField::ProxyCommand).trim().is_empty();
         let proxy_strings = copy::proxy_for(self.workspace.locale());
-        column = column.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(metrics.scale(spacing::NARROW))
-                .mt(metrics.scale(spacing::TIGHT))
-                .debug_selector(|| "hosts.proxy".to_owned())
-                .child(components::form_label(proxy_strings.section, metrics))
-                .child(self.proxy_section(
-                    ProxyForm::Host,
-                    command_set && !proxy_set,
-                    [
-                        self.dialog_field(fields, HostField::ProxyHost, None, 0.72),
-                        self.dialog_field(fields, HostField::ProxyPort, None, 0.28),
-                        self.dialog_field(fields, HostField::ProxyUser, None, 1.0),
-                    ],
-                    window,
-                    cx,
-                )),
-        );
+        let mut proxy_block = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.scale(spacing::NARROW))
+            .mt(metrics.scale(spacing::TIGHT))
+            .debug_selector(|| "hosts.proxy".to_owned())
+            .child(components::form_label(proxy_strings.section, metrics))
+            .child(self.proxy_section(
+                ProxyForm::Host,
+                command_set && !proxy_set,
+                [
+                    self.dialog_field(fields, HostField::ProxyHost, None, 0.72),
+                    self.dialog_field(fields, HostField::ProxyPort, None, 0.28),
+                    self.dialog_field(fields, HostField::ProxyUser, None, 1.0),
+                ],
+                window,
+                cx,
+            ));
+        if !proxy_set
+            && !command_set
+            && let Some(eff) = self.inherited_group_defaults(draft)
+            && let Some(inherited_proxy) = eff.proxy.as_ref()
+            && let Some(src) = eff
+                .proxy_source
+                .as_ref()
+                .and_then(|source| self.inherited_group_label(source))
+        {
+            let summary = format!(
+                "{} {} · {src}",
+                inherited_proxy.kind().label(),
+                inherited_proxy.endpoint()
+            );
+            proxy_block = proxy_block.child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(|| "hosts.proxy.inherited".to_owned())
+                    .child(SharedString::from(summary)),
+            );
+        }
+        column = column.child(proxy_block);
         if proxy_set && !command_set {
             column = column.child(
                 components::form_cell(1.0, components::FORM_FIELD_MIN_WIDTH, metrics)
@@ -1473,8 +1504,12 @@ impl ShelluneView {
                 HostField::ProxyCommand => eff
                     .proxy_command
                     .as_deref()
-                    .and(eff.proxy_source.as_ref())
-                    .and_then(|src| self.inherited_group_label(src)),
+                    .zip(
+                        eff.proxy_command_source
+                            .as_ref()
+                            .and_then(|src| self.inherited_group_label(src)),
+                    )
+                    .map(|(value, src)| format!("{value} · {src}")),
                 _ => None,
             };
             if let Some(note) = inherited_note {
@@ -1556,6 +1591,105 @@ impl ShelluneView {
             .managed_key_id()
             .or_else(|| inherited.as_ref().and_then(|eff| eff.managed_key_id));
         let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+        if self.host_draft_inherits_group_auth(draft)
+            && let Some((kind, source)) = inherited_auth
+        {
+            let method_name = MethodChoice::from_kind(kind).label(strings);
+            let mut detail_parts = vec![method_name.to_owned()];
+            if let Some(eff) = inherited.as_ref() {
+                if let Some(key_id) = eff.managed_key_id
+                    && let Some(name) = self
+                        .security
+                        .content()
+                        .and_then(|v| v.key(key_id))
+                        .map(|k| k.meta().name().to_owned())
+                {
+                    detail_parts.push(name);
+                } else if let Some(cred_id) = eff.credential_id
+                    && let Some(name) = self
+                        .security
+                        .content()
+                        .and_then(|v| v.credential(cred_id))
+                        .map(|c| c.meta().name().to_owned())
+                {
+                    detail_parts.push(name);
+                } else if let Some(identity) = eff.identity_file.as_deref() {
+                    detail_parts.push(identity.to_owned());
+                }
+            }
+            detail_parts.push(source);
+            let summary = detail_parts.join(" · ");
+            return column.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .px(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::TIGHT))
+                    .rounded(metrics.radius_small())
+                    .bg(theme::swatch_over(palette::SURFACE_HOVER, palette::OVERLAY))
+                    .debug_selector(|| "hosts.auth.inherited".to_owned())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(summary)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(metrics.space(spacing::HAIRLINE))
+                            .when_some(deploy_host_id, |row, host_id| {
+                                row.child(
+                                    components::icon_label_button(
+                                        Icon::Upload,
+                                        minimal.deploy_key_action,
+                                        Variant::Ghost,
+                                        metrics,
+                                    )
+                                    .h(metrics.compact_control_height())
+                                    .id("hosts.auth.deploy_key")
+                                    .debug_selector(|| "hosts.auth.deploy_key".to_owned())
+                                    .on_click(cx.listener(
+                                        move |this, _event, _window, cx| {
+                                            this.open_deploy_key_modal(
+                                                deploy_key_id,
+                                                vec![host_id],
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                components::compact_button(
+                                    strings.host_edit,
+                                    Variant::Ghost,
+                                    metrics,
+                                )
+                                .id("hosts.auth.inherit.toggle")
+                                .debug_selector(|| "hosts.auth.inherit.toggle".to_owned())
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.host_auth_touched = true;
+                                        if let Some(draft) = this.hosts.draft_mut()
+                                            && draft.set_inherit_auth(false)
+                                        {
+                                            this.mark_host_draft_dirty();
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
         column = column.child(
             div()
                 .flex()
@@ -1609,19 +1743,7 @@ impl ShelluneView {
                             )
                         }),
                 )
-                .when_some(inherited_auth, |col, (kind, source)| {
-                    let inheriting = draft.inherits_auth();
-                    let method_name = MethodChoice::from_kind(kind).label(strings);
-                    let summary = if inheriting {
-                        format!("{method_name} · {source}")
-                    } else {
-                        source
-                    };
-                    let toggle_label = if inheriting {
-                        strings.host_edit
-                    } else {
-                        minimal.inherited_use_default
-                    };
+                .when_some(inherited_auth, |col, (_kind, source)| {
                     col.child(
                         div()
                             .flex()
@@ -1635,20 +1757,27 @@ impl ShelluneView {
                                     .min_w_0()
                                     .text_size(metrics.caption_size())
                                     .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(SharedString::from(summary)),
+                                    .child(SharedString::from(source)),
                             )
                             .child(
-                                components::compact_button(toggle_label, Variant::Ghost, metrics)
-                                    .id("hosts.auth.inherit.toggle")
-                                    .debug_selector(|| "hosts.auth.inherit.toggle".to_owned())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                components::compact_button(
+                                    minimal.inherited_use_default,
+                                    Variant::Ghost,
+                                    metrics,
+                                )
+                                .id("hosts.auth.inherit.toggle")
+                                .debug_selector(|| "hosts.auth.inherit.toggle".to_owned())
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.host_auth_touched = true;
                                         if let Some(draft) = this.hosts.draft_mut()
-                                            && draft.set_inherit_auth(!inheriting)
+                                            && draft.set_inherit_auth(true)
                                         {
                                             this.mark_host_draft_dirty();
                                             cx.notify();
                                         }
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                 }),
@@ -1862,12 +1991,14 @@ impl ShelluneView {
                                         ))
                                     })
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        if let Some(draft) = this.hosts.draft_mut()
-                                            && draft.set_managed_key(Some(id))
-                                        {
-                                            this.host_draft_dirty = true;
-                                            this.host_confirm_discard = false;
-                                            this.clear_resolved_host_validation(cx);
+                                        this.host_auth_touched = true;
+                                        if let Some(draft) = this.hosts.draft_mut() {
+                                            let cleared_inherit = draft.set_inherit_auth(false);
+                                            if draft.set_managed_key(Some(id)) || cleared_inherit {
+                                                this.host_draft_dirty = true;
+                                                this.host_confirm_discard = false;
+                                                this.clear_resolved_host_validation(cx);
+                                            }
                                         }
                                         cx.notify();
                                     })),
@@ -2133,13 +2264,15 @@ impl ShelluneView {
                                         ))
                                     })
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.host_auth_touched = true;
                                         if let Some(draft) = this.hosts.draft_mut() {
+                                            let cleared_inherit = draft.set_inherit_auth(false);
                                             // Choosing a record again goes back to a typed
                                             // password, which is the other way this method
                                             // signs in.
                                             let next =
                                                 (draft.credential_id() != Some(id)).then_some(id);
-                                            if draft.set_credential(next) {
+                                            if draft.set_credential(next) || cleared_inherit {
                                                 this.host_draft_dirty = true;
                                                 this.host_confirm_discard = false;
                                                 this.clear_resolved_host_validation(cx);
@@ -4785,6 +4918,7 @@ impl ShelluneView {
                 group_field.update(cx, |f, cx| f.set_text(next, cx));
             }
             if changed {
+                self.sync_host_group_auth_inheritance();
                 self.mark_host_draft_dirty();
                 self.set_host_field_invalid(Ok(HostField::Group), false, cx);
                 self.clear_stale_host_validation(Ok(HostField::Group), false, cx);

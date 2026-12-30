@@ -611,8 +611,21 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
     assert_eq!(bounds_of(cx, "header.title").origin, title);
     click(cx, "hosts.view.all");
 
-    // R5: Group default configuration modal, persistence (v2), and host dialog inheritance.
+    // R5: Group default configuration modal, persistence (v2), >8 jump picker,
+    // host dialog auth/proxy/proxy_command inheritance, jump loop rejection,
+    // main-path tab accent, palette jump count, and MCP preflight resolution.
     let prod = shellune_core::GroupPath::parse("Prod").expect("group path");
+    // Host index 9 (`node-0010`, 10th host) is ungrouped and past the old `.take(8)` cap.
+    let hop_10 = cx.update(|_, app| {
+        view.read(app)
+            .book()
+            .hosts()
+            .get(9)
+            .cloned()
+            .expect("at least 10 deterministic hosts")
+    });
+    let hop_10_name = hop_10.name().to_owned();
+    let hop_10_id = hop_10.id();
     cx.update(|window, app| {
         view.update(app, |view, cx| {
             view.open_group_defaults_dialog(prod.clone(), window, cx);
@@ -622,6 +635,40 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
     assert!(cx.debug_bounds("group.defaults.body").is_some());
     click(cx, "group.defaults.user");
     cx.simulate_input("ops");
+    // Configure group default auth (Agent) to test inherit_auth defaulting & collapse.
+    scroll_wholly_into_view(
+        cx,
+        "group.defaults.dialog.body",
+        "group.defaults.auth.Agent",
+    );
+    click(cx, "group.defaults.auth.Agent");
+    // P1 regression: jump host picker exposes 9th+ host without `.take(8)` truncation
+    // and supports keyword filtering to pick the 10th host (`hop_10`).
+    scroll_wholly_into_view(
+        cx,
+        "group.defaults.dialog.body",
+        "group.defaults.jump.search",
+    );
+    click(cx, "group.defaults.jump.search");
+    cx.simulate_input(&hop_10_name);
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("group.defaults.jump.add.0").is_some(),
+        "10th host is reachable in group defaults jump picker via search"
+    );
+    click(cx, "group.defaults.jump.add.0");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("group.defaults.jump.hop.0").is_some(),
+        "10th host added to group default jump chain"
+    );
+    scroll_wholly_into_view(
+        cx,
+        "group.defaults.dialog.body",
+        "group.defaults.proxy_command",
+    );
+    click(cx, "group.defaults.proxy_command");
+    cx.simulate_input("ssh -W %h:%p gw.internal");
     scroll_wholly_into_view(
         cx,
         "group.defaults.dialog.body",
@@ -634,6 +681,12 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
         "group.defaults.reconnect.enabled",
     );
     click(cx, "group.defaults.reconnect.enabled");
+    scroll_wholly_into_view(
+        cx,
+        "group.defaults.dialog.body",
+        "group.defaults.accent.Teal",
+    );
+    click(cx, "group.defaults.accent.Teal");
     click(cx, "group.defaults.save");
     cx.run_until_parked();
     assert!(cx.debug_bounds("group.defaults.body").is_none());
@@ -647,8 +700,16 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
             .and_then(shellune_core::GroupDefaults::user),
         Some("ops")
     );
-    // Opening a new host inside `Prod` shows the inherited user note and saves without
-    // requiring a redundant host-level username; per-tab numeric badges are gone.
+    assert_eq!(
+        reloaded_groups
+            .defaults_for(&prod)
+            .and_then(shellune_core::GroupDefaults::jumps),
+        Some(&[hop_10_id][..])
+    );
+
+    // Opening a new host inside `Prod` defaults `inherit_auth = true`, collapses explicit
+    // auth inputs, shows inherited user & ProxyCommand provenance, and preserves
+    // `host.auth() == None` on save.
     cx.update(|_, app| {
         view.update(app, |view, cx| {
             view.open_create_host_in_group(Some(prod.clone()), cx);
@@ -659,10 +720,32 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
         cx.debug_bounds("hosts.field.user.inherited").is_some(),
         "blank user field shows inherited group provenance"
     );
+    assert!(
+        cx.debug_bounds("hosts.auth.inherited").is_some(),
+        "new host in group with default auth shows inherited auth summary"
+    );
+    assert!(
+        cx.debug_bounds("hosts.auth.hint").is_none(),
+        "explicit auth method/secret inputs are collapsed while inheriting group auth"
+    );
+    // Toggling override expands explicit auth controls; toggling back re-collapses them.
+    click(cx, "hosts.auth.inherit.toggle");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("hosts.auth.hint").is_some());
+    click(cx, "hosts.auth.inherit.toggle");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("hosts.auth.hint").is_none());
+
     click(cx, "hosts.editor.advanced");
     assert!(
         cx.debug_bounds("hosts.editor.tab.general.count").is_none(),
         "numeric tab badges are removed"
+    );
+    click(cx, "hosts.editor.tab.network");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("hosts.field.proxy.inherited").is_some(),
+        "ProxyCommand shows inherited provenance from eff.proxy_command_source"
     );
     click(cx, "hosts.field.address");
     cx.simulate_input("db-inherit.internal");
@@ -670,7 +753,7 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("hosts.editor.body").is_none(),
-        "host inheriting group default user saves cleanly"
+        "host inheriting group default user and auth saves cleanly"
     );
     let saved_inherited = cx.update(|_, app| {
         view.read(app)
@@ -681,17 +764,200 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
             .cloned()
     });
     let saved_inherited = saved_inherited.expect("inherited host saved");
+    assert_eq!(
+        saved_inherited.auth(),
+        None,
+        "saving new host in group with default auth preserves auth=None inheritance"
+    );
     let effective = shellune_core::resolve_effective_host(
         &saved_inherited,
         &reloaded_groups,
         shellune_core::GlobalHostDefaults::default(),
     );
     assert_eq!(effective.user.as_deref(), Some("ops"));
+    assert_eq!(effective.auth, Some(shellune_core::AuthMethodKind::Agent));
+    assert_eq!(effective.jumps, vec![hop_10_id]);
+    assert_eq!(effective.accent_color, Some(shellune_core::TabAccent::Teal));
     assert_eq!(
         effective.security_profile,
         shellune_core::SshSecurityProfile::StrictPostQuantum
     );
     assert!(effective.auto_reconnect.enabled);
+
+    // P1 regression: a new host created with no initial group automatically enables
+    // `inherit_auth = true` when first assigned to a group with default auth (while auth
+    // has not been manually edited).
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.open_create_host_in_group(None, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("hosts.auth.hint").is_some());
+    click(cx, "hosts.editor.advanced");
+    click(cx, "hosts.field.group");
+    cx.simulate_input("Prod");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("hosts.auth.inherited").is_some()
+            && cx.debug_bounds("hosts.auth.hint").is_none(),
+        "typing a group with default auth onto a fresh host enables auth inheritance"
+    );
+    click(cx, "hosts.editor.close");
+    cx.run_until_parked();
+    if cx.debug_bounds("hosts.discard.ok").is_some() {
+        click(cx, "hosts.discard.ok");
+        cx.run_until_parked();
+    }
+
+    // P1 regression: Proxy (SOCKS5) inheritance provenance renders in `hosts.proxy.inherited`.
+    let proxy_group = shellune_core::GroupPath::parse("ProxyGroup").expect("group path");
+    let mut with_proxy = reloaded_groups.clone();
+    with_proxy.insert(&proxy_group).expect("insert ProxyGroup");
+    let mut proxy_defaults = shellune_core::GroupDefaults::new();
+    proxy_defaults
+        .set_proxy(Some(
+            shellune_core::ProxyConfig::new(
+                shellune_core::ProxyKind::Socks5,
+                "socks.internal",
+                1080,
+            )
+            .expect("valid proxy"),
+        ))
+        .expect("set proxy default");
+    with_proxy
+        .set_defaults(&proxy_group, Some(proxy_defaults))
+        .expect("save proxy defaults");
+    shellune_storage::GroupStore::at(dir.path())
+        .save(&with_proxy)
+        .expect("persist proxy defaults");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.apply_hub_broadcast(crate::app::hub::HubBroadcast::Stores, cx);
+            view.open_create_host_in_group(Some(proxy_group.clone()), cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "hosts.editor.advanced");
+    click(cx, "hosts.editor.tab.network");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("hosts.proxy.inherited").is_some(),
+        "inherited SOCKS5/HTTP proxy displays group provenance"
+    );
+    click(cx, "hosts.editor.close");
+    cx.run_until_parked();
+
+    // P1 regression: moving `hop_10` (which is `Prod`'s default jump host) into `Prod`
+    // creates a cross-group jump loop and is rejected at save time with a visible error.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.open_edit_host(&hop_10, cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "hosts.editor.advanced");
+    click(cx, "hosts.field.group");
+    cx.simulate_input("Prod");
+    click(cx, "hosts.save");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("hosts.editor.body").is_some(),
+        "cross-group jump loop refuses save and keeps host dialog open"
+    );
+    assert!(
+        cx.debug_bounds("hosts.message").is_some(),
+        "cross-group jump loop displays readable error banner"
+    );
+    click(cx, "hosts.editor.close");
+    cx.run_until_parked();
+    if cx.debug_bounds("hosts.discard.ok").is_some() {
+        click(cx, "hosts.discard.ok");
+        cx.run_until_parked();
+    }
+    assert!(
+        cx.debug_bounds("hosts.editor.body").is_none(),
+        "host editor closed after discarding loop edit"
+    );
+
+    // Sibling consumers: palette jump count & MCP preflight review fingerprint reflect
+    // group-inherited settings.
+    cx.update(|_, app| {
+        let current = view.read(app);
+        let entry = current
+            .palette_entries_for_test()
+            .into_iter()
+            .find(|e| e.command == crate::app::palette::Command::Connect(saved_inherited.id()))
+            .expect("saved host in palette");
+        assert!(
+            entry.detail.contains("jump") || entry.detail.contains("跳板"),
+            "palette detail reflects group-inherited jump count: {}",
+            entry.detail
+        );
+        let before_fp = current
+            .mcp_preflight_connect_host_for_test(&saved_inherited.id().to_string())
+            .expect("mcp preflight succeeds")
+            .review_fingerprint;
+        assert!(before_fp.is_some());
+    });
+
+    // P2 regression: main connection path (`open_remote` -> `session_for_form`) applies
+    // group default tab `accent_color`.
+    let before_fp = cx.update(|_, app| {
+        view.read(app)
+            .mcp_preflight_connect_host_for_test(&saved_inherited.id().to_string())
+            .expect("preflight")
+            .review_fingerprint
+    });
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.open_remote(&saved_inherited, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let current = view.read(app);
+        let session_id = current
+            .workspace()
+            .sessions()
+            .items()
+            .iter()
+            .find(|s| {
+                matches!(
+                    s.kind(),
+                    shellune_core::SessionKind::Remote { host } if *host == saved_inherited.id()
+                )
+            })
+            .map(shellune_core::Session::id)
+            .expect("main connection path registered remote session");
+        let tab_id = current
+            .workspace()
+            .tab_of_session(session_id)
+            .expect("tab for remote session");
+        assert_eq!(
+            current.workspace().tab_accent(tab_id),
+            Some(shellune_core::TabAccent::Teal),
+            "main connection path applies group default accent_color to the new tab"
+        );
+    });
+    // Close the test remote session and return to Home before cleanup.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            let ids: Vec<_> = view
+                .workspace()
+                .sessions()
+                .items()
+                .iter()
+                .map(shellune_core::Session::id)
+                .collect();
+            for id in ids {
+                view.close_session(id, cx);
+            }
+        });
+    });
+    click(cx, "nav.hosts");
+    cx.run_until_parked();
+
     // Clear group defaults back to version 1 and remove the temporary test host so
     // subsequent row-count assertions stay exact.
     cx.update(|window, app| {
@@ -702,6 +968,19 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
     cx.run_until_parked();
     click(cx, "group.defaults.clear");
     cx.run_until_parked();
+    let after_fp = cx.update(|_, app| {
+        view.read(app)
+            .mcp_preflight_connect_host_for_test(&saved_inherited.id().to_string())
+            .expect("preflight after clearing group defaults")
+            .review_fingerprint
+    });
+    assert_ne!(
+        before_fp, after_fp,
+        "MCP preflight review fingerprint changes when inherited group defaults change"
+    );
+    shellune_storage::GroupStore::at(dir.path())
+        .save(&shellune_core::GroupBook::new())
+        .expect("reset groups");
     assert_eq!(
         shellune_storage::GroupStore::at(dir.path())
             .load()

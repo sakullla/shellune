@@ -65,9 +65,13 @@ locale_table! {
         deploy_key_status_deployed: "Deployed", "已部署";
         deploy_key_status_present: "Already present", "已存在";
         deploy_key_status_verified: "Verified", "已验证生效";
+        deploy_key_status_verify_failed: "Verification failed", "验证失败";
+        deploy_key_status_unverified: "Not verified", "未验证";
         deploy_key_status_failed: "Failed", "部署失败";
         deploy_key_status_cancelled: "Cancelled", "已取消";
         deploy_key_switch_auth: "Switch host auth to this key", "将成功主机切绑为此密钥";
+        deploy_key_switch_auth_verified: "Switch verified hosts ({count}) to this key", "将已验证主机（{count}）切绑为此密钥";
+        deploy_key_unverified_warning: "Verification failed on {count} host(s). Check remote sshd or permissions before switching auth.", "{count} 台主机写入后验证未通过，切换认证前请先检查远端 sshd 或权限配置。";
         deploy_key_switched_notice: "Switched {count} host(s) to this Vault key", "已将 {count} 台主机切绑为此密钥";
         deploy_key_err_auth: "Authentication failed", "认证失败";
         deploy_key_err_permission: "Permission denied on ~/.ssh", "远端 ~/.ssh 权限不足";

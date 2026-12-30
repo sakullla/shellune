@@ -55,18 +55,43 @@ pub(crate) enum DeployHostState {
 }
 
 impl DeployHostState {
-    /// Whether this host now has the target key present and is eligible for auth switching.
+    /// Whether this host's public key is present AND passed post-deploy verification,
+    /// making it safe for one-click authentication switching.
     #[must_use]
-    pub(crate) const fn is_success(&self) -> bool {
-        matches!(self, Self::Deployed { .. } | Self::AlreadyPresent { .. })
+    pub(crate) const fn is_verified_success(&self) -> bool {
+        matches!(
+            self,
+            Self::Deployed { verified: true, .. } | Self::AlreadyPresent { verified: true, .. }
+        )
+    }
+
+    /// Whether the key was written or already present, but post-deploy verification did
+    /// not pass.
+    #[must_use]
+    pub(crate) const fn is_unverified_write(&self) -> bool {
+        matches!(
+            self,
+            Self::Deployed {
+                verified: false,
+                ..
+            } | Self::AlreadyPresent {
+                verified: false,
+                ..
+            }
+        )
     }
 }
 
 /// Test-only scripted outcome hook so headless UI tests can exercise multi-host status,
-/// cancellation, idempotent reporting, and auth switching without dialing a real server.
+/// cancellation, idempotent reporting, verification failure, and auth switching without
+/// dialing a real server.
 #[cfg(test)]
 pub(crate) type DeployTestRunner = Arc<
-    dyn Fn(HostId, &str, &AtomicBool) -> Result<(DeployKeyOutcome, bool), DeployKeyError>
+    dyn Fn(
+            HostId,
+            &str,
+            &AtomicBool,
+        ) -> Result<(DeployKeyOutcome, bool, Option<String>), DeployKeyError>
         + Send
         + Sync,
 >;
@@ -330,6 +355,14 @@ impl ShelluneView {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn deploy_key_selected_hosts_for_test(&self) -> Vec<HostId> {
+        self.deploy_key_modal
+            .as_ref()
+            .map(|m| m.selected_hosts.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     fn build_deploy_plan(
         &mut self,
         target: &HostConfig,
@@ -552,17 +585,11 @@ impl ShelluneView {
                         #[cfg(test)]
                         if let Some(runner) = runner {
                             return match runner(host_id, &key_line, &cancel_one) {
-                                Ok((DeployKeyOutcome::Deployed { .. }, verified)) => {
-                                    DeployHostState::Deployed {
-                                        verified,
-                                        detail: None,
-                                    }
+                                Ok((DeployKeyOutcome::Deployed { .. }, verified, detail)) => {
+                                    DeployHostState::Deployed { verified, detail }
                                 }
-                                Ok((DeployKeyOutcome::AlreadyPresent { .. }, verified)) => {
-                                    DeployHostState::AlreadyPresent {
-                                        verified,
-                                        detail: None,
-                                    }
+                                Ok((DeployKeyOutcome::AlreadyPresent { .. }, verified, detail)) => {
+                                    DeployHostState::AlreadyPresent { verified, detail }
                                 }
                                 Err(DeployKeyError::Cancelled) => DeployHostState::Cancelled,
                                 Err(err) => {
@@ -607,8 +634,9 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Switches authentication of all successfully deployed/present hosts to the deployed
-    /// Vault key in one click (R6).
+    /// Switches authentication of all verified deployed/present hosts to the deployed
+    /// Vault key in one click (R6). Hosts whose post-deploy verification did not pass
+    /// are intentionally skipped to avoid locking the user out.
     pub(crate) fn switch_deployed_hosts_to_key(&mut self, cx: &mut Context<Self>) {
         if self.refuse_save_while_unreadable(cx) {
             return;
@@ -618,7 +646,7 @@ impl ShelluneView {
             let ids: Vec<HostId> = modal
                 .results
                 .iter()
-                .filter(|(_, state)| state.is_success())
+                .filter(|(_, state)| state.is_verified_success())
                 .map(|(id, _)| *id)
                 .collect();
             Some((key_id, ids))
@@ -854,49 +882,76 @@ impl ShelluneView {
                 let id = host.id();
                 let checked = modal.selected_hosts.contains(&id);
                 let result = modal.results.get(&id);
-                let (status_label, status_tone) = match result {
-                    None => (None, Tone::Neutral),
+                let (status_label, status_tone, verify_detail) = match result {
+                    None => (None, Tone::Neutral, None),
                     Some(DeployHostState::Waiting) => (
                         Some(minimal.deploy_key_status_pending.to_owned()),
                         Tone::Neutral,
+                        None,
                     ),
-                    Some(DeployHostState::Running) => {
-                        (Some(minimal.deploy_key_running.to_owned()), Tone::Info)
-                    }
+                    Some(DeployHostState::Running) => (
+                        Some(minimal.deploy_key_running.to_owned()),
+                        Tone::Info,
+                        None,
+                    ),
                     Some(DeployHostState::Deployed { verified: true, .. }) => (
                         Some(format!(
                             "{} · {}",
                             minimal.deploy_key_status_deployed, minimal.deploy_key_status_verified
                         )),
                         Tone::Positive,
+                        None,
                     ),
                     Some(DeployHostState::Deployed {
-                        verified: false, ..
-                    }) => (
-                        Some(minimal.deploy_key_status_deployed.to_owned()),
-                        Tone::Positive,
-                    ),
+                        verified: false,
+                        detail,
+                    }) => {
+                        let suffix = if detail.is_some() {
+                            minimal.deploy_key_status_verify_failed
+                        } else {
+                            minimal.deploy_key_status_unverified
+                        };
+                        (
+                            Some(format!("{} · {suffix}", minimal.deploy_key_status_deployed)),
+                            Tone::Warning,
+                            detail.clone(),
+                        )
+                    }
                     Some(DeployHostState::AlreadyPresent { verified: true, .. }) => (
                         Some(format!(
                             "{} · {}",
                             minimal.deploy_key_status_present, minimal.deploy_key_status_verified
                         )),
                         Tone::Positive,
+                        None,
                     ),
                     Some(DeployHostState::AlreadyPresent {
-                        verified: false, ..
-                    }) => (
-                        Some(minimal.deploy_key_status_present.to_owned()),
-                        Tone::Neutral,
-                    ),
-                    Some(DeployHostState::Failed(reason)) => (Some(reason.clone()), Tone::Danger),
+                        verified: false,
+                        detail,
+                    }) => {
+                        let suffix = if detail.is_some() {
+                            minimal.deploy_key_status_verify_failed
+                        } else {
+                            minimal.deploy_key_status_unverified
+                        };
+                        (
+                            Some(format!("{} · {suffix}", minimal.deploy_key_status_present)),
+                            Tone::Warning,
+                            detail.clone(),
+                        )
+                    }
+                    Some(DeployHostState::Failed(reason)) => {
+                        (Some(reason.clone()), Tone::Danger, None)
+                    }
                     Some(DeployHostState::Cancelled) => (
                         Some(minimal.deploy_key_status_cancelled.to_owned()),
                         Tone::Warning,
+                        None,
                     ),
                 };
                 let selector = format!("security.deploy.host.{idx}");
                 let target_text = self.saved_ssh_target(host);
+                let tooltip_detail = verify_detail.clone();
                 host_list = host_list.child(
                     div()
                         .id(SharedString::from(format!("deploy-host-{id}")))
@@ -940,22 +995,37 @@ impl ShelluneView {
                                         .text_size(metrics.caption_size())
                                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                                         .child(SharedString::from(target_text)),
-                                ),
+                                )
+                                .when_some(verify_detail, |col, reason| {
+                                    col.child(
+                                        div()
+                                            .whitespace_normal()
+                                            .text_size(metrics.caption_size())
+                                            .text_color(Tone::Warning.text())
+                                            .debug_selector(move || {
+                                                format!("security.deploy.host.detail.{idx}")
+                                            })
+                                            .child(SharedString::from(reason)),
+                                    )
+                                }),
                         )
                         .when_some(status_label, |row, text| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .max_w(metrics.scale(220.0))
-                                    .truncate()
-                                    .text_size(metrics.caption_size())
-                                    .font_weight(metrics.medium_weight())
-                                    .text_color(status_tone.text())
-                                    .debug_selector(move || {
-                                        format!("security.deploy.host.status.{idx}")
-                                    })
-                                    .child(SharedString::from(text)),
-                            )
+                            let status_el = div()
+                                .id(SharedString::from(format!("deploy-host-status-{id}")))
+                                .flex_none()
+                                .max_w(metrics.scale(240.0))
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .font_weight(metrics.medium_weight())
+                                .text_color(status_tone.text())
+                                .debug_selector(move || {
+                                    format!("security.deploy.host.status.{idx}")
+                                })
+                                .when_some(tooltip_detail, |el, tip| {
+                                    el.tooltip(components::tooltip(tip))
+                                })
+                                .child(SharedString::from(text));
+                            row.child(status_el)
                         }),
                 );
             }
@@ -978,8 +1048,29 @@ impl ShelluneView {
             .values()
             .filter(|s| matches!(s, DeployHostState::Failed(_)))
             .count();
-        let success_count = deployed_count + present_count;
+        let verified_count = modal
+            .results
+            .values()
+            .filter(|s| s.is_verified_success())
+            .count();
+        let unverified_count = modal
+            .results
+            .values()
+            .filter(|s| s.is_unverified_write())
+            .count();
         if !modal.running && !modal.results.is_empty() {
+            if unverified_count > 0 {
+                body = body.child(
+                    components::banner(Tone::Warning, metrics)
+                        .debug_selector(|| "security.deploy.verify-warning".to_owned())
+                        .whitespace_normal()
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(SharedString::from(copy::fill(
+                            minimal.deploy_key_unverified_warning,
+                            &[("count", &unverified_count.to_string())],
+                        ))),
+                );
+            }
             let summary = copy::fill(
                 minimal.deploy_key_summary,
                 &[
@@ -988,6 +1079,14 @@ impl ShelluneView {
                     ("failed", &failed_count.to_string()),
                 ],
             );
+            let switch_label = if unverified_count > 0 {
+                copy::fill(
+                    minimal.deploy_key_switch_auth_verified,
+                    &[("count", &verified_count.to_string())],
+                )
+            } else {
+                minimal.deploy_key_switch_auth.to_owned()
+            };
             body = body.child(
                 div()
                     .flex()
@@ -1002,20 +1101,19 @@ impl ShelluneView {
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .child(SharedString::from(summary)),
                     )
-                    .when(success_count > 0 && modal.switched_count.is_none(), |row| {
-                        row.child(
-                            components::compact_button(
-                                minimal.deploy_key_switch_auth,
-                                Variant::Primary,
-                                metrics,
+                    .when(
+                        verified_count > 0 && modal.switched_count.is_none(),
+                        |row| {
+                            row.child(
+                                components::compact_button(switch_label, Variant::Primary, metrics)
+                                    .id("security.deploy.switch-auth")
+                                    .debug_selector(|| "security.deploy.switch-auth".to_owned())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.switch_deployed_hosts_to_key(cx);
+                                    })),
                             )
-                            .id("security.deploy.switch-auth")
-                            .debug_selector(|| "security.deploy.switch-auth".to_owned())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.switch_deployed_hosts_to_key(cx);
-                            })),
-                        )
-                    })
+                        },
+                    )
                     .when_some(modal.switched_count, |row, count| {
                         row.child(
                             div()
