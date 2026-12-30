@@ -695,7 +695,7 @@ impl ShelluneView {
         let list = self.mcp.audit_scroll.bounds();
         if self.mcp_running()
             || self.mcp.shared.borrow().handle.is_some()
-            || self.settings_page_id() != ("mcp-server", "mcp-server")
+            || self.settings_page_id() != ("workspace", "mcp-server")
             || !self.mcp.audit_open
             || !self.mcp.audit_clear_matches()
             || list.size.height <= px(0.)

@@ -174,7 +174,7 @@ async fn changing_a_shortcut_applies_at_once_and_the_palette_shows_it(cx: &mut T
     assert_eq!(destination_of(&view, cx), Destination::Settings);
 
     only_the_shortcuts_in_sight_are_built(cx, &view);
-    a_found_setting_is_marked_inside_its_card(cx);
+    a_found_setting_is_marked_inside_its_card(cx, &view);
     the_controls_of_a_card_stay_in_it_in_the_smallest_window(cx, &view);
 }
 
@@ -209,22 +209,116 @@ fn assert_clear_of_the_corners(fill: gpui::Bounds<Pixels>, card: gpui::Bounds<Pi
     );
 }
 
-fn a_found_setting_is_marked_inside_its_card(cx: &mut VisualTestContext) {
-    for (query, item, card) in [
-        ("desktop notifications", "desktop-notify", "notices"),
-        ("version", "version", "about"),
+fn a_found_setting_is_marked_inside_its_card(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+) {
+    // Settings sidebar consolidates 13 categories into 8 (R3).
+    for kept in [
+        "settings.category.appearance",
+        "settings.category.terminal",
+        "settings.category.connection",
+        "settings.category.keys",
+        "settings.category.workspace",
+        "settings.category.security",
+        "settings.category.data",
+        "settings.category.about",
+    ] {
+        assert!(
+            cx.debug_bounds(kept).is_some(),
+            "consolidated category {kept} must exist"
+        );
+    }
+    for removed in [
+        "settings.category.notices",
+        "settings.category.monitor",
+        "settings.category.mcp-server",
+        "settings.category.external-mcp",
+        "settings.category.sync",
+    ] {
+        assert!(
+            cx.debug_bounds(removed).is_none(),
+            "removed legacy category {removed} must not appear"
+        );
+    }
+
+    // Terminal defaults to collapsed Advanced settings & hidden on-demand preview (R3).
+    click(cx, "settings.category.terminal");
+    assert!(
+        cx.debug_bounds("settings.terminal.advanced.toggle")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("settings.page.scrollback").is_none());
+    assert!(cx.debug_bounds("settings.terminal.preview").is_none());
+    click(cx, "settings.terminal.preview.toggle");
+    assert!(cx.debug_bounds("settings.terminal.preview").is_some());
+    click(cx, "settings.terminal.preview.toggle");
+    assert!(cx.debug_bounds("settings.terminal.preview").is_none());
+
+    // Search hitting a collapsed Terminal advanced item auto-expands Advanced and marks it (R3).
+    click(cx, "settings.search.open");
+    cx.simulate_input("回滚");
+    cx.run_until_parked();
+    click(cx, "settings.search.result.scrollback");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).settings_page_id()),
+        ("terminal", "scrollback")
+    );
+    assert!(cx.debug_bounds("settings.page.scrollback").is_some());
+    assert!(cx.debug_bounds("settings.highlight.found").is_some());
+
+    // Search hitting merged items (Notices -> Appearance, WebDAV -> Data, MCP -> Workspace)
+    // lands on the consolidated category and highlights/opens the target (R3).
+    for (query, item, expected_category, card) in [
+        (
+            "desktop notifications",
+            "desktop-notify",
+            "appearance",
+            Some("notices"),
+        ),
+        ("WebDAV", "sync", "data", None),
+        ("MCP", "mcp-server", "workspace", None),
+        ("version", "version", "about", Some("about")),
     ] {
         click(cx, "settings.search.open");
         cx.simulate_input(query);
         cx.run_until_parked();
         click(cx, &format!("settings.search.result.{item}"));
         cx.run_until_parked();
-        assert_clear_of_the_corners(
-            bounds_of(cx, "settings.highlight.found"),
-            bounds_of(cx, card),
-            query,
+        assert_eq!(
+            cx.update(|_, app| view.read(app).settings_page_id()),
+            (expected_category, item),
+            "search {query} lands on ({expected_category}, {item})"
+        );
+        if let Some(card) = card {
+            assert_clear_of_the_corners(
+                bounds_of(cx, "settings.highlight.found"),
+                bounds_of(cx, card),
+                query,
+            );
+        }
+    }
+
+    // Security header exposes direct Vault shortcut (R3).
+    click(cx, "settings.category.security");
+    assert!(cx.debug_bounds("settings.security.open_vault").is_some());
+
+    // Appearance 6-step zoom control covers 90%..150% and updates active zoom (R1).
+    click(cx, "settings.category.appearance");
+    for idx in 0..Zoom::ALL.len() {
+        let sel = format!("settings.zoom.{idx}");
+        assert!(
+            cx.debug_bounds(Box::leak(sel.into_boxed_str())).is_some(),
+            "zoom step {idx} must render"
         );
     }
+    click(cx, "settings.zoom.4");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).workspace().zoom()),
+        Zoom::Larger
+    );
+    click(cx, "settings.zoom.1");
 }
 
 fn the_controls_of_a_card_stay_in_it_in_the_smallest_window(
@@ -238,7 +332,7 @@ fn the_controls_of_a_card_stay_in_it_in_the_smallest_window(
             &["settings.density", "settings.zoom", "settings.os_icons"][..],
         ),
         (
-            "notices",
+            "appearance",
             "notices",
             &["settings.notify.threshold", "settings.notify.long"],
         ),
@@ -252,13 +346,13 @@ fn the_controls_of_a_card_stay_in_it_in_the_smallest_window(
         ),
         ("connection", "triggers", &["settings.triggers.list"]),
         (
-            "monitor",
+            "connection",
             "monitor",
             &["settings.module.monitor.interval.more"],
         ),
-        ("sync", "sync-server", &["settings.sync.url"]),
+        ("data", "sync-server", &["settings.sync.url"]),
         (
-            "sync",
+            "data",
             "sync-data",
             &["settings.sync.actions", "settings.sync.passphrase"],
         ),
@@ -276,20 +370,41 @@ fn the_controls_of_a_card_stay_in_it_in_the_smallest_window(
                 });
             });
             cx.run_until_parked();
-            let card = bounds_of(cx, card);
+            let card_bounds = bounds_of(cx, card);
             let page = bounds_of(cx, "settings.scroll");
-            assert!(card.left() >= page.left() && card.right() <= page.right());
+            assert!(card_bounds.left() >= page.left() && card_bounds.right() <= page.right());
             for control in controls {
                 let at = bounds_of(cx, control);
                 assert!(
                     at.size.width > px(0.0)
-                        && at.left() >= card.left() + px(3.0)
-                        && at.right() <= card.right() - px(3.0),
-                    "{locale:?}: {control} {at:?} leaves {card:?}"
+                        && at.left() >= card_bounds.left() + px(3.0)
+                        && at.right() <= card_bounds.right() - px(3.0),
+                    "{locale:?}: {control} {at:?} leaves {card_bounds:?}"
                 );
             }
         }
     }
+    // Narrow folded category strip carries the 8 consolidated categories and handles 150% zoom (R1, R3).
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+    click(cx, "settings.category.appearance");
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_locale(Locale::English);
+            view.set_zoom_for_test(Zoom::ExtraLarge, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings.picker.category").is_some());
+    assert!(cx.debug_bounds("settings.category.notices").is_none());
+    let appearance = bounds_of(cx, "appearance");
+    let zoom_ctrl = bounds_of(cx, "settings.zoom");
+    assert!(
+        zoom_ctrl.left() >= appearance.left() + px(3.0)
+            && zoom_ctrl.right() <= appearance.right() - px(3.0),
+        "150% zoom control stays inside its card at 720x480 ({zoom_ctrl:?} vs {appearance:?})"
+    );
 }
 
 #[gpui::test]

@@ -225,7 +225,7 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::LOOSE))
+            .gap(metrics.space(components::SECTION_GAP_WIDE))
             .child(self.settings_group(
                 "monitor",
                 copy::workbench_ux::workbench_ux_for(locale).settings_monitor_panel,

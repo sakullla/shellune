@@ -216,7 +216,7 @@ impl ShelluneView {
             previous_offset: self.settings_scroll.offset().y,
         });
         self.ext_mcp.pending_remove = None;
-        self.settings_reveal(super::super::settings::Category::ExternalMcp);
+        self.settings_reveal(super::super::settings::Category::Workspace);
         self.ext_mcp_focus("settings.ext_mcp.editor.name");
         cx.notify();
     }

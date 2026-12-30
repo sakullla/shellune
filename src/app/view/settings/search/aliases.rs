@@ -15,8 +15,14 @@ pub(super) fn aliases(item: Item, locale: Locale) -> &'static str {
         (Item::UiDensity, Locale::English) => {
             "density interface density compact regular comfortable auto dpi adaptive layout"
         }
-        (Item::TextSize | Item::FontSize, Locale::Chinese) => "字号 字体 字体大小",
-        (Item::TextSize | Item::FontSize, Locale::English) => "font size text size",
+        (Item::TextSize, Locale::Chinese) => {
+            "字号 字体 字体大小 缩放 界面缩放 4k hidpi 90% 100% 115% 125% 135% 150%"
+        }
+        (Item::TextSize, Locale::English) => {
+            "font size text size zoom scale 4k hidpi 90% 100% 115% 125% 135% 150%"
+        }
+        (Item::FontSize, Locale::Chinese) => "字号 字体 字体大小",
+        (Item::FontSize, Locale::English) => "font size text size",
         (Item::TerminalPadding, Locale::Chinese) => "终端 内边距 边距 留白 紧凑 标准 宽松 网格",
         (Item::TerminalPadding, Locale::English) => {
             "terminal padding margin spacing compact regular relaxed grid"
@@ -137,11 +143,15 @@ pub(super) fn aliases(item: Item, locale: Locale) -> &'static str {
         (Item::Lock, _) => {
             "lock unlock biometric touch id master password idle timeout 锁定 解锁 生物识别 指纹 主密码 自动锁"
         }
-        (Item::BellNotice, _) => "bell sound notification indicator 响铃 提醒 标签页",
-        (Item::FinishedNotice, _) => {
-            "command completed indicator notification 命令 完成 提醒 标签页"
+        (Item::BellNotice, _) => {
+            "bell sound notification indicator notices 响铃 提醒 标签页 后台通知"
         }
-        (Item::DesktopNotify, _) => "notification desktop system alert 程序 桌面 通知 提醒",
+        (Item::FinishedNotice, _) => {
+            "command completed indicator notification notices 命令 完成 提醒 标签页 后台通知"
+        }
+        (Item::DesktopNotify, _) => {
+            "notification desktop system alert notices 程序 桌面 通知 提醒 后台通知"
+        }
         (Item::Shortcuts, _) => {
             "keyboard shortcut hotkey binding keymap rebind keys 快捷键 热键 键盘 绑定 改键"
         }

@@ -690,7 +690,8 @@ fn t7_external_mcp_defaults_to_ask_records_redacted_audit_and_respects_deny_and_
     // Blocked on the settings page, the tool is no longer offered. A model that calls it
     // anyway is refused: no card asks, and nothing reaches the server.
     go(cx, GoToSettings);
-    click(cx, "settings.category.external-mcp");
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.external-mcp");
     click(cx, "settings.ext_mcp.server.0.tools.toggle");
     click(cx, "settings.ext_mcp.server.0.grant.never");
     cx.update(|_, app| view.update(app, |v, cx| v.open_ai_panel(cx)));

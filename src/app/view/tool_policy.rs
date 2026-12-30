@@ -456,7 +456,7 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::LOOSE))
+            .gap(metrics.space(components::SECTION_GAP_WIDE))
             .debug_selector(|| "settings.tool_policy".to_owned())
             .child(grants)
             .child(self.tool_policy_list_card(PolicyList::Allow, &policy.allow, cx))

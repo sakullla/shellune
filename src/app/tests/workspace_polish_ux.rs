@@ -219,10 +219,25 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
             );
             if viewport.width >= px(2000.0) {
                 let appearance = bounds_of(cx, "settings.group.appearance");
-                let widest = crate::app::components::PAGE_CONTENT_MAX_WIDTH;
+                let scroll = bounds_of(cx, "settings.scroll");
+                let title = bounds_of(cx, "header.title");
+                let max_col = cx.update(|_, _| {
+                    crate::app::theme::metrics()
+                        .scale(crate::app::components::PAGE_SETTINGS_MAX_WIDTH)
+                });
                 assert!(
-                    appearance.size.width > px(820.0) && appearance.size.width <= px(widest + 1.0),
-                    "{tag}: the settings stop at the page's content width ({appearance:?})"
+                    appearance.size.width > px(600.0) && appearance.size.width <= max_col + px(1.5),
+                    "{tag}: settings content stops at PAGE_SETTINGS_MAX_WIDTH ({appearance:?}, max={max_col:?})"
+                );
+                let left_margin = appearance.left() - scroll.left();
+                let right_margin = scroll.right() - appearance.right();
+                assert!(
+                    (left_margin - right_margin).abs() <= px(4.0),
+                    "{tag}: settings content is symmetrically centered on 4K ({left_margin:?} vs {right_margin:?})"
+                );
+                assert!(
+                    (title.left() - appearance.left()).abs() <= px(2.0),
+                    "{tag}: settings header title aligns with centered content ({title:?} vs {appearance:?})"
                 );
             }
         }

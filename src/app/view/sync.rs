@@ -2152,10 +2152,15 @@ impl ShelluneView {
         true
     }
 
-    /// Opens the sync category of the settings.
+    /// Opens the WebDAV sync section inside the merged Data & Sync settings category (R3).
     pub(super) fn open_sync_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.select(Destination::Settings, window, cx);
-        self.settings_select_category(Category::Sync, cx);
+        let index = Category::Data
+            .items()
+            .iter()
+            .position(|item| *item == super::settings::Item::Sync)
+            .unwrap_or(0);
+        self.settings_select_item(Category::Data, index, cx);
     }
 
     /// The saved sync passphrase, when a non-empty one is in the store (R9):
@@ -2658,7 +2663,7 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::LOOSE))
+            .gap(metrics.space(components::SECTION_GAP_WIDE))
             .debug_selector(|| "settings.card.sync".to_owned())
             .child(server)
             .child(self.settings_group(
@@ -3506,13 +3511,17 @@ impl ShelluneView {
         }
     }
 
-    /// Opens the sync category, for a capture. The capture window is offline: the page
-    /// is drawn from the saved settings and state, and no job ever starts.
+    /// Opens the sync section inside Data & Sync, for a capture. The capture window is
+    /// offline: the page is drawn from the saved settings and state, and no job ever starts.
     #[cfg(feature = "ui-capture")]
     pub fn capture_sync_settings(&mut self, cx: &mut Context<Self>) {
         self.sync.network = false;
-        self.settings_reveal(Category::Sync);
-        self.settings_select_category(Category::Sync, cx);
+        let index = Category::Data
+            .items()
+            .iter()
+            .position(|item| *item == super::settings::Item::Sync)
+            .unwrap_or(0);
+        self.settings_select_item(Category::Data, index, cx);
     }
 
     /// Opens the conflict question with a fixed report, for a capture: nothing is

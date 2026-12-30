@@ -1972,7 +1972,7 @@ impl ShelluneView {
                 )
                 .focus(super::files_focus_ring),
             );
-        let card = components::card_rows(
+        let card = components::open_section_rows(
             "triggers",
             [rows.into_any_element()]
                 .into_iter()

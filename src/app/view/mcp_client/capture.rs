@@ -133,7 +133,7 @@ impl ShelluneView {
             "remove" => self.ext_mcp.pending_remove.is_some(),
             _ => false,
         };
-        if self.settings_page_id() != ("external-mcp", "external-mcp")
+        if self.settings_page_id() != ("workspace", "external-mcp")
             || !ready
             || self
                 .ext_mcp

@@ -55,7 +55,7 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
-        let mut groups = div()
+        let mut items = div()
             .id("settings.nav.scroll")
             .debug_selector(|| "settings.nav.scroll".to_owned())
             .track_scroll(&self.settings_nav.sidebar_scroll)
@@ -64,51 +64,28 @@ impl ShelluneView {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .gap(metrics.space(spacing::HAIRLINE))
             .overflow_y_scroll();
 
-        let mut active_index = 0;
-        // Headings and category rows are direct children so GPUI can scroll to
-        // one category, even when its group is taller than the visible area.
-        for (group_index, group) in NavGroup::ALL.into_iter().enumerate() {
-            groups = groups.child(
-                div()
-                    .debug_selector(move || format!("settings.nav.group.{}", group.id()))
-                    .flex_none()
-                    .px(metrics.space(spacing::SNUG))
-                    .pt(metrics.space(if group_index == 0 {
-                        spacing::HALF
-                    } else {
-                        spacing::SNUG
-                    }))
-                    .pb(metrics.space(spacing::HAIRLINE))
-                    .text_size(metrics.caption_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(group.label(locale)),
+        for category in Category::ALL {
+            let chosen = category == active;
+            let selector = format!("settings.category.{}", category.id());
+            items = items.child(
+                components::nav_item(
+                    Some(category.icon()),
+                    category.label(locale),
+                    chosen,
+                    chosen && self.settings_nav_ringed(),
+                    metrics,
+                )
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.remember_ai_provider_editor_focus(window, cx);
+                    this.settings_select_category(category, cx);
+                    window.focus(this.destination_focus(Destination::Settings));
+                })),
             );
-            for &category in group.categories() {
-                let chosen = category == active;
-                if chosen {
-                    active_index = category.index() + group_index + 1;
-                }
-                let selector = format!("settings.category.{}", category.id());
-                groups = groups.child(
-                    components::nav_item(
-                        Some(category.icon()),
-                        category.label(locale),
-                        chosen,
-                        chosen && self.settings_nav_ringed(),
-                        metrics,
-                    )
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.remember_ai_provider_editor_focus(window, cx);
-                        this.settings_select_category(category, cx);
-                        window.focus(this.destination_focus(Destination::Settings));
-                    })),
-                );
-            }
         }
         div()
             .flex()
@@ -130,8 +107,8 @@ impl ShelluneView {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(groups)
-                    .child(self.settings_reveal_category(active_index, false))
+                    .child(items)
+                    .child(self.settings_reveal_category(active.index(), false))
                     .child(crate::app::scrollbar::bar(
                         "settings.nav.scrollbar",
                         self.settings_nav.sidebar_scroll.clone(),

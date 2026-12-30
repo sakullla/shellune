@@ -152,7 +152,7 @@ impl ShelluneView {
         let servers = self.ext_mcp.library.servers();
         if servers.is_empty() {
             return card.child(
-                components::card(metrics)
+                components::soft_surface(metrics)
                     .w_full()
                     .debug_selector(|| "settings.ext_mcp.empty".to_owned())
                     .child(components::empty_state(

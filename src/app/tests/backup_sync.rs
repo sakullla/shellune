@@ -1006,7 +1006,8 @@ async fn a_conflict_asks_and_cancel_keeps_both_sides(cx: &mut TestAppContext) {
     after_poll(cx);
     assert!(!sync_conflict_open(&view, cx));
     // ...and the settings page asks again on request.
-    click(cx, "settings.category.sync");
+    click(cx, "settings.category.data");
+    scroll_fully_into_view(cx, "settings.scroll", "settings.sync.conflict");
     click(cx, "settings.sync.conflict");
     assert!(sync_conflict_open(&view, cx));
     // Escape is the same as cancel.

@@ -210,7 +210,8 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
     );
 
     // 2. Enable Local MCP Server from Settings -> AI & MCP -> Local MCP Server.
-    click(cx, "settings.category.mcp-server");
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     click(cx, "settings.mcp.enabled");
     cx.run_until_parked();
 
@@ -459,7 +460,8 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         assert!(!v.mcp_enabled(), "restart preserves disabled state");
         assert!(!v.mcp_running(), "restart never listens when disabled");
     });
-    click(cx, "settings.category.mcp-server");
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.nav.mcp-server");
     click(cx, "settings.mcp.enabled");
     cx.run_until_parked();
     cx.update(|_window, app| {

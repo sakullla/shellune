@@ -4761,7 +4761,7 @@ fn show_sync_settings(
 }
 
 fn sync_settings_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
-    settings_page_is_on(view, ("sync", "sync"))
+    settings_page_is_on(view, ("data", "sync"))
 }
 
 /// Opens the conflict question over the sync category, with a fixed report of a Mac's
@@ -7732,7 +7732,7 @@ const SCENARIOS: &[Scenario] = &[
         start: || page(Destination::Settings),
         prepare: nothing,
         install: |view, window, cx| show_settings_item(view, window, cx, Item::Monitor),
-        ready: |view, _| settings_page_is_on(view, ("monitor", "monitor")),
+        ready: |view, _| settings_page_is_on(view, ("connection", "monitor")),
     },
     Scenario {
         id: "settings-notices",
@@ -7743,7 +7743,7 @@ const SCENARIOS: &[Scenario] = &[
         start: || page(Destination::Settings),
         prepare: nothing,
         install: |view, window, cx| show_settings_item(view, window, cx, Item::BellNotice),
-        ready: |view, _cx| settings_page_is_on(view, ("notices", "bell-notice")),
+        ready: |view, _cx| settings_page_is_on(view, ("appearance", "bell-notice")),
     },
     Scenario {
         id: "settings-data",

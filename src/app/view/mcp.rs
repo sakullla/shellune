@@ -2023,7 +2023,7 @@ impl ShelluneView {
         if self.notes_hold_destination(crate::app::nav::Destination::Settings, cx) {
             return;
         }
-        let mcp_index = super::settings::Category::McpServer
+        let mcp_index = super::settings::Category::Workspace
             .items()
             .iter()
             .position(|item| *item == super::settings::Item::McpServer)
@@ -2032,7 +2032,7 @@ impl ShelluneView {
             && self.settings_nav.current() != super::settings::Item::McpServer
         {
             self.remember_ai_provider_editor_focus(window, cx);
-            self.settings_select_item(super::settings::Category::McpServer, mcp_index, cx);
+            self.settings_select_item(super::settings::Category::Workspace, mcp_index, cx);
             if self.settings_nav.current() == super::settings::Item::McpServer {
                 self.tool = None;
                 self.markdown_selection.clear();
@@ -2051,7 +2051,7 @@ impl ShelluneView {
         }
         self.select(crate::app::nav::Destination::Settings, window, cx);
         if self.workspace.destination() == crate::app::nav::Destination::Settings {
-            self.settings_select_item(super::settings::Category::McpServer, mcp_index, cx);
+            self.settings_select_item(super::settings::Category::Workspace, mcp_index, cx);
         }
         cx.notify();
     }
@@ -7750,9 +7750,9 @@ impl ShelluneView {
             .mx(-metrics.space(spacing::TIGHT))
     }
 
-    /// One part of the settings page: a card of its own.
+    /// One part of the settings page: a borderless soft surface (R3).
     fn mcp_page_part(selector: &'static str, metrics: theme::Metrics) -> Div {
-        components::card(metrics)
+        components::soft_surface(metrics)
             .flex_none()
             .w_full()
             .gap(metrics.space(spacing::TIGHT))
@@ -7865,7 +7865,7 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let mut card = self
             .settings_block("mcp-server")
-            .gap(metrics.space(spacing::LOOSE))
+            .gap(metrics.space(components::SECTION_GAP_WIDE))
             .flex_none()
             .child(self.mcp_titled_part(
                 copy::workbench_ux::workbench_ux_for(locale).settings_mcp_server,
@@ -8889,19 +8889,15 @@ impl ShelluneView {
                 )
             });
         section = section.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .child(components::card_divider())
-                .child(
-                    self.settings_explained_row(
-                        "mcp-port",
-                        strings.port_label,
-                        redesign.local_port_hint,
-                        port_control,
-                    )
-                    .py(metrics.space(spacing::SNUG)),
-                ),
+            div().w_full().min_w_0().child(
+                self.settings_explained_row(
+                    "mcp-port",
+                    strings.port_label,
+                    redesign.local_port_hint,
+                    port_control,
+                )
+                .py(metrics.space(spacing::SNUG)),
+            ),
         );
 
         // Configurable approval wait timeout (15..=600s, default 120s, R8/R9).
@@ -8975,19 +8971,15 @@ impl ShelluneView {
                 )
             });
         section = section.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .child(components::card_divider())
-                .child(
-                    self.settings_explained_row(
-                        "mcp-timeout",
-                        strings.timeout_label,
-                        redesign.local_timeout_hint,
-                        timeout_control,
-                    )
-                    .py(metrics.space(spacing::SNUG)),
-                ),
+            div().w_full().min_w_0().child(
+                self.settings_explained_row(
+                    "mcp-timeout",
+                    strings.timeout_label,
+                    redesign.local_timeout_hint,
+                    timeout_control,
+                )
+                .py(metrics.space(spacing::SNUG)),
+            ),
         );
 
         // Bearer Token (masked by default) + Show/Hide + Copy + Rotate (confirmed inline).
@@ -9081,19 +9073,15 @@ impl ShelluneView {
             )
             .child(token_buttons);
         section = section.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .child(components::card_divider())
-                .child(
-                    self.settings_explained_row(
-                        "mcp-token",
-                        strings.token_label,
-                        redesign.local_token_hint,
-                        token_control,
-                    )
-                    .py(metrics.space(spacing::SNUG)),
-                ),
+            div().w_full().min_w_0().child(
+                self.settings_explained_row(
+                    "mcp-token",
+                    strings.token_label,
+                    redesign.local_token_hint,
+                    token_control,
+                )
+                .py(metrics.space(spacing::SNUG)),
+            ),
         );
         if let Some(warning) = self.mcp.token_warning() {
             section = section.child(
@@ -9390,7 +9378,7 @@ impl ShelluneView {
     pub fn capture_mcp_settings(&mut self, error: bool, cx: &mut Context<Self>) {
         self.capture_settings_page(crate::app::view::settings::Item::McpServer, cx);
         self.settings_reveal_item(
-            crate::app::view::settings::Category::McpServer,
+            crate::app::view::settings::Category::Workspace,
             crate::app::view::settings::Item::McpServer,
         );
         self.mcp
@@ -9426,7 +9414,7 @@ impl ShelluneView {
         if self.mcp.shared.borrow().handle.is_some() || self.mcp_running() {
             return Err("the static MCP preview unexpectedly opened a listener".to_owned());
         }
-        if self.settings_page_id() != ("mcp-server", "mcp-server")
+        if self.settings_page_id() != ("workspace", "mcp-server")
             || !self.mcp.capture_preview
             || !self.mcp_enabled()
             || self.mcp.status_error().is_some()
@@ -9470,7 +9458,7 @@ impl ShelluneView {
             }
             return Ok(());
         }
-        if self.settings_page_id() != ("mcp-server", "mcp-server") {
+        if self.settings_page_id() != ("workspace", "mcp-server") {
             return Err("the MCP settings page is not open".to_owned());
         }
         self.capture_settings_item_visible(crate::app::view::settings::Item::McpServer)?;

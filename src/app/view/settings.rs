@@ -34,8 +34,8 @@ use search::SettingsSearch;
 const TWO_COLUMN_WIDTH: f32 = 780.0;
 
 /// Minimum viewport height to pin the Terminal live preview above the scrolling controls.
-/// Scroll the preview with the page if pinning it would crowd the controls.
-const TERMINAL_STICKY_PREVIEW_MIN_HEIGHT: f32 = 540.0;
+/// Scroll the preview with the page if pinning it would crowd the controls (R3).
+const TERMINAL_STICKY_PREVIEW_MIN_HEIGHT: f32 = 640.0;
 
 /// Least width of a settings row's label column before the control wraps underneath.
 const ROW_LABEL_MIN_WIDTH: f32 = 200.0;
@@ -120,9 +120,6 @@ const PREVIEW_SELECTION_PADDING: f32 = 3.0;
 /// Corner radius of selected text in the terminal preview.
 const PREVIEW_SELECTION_RADIUS: f32 = 2.0;
 
-/// Size of the decorative mini window dots in the live terminal preview chrome.
-const PREVIEW_WINDOW_DOT_SIZE: f32 = 7.0;
-
 /// Height of the miniature terminal swatch strip inside each color scheme card (R13).
 const SCHEME_SWATCH_HEIGHT: f32 = 36.0;
 
@@ -149,61 +146,6 @@ const FONT_COLUMN_MIN_WIDTH: f32 = 240.0;
 
 /// Maximum height of the independently scrolling installed-font candidate list (R12).
 const FONT_PICKER_LIST_MAX_HEIGHT: f32 = 240.0;
-
-/// Logical sidebar group in the reorganized 4-group Settings rail (R9, R13).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NavGroup {
-    General,
-    Connections,
-    AiMcp,
-    System,
-}
-
-impl NavGroup {
-    const ALL: [Self; 4] = [Self::General, Self::Connections, Self::AiMcp, Self::System];
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::General => "general",
-            Self::Connections => "connections",
-            Self::AiMcp => "ai-mcp",
-            Self::System => "system",
-        }
-    }
-
-    fn label(self, locale: Locale) -> &'static str {
-        let ux = copy::ux_for(locale);
-        match self {
-            Self::General => ux.settings_group_general,
-            Self::Connections => ux.settings_group_connections,
-            Self::AiMcp => ux.settings_group_ai_mcp,
-            Self::System => ux.settings_group_system,
-        }
-    }
-
-    fn categories(self) -> &'static [Category] {
-        match self {
-            Self::General => &[
-                Category::Appearance,
-                Category::Terminal,
-                Category::Keys,
-                Category::Notices,
-            ],
-            Self::Connections => &[Category::Connection, Category::Monitor],
-            Self::AiMcp => &[
-                Category::Workspace,
-                Category::McpServer,
-                Category::ExternalMcp,
-            ],
-            Self::System => &[
-                Category::Security,
-                Category::Data,
-                Category::Sync,
-                Category::About,
-            ],
-        }
-    }
-}
 
 /// Which terminal font combobox dropdown is currently open (R12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,35 +284,83 @@ impl TerminalFontPickerState {
     }
 }
 
-/// One first-level category of the Settings sidebar (R9, R13).
+/// One first-level category of the Settings sidebar (R3: consolidated 8 categories).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Category {
-    /// Theme presets, light/dark mode, language, density, text size, motion, and OS icons.
+    /// Theme presets, light/dark mode, language, density, 6-step zoom, motion, OS icons, and background notices.
     Appearance,
-    /// Palette, fonts, typography, cursor, scrollback, highlights, history, completion, and session logs.
+    /// Palette, fonts, typography, cursor, shell, clipboard, plus collapsible advanced settings.
     Terminal,
+    /// SSH security profile, reconnect, keepalive defaults, global triggers, and system monitor.
+    Connection,
     /// The action catalogue and active keyboard shortcuts.
     Keys,
-    /// Background reminders and desktop notifications.
-    Notices,
-    /// SSH security profile, reconnect, keepalive defaults, and global triggers.
-    Connection,
-    /// System Monitor module toggles (all 5 tabs), polling interval, and telemetry pill.
-    Monitor,
-    /// Built-in AI Assistant providers, tool permissions, rules, terminal linkage, and Runbook toggles.
+    /// Built-in AI Assistant, tool permissions, local MCP server, and external MCP clients.
     Workspace,
-    /// Local loopback MCP Server exposing Shellune to external IDEs/agents.
-    McpServer,
-    /// External stdio / Streamable HTTP MCP Client servers consumed by built-in AI.
-    ExternalMcp,
-    /// Vault keys and passwords, SSH host trust, and lock policy.
+    /// SSH host trust, lock/biometrics policy, and direct link to Vault.
     Security,
-    /// Hosts file path, SSH config import, and backup export/import.
+    /// Hosts file path, SSH config import, encrypted backup, and WebDAV sync.
     Data,
-    /// WebDAV sync configuration and status.
-    Sync,
     /// Version identity and updates.
     About,
+}
+
+/// Top-level tab inside the merged `AI & MCP` (`Category::Workspace`) page (R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceTab {
+    Ai,
+    Policy,
+    LocalMcp,
+    ExternalMcp,
+}
+
+impl WorkspaceTab {
+    const ALL: [Self; 4] = [Self::Ai, Self::Policy, Self::LocalMcp, Self::ExternalMcp];
+
+    const fn of_item(item: Item) -> Self {
+        match item {
+            Item::ToolPermissions => Self::Policy,
+            Item::McpServer => Self::LocalMcp,
+            Item::ExternalMcp => Self::ExternalMcp,
+            _ => Self::Ai,
+        }
+    }
+
+    const fn item(self) -> Item {
+        match self {
+            Self::Ai => Item::AiProviders,
+            Self::Policy => Item::ToolPermissions,
+            Self::LocalMcp => Item::McpServer,
+            Self::ExternalMcp => Item::ExternalMcp,
+        }
+    }
+
+    fn label(self, locale: Locale) -> &'static str {
+        let minimal = copy::minimal_ux::minimal_ux_for(locale);
+        match self {
+            Self::Ai => minimal.settings_workspace_tab_ai,
+            Self::Policy => minimal.settings_workspace_tab_policy,
+            Self::LocalMcp => minimal.settings_workspace_tab_local_mcp,
+            Self::ExternalMcp => minimal.settings_workspace_tab_external_mcp,
+        }
+    }
+}
+
+/// Whether a Terminal setting lives inside the default-collapsed Advanced section (R3).
+pub(super) const fn is_terminal_advanced(item: Item) -> bool {
+    matches!(
+        item,
+        Item::FontLigatures
+            | Item::TerminalPadding
+            | Item::Scrollback
+            | Item::Highlight
+            | Item::ShellIntegration
+            | Item::ExternalEditor
+            | Item::CommandHistory
+            | Item::InlineHistorySuggestions
+            | Item::PathCompletion
+            | Item::SessionLogs
+    )
 }
 
 /// One settings item reachable by cross-category search and deep links.
@@ -438,27 +428,30 @@ pub(crate) enum Item {
     Update,
 }
 
-/// The items of every category, in display order.
-const APPEARANCE: [Item; 6] = [
+/// The items of every category, in display order (R3: consolidated 8 categories).
+const APPEARANCE: [Item; 9] = [
     Item::Theme,
     Item::Language,
     Item::UiDensity,
     Item::TextSize,
     Item::Motion,
     Item::OsIcons,
+    Item::BellNotice,
+    Item::FinishedNotice,
+    Item::DesktopNotify,
 ];
 const TERMINAL: [Item; 17] = [
     Item::Scheme,
-    Item::TerminalPadding,
     Item::FontSize,
     Item::FontFamily,
     Item::LineHeight,
-    Item::FontLigatures,
     Item::Cursor,
-    Item::Scrollback,
-    Item::Clipboard,
-    Item::Highlight,
     Item::DefaultShell,
+    Item::Clipboard,
+    Item::FontLigatures,
+    Item::TerminalPadding,
+    Item::Scrollback,
+    Item::Highlight,
     Item::ShellIntegration,
     Item::ExternalEditor,
     Item::CommandHistory,
@@ -466,66 +459,37 @@ const TERMINAL: [Item; 17] = [
     Item::PathCompletion,
     Item::SessionLogs,
 ];
-const CONNECTION: [Item; 2] = [Item::Policy, Item::Triggers];
-const MONITOR: [Item; 1] = [Item::Monitor];
-const AI_PAGES: [Item; 4] = [
-    Item::AiProviders,
-    Item::ToolPermissions,
-    Item::AiRules,
-    Item::TerminalLinkage,
-];
-const WORKSPACE: [Item; 5] = [
+const CONNECTION: [Item; 3] = [Item::Policy, Item::Triggers, Item::Monitor];
+const KEYS: [Item; 1] = [Item::Shortcuts];
+const WORKSPACE: [Item; 7] = [
     Item::Modules,
     Item::AiProviders,
-    Item::ToolPermissions,
     Item::AiRules,
     Item::TerminalLinkage,
+    Item::ToolPermissions,
+    Item::McpServer,
+    Item::ExternalMcp,
 ];
-const MCP_SERVER: [Item; 1] = [Item::McpServer];
-const EXTERNAL_MCP: [Item; 1] = [Item::ExternalMcp];
-
-impl Item {
-    fn subpage_label(self, locale: Locale) -> &'static str {
-        match (self, locale) {
-            (Self::AiProviders, Locale::English) => "Models",
-            (Self::AiProviders, Locale::Chinese) => "模型",
-            (Self::ToolPermissions, Locale::English) => "Permissions",
-            (Self::ToolPermissions, Locale::Chinese) => "工具权限",
-            (Self::AiRules, Locale::English) => "Rules",
-            (Self::AiRules, Locale::Chinese) => "规则",
-            (Self::TerminalLinkage, Locale::English) => "Terminal",
-            (Self::TerminalLinkage, Locale::Chinese) => "终端联动",
-            _ => self.label(locale),
-        }
-    }
-}
-const KEYS: [Item; 1] = [Item::Shortcuts];
-const NOTICES: [Item; 3] = [Item::BellNotice, Item::FinishedNotice, Item::DesktopNotify];
 const SECURITY: [Item; 2] = [Item::HostTrust, Item::Lock];
-const DATA: [Item; 4] = [
+const DATA: [Item; 5] = [
     Item::HostsFile,
     Item::Import,
     Item::ExportBackup,
     Item::ImportBackup,
+    Item::Sync,
 ];
-const SYNC: [Item; 1] = [Item::Sync];
 const ABOUT: [Item; 2] = [Item::Version, Item::Update];
 
 impl Category {
-    /// Every category, in sidebar order matching [`NavGroup::ALL`].
-    pub(super) const ALL: [Self; 13] = [
+    /// Every category, in sidebar order (R3: 8 consolidated categories).
+    pub(super) const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Terminal,
-        Self::Keys,
-        Self::Notices,
         Self::Connection,
-        Self::Monitor,
+        Self::Keys,
         Self::Workspace,
-        Self::McpServer,
-        Self::ExternalMcp,
         Self::Security,
         Self::Data,
-        Self::Sync,
         Self::About,
     ];
 
@@ -534,16 +498,11 @@ impl Category {
         match self {
             Self::Appearance => "appearance",
             Self::Terminal => "terminal",
-            Self::Keys => "keys",
-            Self::Notices => "notices",
             Self::Connection => "connection",
-            Self::Monitor => "monitor",
+            Self::Keys => "keys",
             Self::Workspace => "workspace",
-            Self::McpServer => "mcp-server",
-            Self::ExternalMcp => "external-mcp",
             Self::Security => "security",
             Self::Data => "data",
-            Self::Sync => "sync",
             Self::About => "about",
         }
     }
@@ -553,16 +512,11 @@ impl Category {
         match self {
             Self::Appearance => Icon::Sun,
             Self::Terminal => Icon::Terminal,
-            Self::Keys => Icon::Key,
-            Self::Notices => Icon::Clock,
             Self::Connection => Icon::Plug,
-            Self::Monitor => Icon::Monitor,
+            Self::Keys => Icon::Key,
             Self::Workspace => Icon::Sparkle,
-            Self::McpServer => Icon::Server,
-            Self::ExternalMcp => Icon::Globe,
             Self::Security => Icon::Lock,
             Self::Data => Icon::Folder,
-            Self::Sync => Icon::Refresh,
             Self::About => Icon::Download,
         }
     }
@@ -580,85 +534,53 @@ impl Category {
         match self {
             Self::Appearance => &APPEARANCE,
             Self::Terminal => &TERMINAL,
-            Self::Keys => &KEYS,
-            Self::Notices => &NOTICES,
             Self::Connection => &CONNECTION,
-            Self::Monitor => &MONITOR,
+            Self::Keys => &KEYS,
             Self::Workspace => &WORKSPACE,
-            Self::McpServer => &MCP_SERVER,
-            Self::ExternalMcp => &EXTERNAL_MCP,
             Self::Security => &SECURITY,
             Self::Data => &DATA,
-            Self::Sync => &SYNC,
             Self::About => &ABOUT,
         }
     }
 
-    /// The titled cards of a category whose items are one row each, in the order of
-    /// [`Self::items`]. The terminal lays out its own, and the other categories have pages.
-    fn groups(self, locale: Locale) -> Vec<(&'static str, &'static [Item])> {
+    /// The titled open sections of a category whose items are one row each, in the order of
+    /// [`Self::items`], paired with each section's debug selector.
+    fn groups(self, locale: Locale) -> Vec<(&'static str, &'static str, &'static [Item])> {
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
+        let ux = copy::ux_for(locale);
         match self {
             Self::Appearance => vec![
-                (
-                    copy::workbench_ux::workbench_ux_for(locale).settings_colors,
-                    &APPEARANCE[..1],
-                ),
-                (
-                    copy::workbench_ux::workbench_ux_for(locale).settings_display,
-                    &APPEARANCE[1..],
-                ),
-            ],
-            Self::Notices => vec![
-                (
-                    copy::workbench_ux::workbench_ux_for(locale).settings_tab_marks,
-                    &NOTICES[..2],
-                ),
-                (
-                    copy::workbench_ux::workbench_ux_for(locale).settings_system_notices,
-                    &NOTICES[2..],
-                ),
+                ("appearance-colors", wb.settings_colors, &APPEARANCE[..1]),
+                ("appearance", wb.settings_display, &APPEARANCE[1..6]),
+                ("notices", ux.settings_notices, &APPEARANCE[6..]),
             ],
             Self::Data => vec![
-                (
-                    copy::workbench_ux::workbench_ux_for(locale).settings_hosts,
-                    &DATA[..2],
-                ),
-                (
-                    copy::workbench_ux::workbench_ux_for(locale).settings_backup,
-                    &DATA[2..],
-                ),
+                ("data", wb.settings_hosts, &DATA[..2]),
+                ("data-backup", wb.settings_backup, &DATA[2..4]),
             ],
-            Self::About => vec![(
-                copy::workbench_ux::workbench_ux_for(locale).settings_about,
-                &ABOUT[..1],
-            )],
+            Self::About => vec![("about", wb.settings_about, &ABOUT[..1])],
             _ => Vec::new(),
         }
     }
 
-    /// The category's name in one language.
+    /// The category's name in one language (R3).
     pub(super) fn label(self, locale: Locale) -> &'static str {
-        let ux = copy::ux_for(locale);
+        let minimal = copy::minimal_ux::minimal_ux_for(locale);
         match self {
-            Self::Appearance => ux.settings_appearance,
-            Self::Terminal => ux.settings_terminal,
-            Self::Keys => ux.settings_keys,
-            Self::Notices => ux.settings_notices,
-            Self::Connection => ux.settings_connection,
-            Self::Monitor => ux.settings_monitor,
-            Self::Workspace => ux.settings_ai_assistant,
-            Self::McpServer => ux.settings_mcp_server,
-            Self::ExternalMcp => ux.settings_ext_mcp,
-            Self::Security => copy::security_for(locale).settings_category,
-            Self::Data => ux.settings_data,
-            Self::Sync => copy::sync_for(locale).settings_title,
-            Self::About => copy::update_for(locale).settings_title,
+            Self::Appearance => minimal.settings_cat_appearance,
+            Self::Terminal => minimal.settings_cat_terminal,
+            Self::Connection => minimal.settings_cat_connection,
+            Self::Keys => minimal.settings_cat_keys,
+            Self::Workspace => minimal.settings_cat_workspace,
+            Self::Security => minimal.settings_cat_security,
+            Self::Data => minimal.settings_cat_data,
+            Self::About => minimal.settings_cat_about,
         }
     }
 }
 
 impl Item {
-    /// The category this item belongs to.
+    /// The category this item belongs to (R3: consolidated 8 categories).
     pub(super) fn category(self) -> Category {
         match self {
             Self::Theme
@@ -666,7 +588,10 @@ impl Item {
             | Self::UiDensity
             | Self::TextSize
             | Self::Motion
-            | Self::OsIcons => Category::Appearance,
+            | Self::OsIcons
+            | Self::BellNotice
+            | Self::FinishedNotice
+            | Self::DesktopNotify => Category::Appearance,
             Self::Scheme
             | Self::TerminalPadding
             | Self::FontFamily
@@ -684,22 +609,21 @@ impl Item {
             | Self::InlineHistorySuggestions
             | Self::PathCompletion
             | Self::SessionLogs => Category::Terminal,
-            Self::Policy | Self::Triggers => Category::Connection,
-            Self::Monitor => Category::Monitor,
+            Self::Policy | Self::Triggers | Self::Monitor => Category::Connection,
+            Self::Shortcuts => Category::Keys,
             Self::Modules
             | Self::AiProviders
             | Self::AiRules
             | Self::ToolPermissions
-            | Self::TerminalLinkage => Category::Workspace,
-            Self::McpServer => Category::McpServer,
-            Self::ExternalMcp => Category::ExternalMcp,
-            Self::Shortcuts => Category::Keys,
-            Self::BellNotice | Self::FinishedNotice | Self::DesktopNotify => Category::Notices,
+            | Self::TerminalLinkage
+            | Self::McpServer
+            | Self::ExternalMcp => Category::Workspace,
             Self::KeysAndPassword | Self::HostTrust | Self::Lock => Category::Security,
-            Self::HostsFile | Self::Import | Self::ExportBackup | Self::ImportBackup => {
-                Category::Data
-            }
-            Self::Sync => Category::Sync,
+            Self::HostsFile
+            | Self::Import
+            | Self::ExportBackup
+            | Self::ImportBackup
+            | Self::Sync => Category::Data,
             Self::Version | Self::Update => Category::About,
         }
     }
@@ -871,7 +795,7 @@ impl Item {
             Self::Theme => ux.settings_theme_hint,
             Self::Language => ux.settings_language_hint,
             Self::UiDensity => copy::workbench_ux::workbench_ux_for(locale).density_hint,
-            Self::TextSize => ux.settings_text_size_hint,
+            Self::TextSize => copy::minimal_ux::minimal_ux_for(locale).zoom_hint_4k,
             Self::Motion => ux.settings_motion_hint,
             Self::OsIcons => ux.settings_os_icons_hint,
             Self::Scheme => ux.settings_scheme_hint,
@@ -953,6 +877,12 @@ pub(super) struct SettingsNav {
     changed_only: bool,
     /// Whether the category sidebar currently owns keyboard navigation.
     nav_focus: bool,
+    /// Whether the Terminal page's low-frequency Advanced section is expanded (R3).
+    terminal_advanced_open: bool,
+    /// Whether the lightweight Terminal live preview is currently shown (R3).
+    terminal_preview_open: bool,
+    /// Remember when the user explicitly hid the Terminal preview so tweaks don't reopen it.
+    terminal_preview_dismissed: bool,
     category_scroll: gpui::ScrollHandle,
     category_revealed: std::rc::Rc<std::cell::Cell<Option<navigation::CategoryViewport>>>,
     sidebar_scroll: gpui::ScrollHandle,
@@ -974,6 +904,9 @@ impl SettingsNav {
             scope: None,
             changed_only: false,
             nav_focus: false,
+            terminal_advanced_open: false,
+            terminal_preview_open: false,
+            terminal_preview_dismissed: false,
             category_scroll: gpui::ScrollHandle::new(),
             category_revealed: Default::default(),
             sidebar_scroll: gpui::ScrollHandle::new(),
@@ -992,6 +925,9 @@ impl SettingsNav {
         self.category = category;
         self.set_item(category, index);
         self.highlighted_item = Some(item);
+        if is_terminal_advanced(item) {
+            self.terminal_advanced_open = true;
+        }
     }
 
     /// The item index remembered for `category`.
@@ -1009,26 +945,27 @@ impl SettingsNav {
         self.category.items()[self.item_of(self.category)]
     }
 
+    /// Active tab inside `Category::Workspace` (`AI & MCP`).
+    fn workspace_tab(&self) -> WorkspaceTab {
+        WorkspaceTab::of_item(Category::Workspace.items()[self.item_of(Category::Workspace)])
+    }
+
     /// Whether `item` is currently rendered live in the focused single-category Settings page.
     pub(super) fn shows_item(&self, item: Item) -> bool {
-        self.category == item.category()
-            && (!AI_PAGES.contains(&item) || self.ai_page() == item)
-            && (self.category != Category::Security || self.current() == item)
+        if self.category != item.category() {
+            return false;
+        }
+        match self.category {
+            Category::Workspace => WorkspaceTab::of_item(item) == self.workspace_tab(),
+            Category::Security => self.current() == item,
+            _ => true,
+        }
     }
 
     /// Whether the Enter that chose a search result is still down. Its release belongs to
     /// the search, not to the control the result put the keyboard on.
     pub(super) fn take_search_enter_release(&mut self) -> bool {
         std::mem::take(&mut self.consume_search_enter_release)
-    }
-
-    fn ai_page(&self) -> Item {
-        let selected = self.current();
-        if AI_PAGES.contains(&selected) {
-            selected
-        } else {
-            Item::AiProviders
-        }
     }
 
     /// The arrows walk the categories until Enter or Escape.
@@ -1071,6 +1008,8 @@ struct TerminalVirtualKey {
     shell_profile_open: bool,
     font_picker_open: bool,
     inline_history_suggestions_enabled: bool,
+    terminal_advanced_open: bool,
+    terminal_preview_open: bool,
 }
 
 /// Measured content-space bounds `(top_y, height)` for the six vertical blocks of
@@ -1178,15 +1117,13 @@ impl KeysVirtualState {
 /// Maps a Terminal settings item to its sub-block index (`1..=5`; `0` is the preview).
 fn terminal_block_for_item(item: Item) -> Option<usize> {
     match item {
-        Item::Scheme | Item::TerminalPadding => Some(1),
-        Item::FontSize | Item::FontFamily | Item::LineHeight | Item::FontLigatures => Some(2),
-        Item::Cursor | Item::Scrollback => Some(3),
-        Item::Clipboard
-        | Item::Highlight
-        | Item::DefaultShell
-        | Item::ShellIntegration
-        | Item::ExternalEditor => Some(4),
-        Item::CommandHistory
+        Item::Scheme => Some(1),
+        Item::FontSize | Item::FontFamily | Item::LineHeight => Some(2),
+        Item::Cursor | Item::DefaultShell | Item::Clipboard => Some(3),
+        Item::FontLigatures | Item::TerminalPadding | Item::Scrollback | Item::Highlight => Some(4),
+        Item::ShellIntegration
+        | Item::ExternalEditor
+        | Item::CommandHistory
         | Item::InlineHistorySuggestions
         | Item::PathCompletion
         | Item::SessionLogs => Some(5),
@@ -1196,24 +1133,28 @@ fn terminal_block_for_item(item: Item) -> Option<usize> {
 
 /// Maps a settings target focus id to the Terminal sub-block that owns it.
 fn terminal_block_for_control_focus(id: &str) -> Option<usize> {
-    if id.starts_with("settings.scheme") || id.starts_with("settings.terminal.padding") {
+    if id.starts_with("settings.scheme") {
         Some(1)
     } else if id.starts_with("settings.font")
         || id.starts_with("settings.line_height")
         || id.starts_with("settings.terminal.font")
         || id.starts_with("settings.terminal.cjk_font")
-        || id.starts_with("settings.terminal.ligatures")
     {
         Some(2)
-    } else if id.starts_with("settings.cursor") || id.starts_with("settings.scrollback") {
+    } else if id.starts_with("settings.cursor")
+        || id.starts_with("settings.clipboard")
+        || (id.starts_with("settings.shell") && !id.starts_with("settings.shell_integration"))
+    {
         Some(3)
-    } else if id.starts_with("settings.clipboard")
+    } else if id.starts_with("settings.terminal.ligatures")
+        || id.starts_with("settings.terminal.padding")
+        || id.starts_with("settings.scrollback")
         || id.starts_with("settings.highlight")
-        || id.starts_with("settings.shell")
-        || id.starts_with("settings.external_editor")
     {
         Some(4)
-    } else if id.starts_with("settings.command_history")
+    } else if id.starts_with("settings.shell_integration")
+        || id.starts_with("settings.external_editor")
+        || id.starts_with("settings.command_history")
         || id.starts_with("settings.inline_history_suggestions")
         || id.starts_with("settings.path_completion")
         || id.starts_with("settings.history_bounds")
@@ -1287,13 +1228,25 @@ impl ShelluneView {
             || self.viewport_width < self.metrics().scale(TWO_COLUMN_WIDTH)
     }
 
-    /// Whether the Terminal live preview stays pinned above the scrolling controls (R12).
+    /// Whether the Terminal live preview stays pinned above the scrolling controls (R3).
     fn settings_terminal_preview_pinned(&self) -> bool {
-        self.viewport_height >= self.metrics().scale(TERMINAL_STICKY_PREVIEW_MIN_HEIGHT)
+        self.settings_nav.terminal_preview_open
+            && self.viewport_height >= self.metrics().scale(TERMINAL_STICKY_PREVIEW_MIN_HEIGHT)
     }
 
-    /// The redesigned Settings workspace: grouped single-level category rail on the left,
-    /// focused single-category canvas on the right, and a single-row bar on narrow screens (R13).
+    /// Shows the lightweight Terminal preview on demand when the user adjusts typography
+    /// or palette settings, unless they explicitly hid it (R3).
+    pub(super) fn settings_maybe_show_terminal_preview(&mut self) {
+        if self.workspace.destination() == Destination::Settings
+            && self.settings_nav.category == Category::Terminal
+            && !self.settings_nav.terminal_preview_dismissed
+        {
+            self.settings_nav.terminal_preview_open = true;
+        }
+    }
+
+    /// The redesigned Settings workspace: 8-category sidebar on the left, symmetrically
+    /// centered 860px borderless canvas on the right, and a single-row bar on narrow screens (R3).
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let metrics = self.metrics();
         let folded = self.settings_folded();
@@ -1304,16 +1257,19 @@ impl ShelluneView {
         let editing_provider = self.ai_provider_editor.as_ref().filter(|_| {
             self.settings_nav.shows_item(Item::AiProviders) && self.chat_models.is_none()
         });
-        let pin_terminal_preview =
-            active == Category::Terminal && self.settings_terminal_preview_pinned();
+        let show_terminal_preview =
+            active == Category::Terminal && self.settings_nav.terminal_preview_open;
+        let pin_terminal_preview = show_terminal_preview && self.settings_terminal_preview_pinned();
         // Built before the page, so its commands come first in the keyboard's order.
-        let head = match editing_provider {
-            Some(editor) => {
-                let search = folded.then(|| self.settings_search_button_compact(cx));
-                self.ai_provider_heading(editor, search, cx)
-            }
-            None => self.settings_page_header(active, folded, cx),
-        };
+        let head = components::centered_page_column(components::PAGE_SETTINGS_MAX_WIDTH, metrics)
+            .flex_none()
+            .child(match editing_provider {
+                Some(editor) => {
+                    let search = folded.then(|| self.settings_search_button_compact(cx));
+                    self.ai_provider_heading(editor, search, cx)
+                }
+                None => self.settings_page_header(active, folded, cx),
+            });
 
         let sections = div()
             .id("settings.scroll")
@@ -1341,17 +1297,24 @@ impl ShelluneView {
             .min_h_0()
             .overflow_y_scroll()
             .overflow_x_hidden()
-            .px(metrics.space(components::PAGE_MARGIN))
-            .pb(
-                metrics.space(if self.settings_nav.shows_item(Item::HostTrust) {
-                    spacing::BASE
-                } else {
-                    spacing::LOOSE + spacing::BASE
-                }),
-            )
             .child(
-                self.settings_section(active, !pin_terminal_preview, cx)
-                    .max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH)),
+                components::centered_page_column(components::PAGE_SETTINGS_MAX_WIDTH, metrics)
+                    .px(metrics.space(components::PAGE_MARGIN))
+                    .pb(
+                        metrics.space(if self.settings_nav.shows_item(Item::HostTrust) {
+                            spacing::BASE
+                        } else {
+                            spacing::LOOSE + spacing::BASE
+                        }),
+                    )
+                    .when(self.settings_nav.shows_item(Item::HostTrust), |col| {
+                        col.flex_1().min_h_0()
+                    })
+                    .child(self.settings_section(
+                        active,
+                        show_terminal_preview && !pin_terminal_preview,
+                        cx,
+                    )),
             );
 
         let scroll_area = div()
@@ -1473,7 +1436,13 @@ impl ShelluneView {
     /// Scrolls the active category so a specific item is brought clearly into view.
     pub(super) fn settings_reveal_item(&self, category: Category, item: Item) {
         self.settings_nav.reveal_row.set(None);
-        if category.items().first().copied() == Some(item) {
+        let at_top = category.items().first().copied() == Some(item)
+            || category == Category::Security
+            || matches!(
+                item,
+                Item::ToolPermissions | Item::McpServer | Item::ExternalMcp
+            );
+        if at_top {
             self.settings_pending_reveal.set(false);
             self.settings_pending_reveal_item.set(None);
             self.settings_scroll
@@ -1490,12 +1459,7 @@ impl ShelluneView {
         if let Some(item) = self.settings_pending_reveal_item.get() {
             let content_y = self.settings_item_offsets.borrow().get(&item).copied();
             if let Some(y) = content_y {
-                let pad = if AI_PAGES.contains(&item) {
-                    self.metrics().compact_control_height() * 2.0
-                        + self.metrics().scale(spacing::LOOSE)
-                } else {
-                    self.metrics().scale(spacing::BASE)
-                };
+                let pad = self.metrics().scale(spacing::BASE);
                 let target = (y - pad).max(px(0.0));
                 self.settings_scroll
                     .set_offset(gpui::point(px(0.0), -target));
@@ -1545,8 +1509,8 @@ impl ShelluneView {
         .into_any_element()
     }
 
-    /// One part of the page that does not scroll, in line with the title above it and with
-    /// the settings below it (R7).
+    /// One part of the page that does not scroll, symmetrically centered at
+    /// [`components::PAGE_SETTINGS_MAX_WIDTH`] in line with the title and content (R3).
     fn settings_band(&self, content: impl IntoElement) -> Div {
         let metrics = self.metrics();
         div()
@@ -1555,14 +1519,9 @@ impl ShelluneView {
             .flex_none()
             .w_full()
             .min_w_0()
-            .px(metrics.space(components::PAGE_MARGIN))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH))
+                components::centered_page_column(components::PAGE_SETTINGS_MAX_WIDTH, metrics)
+                    .px(metrics.space(components::PAGE_MARGIN))
                     .child(content),
             )
     }
@@ -1577,16 +1536,52 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
+        let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
         let commands = match category {
+            Category::Terminal => {
+                let preview_open = self.settings_nav.terminal_preview_open;
+                let label = if preview_open {
+                    minimal.settings_preview_hide
+                } else {
+                    minimal.settings_preview_show
+                };
+                Some(
+                    div().flex_none().child(
+                        components::compact_button(label, components::Variant::Ghost, metrics)
+                            .id("settings.terminal.preview.toggle")
+                            .debug_selector(|| "settings.terminal.preview.toggle".to_owned())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.settings_nav.terminal_preview_open;
+                                this.settings_nav.terminal_preview_open = next;
+                                this.settings_nav.terminal_preview_dismissed = !next;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            }
             Category::Workspace
                 if self.settings_nav.shows_item(Item::AiProviders)
                     && !self.settings_item_hidden(Item::AiProviders) =>
             {
                 Some(self.ai_provider_commands(cx))
             }
-            Category::ExternalMcp => self
+            Category::Workspace if self.settings_nav.shows_item(Item::ExternalMcp) => self
                 .ext_mcp_add_command(cx)
                 .map(|add| div().flex_none().child(add)),
+            Category::Security => Some(
+                div().flex_none().child(
+                    components::compact_button(
+                        minimal.settings_open_vault,
+                        components::Variant::Ghost,
+                        metrics,
+                    )
+                    .id("settings.security.open_vault")
+                    .debug_selector(|| "settings.security.open_vault".to_owned())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_vault_page(window, cx);
+                    })),
+                ),
+            ),
             _ => None,
         };
         let count = (category == Category::Keys)
@@ -1609,40 +1604,61 @@ impl ShelluneView {
         )
     }
 
-    /// Short tabs keep the assistant's four related tools together. The chosen one names
-    /// the page below it; the full name is in the tooltip and the search index.
+    /// Clean single-row tabs inside `AI & MCP` (AI assistant / Permissions / Local MCP /
+    /// External MCP) and `Security & Vault` (Host trust / Lock & biometrics) (R3).
     fn settings_subpages(&self, category: Category, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
-        let (group, pages, active) = if category == Category::Security {
-            ("security", &SECURITY[..], self.settings_nav.current())
-        } else {
-            ("ai", &AI_PAGES[..], self.settings_nav.ai_page())
-        };
-        let mut track = components::page_tabs(metrics)
-            .debug_selector(move || format!("settings.{group}.navigation"));
-        for &page in pages {
-            if self.settings_item_hidden(page) {
-                continue;
+        if category == Category::Security {
+            let active = self.settings_nav.current();
+            let mut track = components::page_tabs(metrics)
+                .debug_selector(|| "settings.security.navigation".to_owned());
+            for &page in &SECURITY {
+                let idx = category
+                    .items()
+                    .iter()
+                    .position(|candidate| *candidate == page)
+                    .expect("subpage belongs to Security");
+                let selected = active == page;
+                let key = format!("settings.security.nav.{}", page.id());
+                track = track.child(
+                    components::page_tab(page.label(locale), selected, metrics)
+                        .id(SharedString::from(key.clone()))
+                        .debug_selector(move || key.clone())
+                        .tooltip(components::tooltip(page.label(locale)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            window.focus(this.destination_focus(Destination::Settings));
+                            this.settings_select_item(category, idx, cx);
+                        })),
+                );
             }
+            return div()
+                .flex()
+                .w_full()
+                .min_w_0()
+                .pb(components::page_title_gap(metrics))
+                .child(track);
+        }
+
+        let active_tab = self.settings_nav.workspace_tab();
+        let mut track =
+            components::page_tabs(metrics).debug_selector(|| "settings.ai.navigation".to_owned());
+        for tab in WorkspaceTab::ALL {
+            let page = tab.item();
             let idx = category
                 .items()
                 .iter()
                 .position(|candidate| *candidate == page)
-                .expect("subpage belongs to category");
-            let selected = active == page;
-            let key = format!("settings.{group}.nav.{}", page.id());
+                .expect("tab item belongs to Workspace");
+            let selected = active_tab == tab;
+            let key = format!("settings.ai.nav.{}", page.id());
             track = track.child(
-                components::page_tab(page.subpage_label(locale), selected, metrics)
+                components::page_tab(tab.label(locale), selected, metrics)
                     .id(SharedString::from(key.clone()))
                     .debug_selector(move || key.clone())
                     .tooltip(components::tooltip(page.label(locale)))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if category == Category::Workspace {
-                            this.remember_ai_provider_editor_focus(window, cx);
-                        } else {
-                            window.focus(this.destination_focus(Destination::Settings));
-                        }
+                        this.remember_ai_provider_editor_focus(window, cx);
                         this.settings_select_item(category, idx, cx);
                     })),
             );
@@ -1655,7 +1671,7 @@ impl ShelluneView {
             .child(track)
     }
 
-    /// Reusable section heading above a Settings group card for T10 and T11 sub-pages (R13).
+    /// Reusable section heading above a Settings group for sub-pages (R3).
     pub(super) fn settings_section_header(
         &self,
         title: impl Into<SharedString>,
@@ -1664,8 +1680,8 @@ impl ShelluneView {
         components::settings_section_heading(title, subtitle, self.metrics())
     }
 
-    /// A titled group of settings: its heading on the page and its rows in one card under
-    /// it (R10).
+    /// A titled borderless group of settings: its heading on the page and its rows on a
+    /// soft surface without outer hard borders or inter-row dividers (R3).
     pub(super) fn settings_group(
         &self,
         id: &'static str,
@@ -1673,7 +1689,7 @@ impl ShelluneView {
         note: Option<&str>,
         rows: Vec<Div>,
     ) -> Div {
-        components::card_section(
+        components::open_section(
             id,
             title,
             note,
@@ -1760,7 +1776,7 @@ impl ShelluneView {
             .when(!list_page, |el| el.flex_none())
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::LOOSE))
+            .gap(metrics.space(components::SECTION_GAP_WIDE))
             .debug_selector({
                 let selector = format!("settings.section.{}", category.id());
                 move || selector.clone()
@@ -1787,6 +1803,8 @@ impl ShelluneView {
                 shell_profile_open: self.shell_profile.is_some(),
                 font_picker_open: self.terminal_font_picker.is_open(),
                 inline_history_suggestions_enabled: self.inline_history_suggestions_enabled(),
+                terminal_advanced_open: self.settings_nav.terminal_advanced_open,
+                terminal_preview_open: self.settings_nav.terminal_preview_open,
             };
             self.settings_terminal_virtual
                 .borrow_mut()
@@ -1856,9 +1874,9 @@ impl ShelluneView {
                     .flex_col()
                     .w_full()
                     .min_w_0()
-                    .gap(metrics.space(spacing::LOOSE))
+                    .gap(metrics.space(components::SECTION_GAP_WIDE))
                     .debug_selector(move || format!("settings.group.{}", category.id()))
-                    .children(groups.into_iter().map(|(title, items)| {
+                    .children(groups.into_iter().map(|(selector, title, items)| {
                         let rows: Vec<_> = items
                             .iter()
                             .map(|&item| {
@@ -1866,14 +1884,14 @@ impl ShelluneView {
                                     .into_any_element()
                             })
                             .collect();
-                        components::card_section(category.id(), title, None, rows, metrics)
+                        components::open_section(selector, title, None, rows, metrics)
                     })),
             );
         }
 
         for &item in category.items() {
             if !item.own_page()
-                || (editing_provider && item == Item::Modules)
+                || (editing_provider && item != Item::AiProviders)
                 || self.settings_item_hidden(item)
                 || !self.settings_nav.shows_item(item)
             {
@@ -1996,7 +2014,7 @@ impl ShelluneView {
             Item::TextSize => self.settings_row(
                 "text-size",
                 label,
-                ux.settings_text_size_hint,
+                item.hint(self.workspace.locale()),
                 self.settings_zoom_control(cx),
             ),
             Item::Motion => self.settings_row(
@@ -2604,13 +2622,14 @@ impl ShelluneView {
             cx,
             |view, index, cx| {
                 if let Some(&choice) = terminal::TerminalPadding::ALL.get(index) {
+                    view.settings_maybe_show_terminal_preview();
                     view.set_terminal_padding(choice, cx);
                 }
             },
         )
     }
 
-    /// The interface text size.
+    /// The interface text size (6 steps from 90% to 150%, persisted locally, R1).
     fn settings_zoom_control(&self, cx: &mut Context<Self>) -> Div {
         let zoom = self.workspace.zoom();
         self.segments(
@@ -2622,6 +2641,7 @@ impl ShelluneView {
             cx,
             |view, index, cx| {
                 view.workspace.set_zoom(Zoom::ALL[index]);
+                view.persist_preferences();
                 cx.notify();
             },
         )
@@ -2731,29 +2751,6 @@ impl ShelluneView {
             shellune_terminal::CursorShape::Hidden => div().flex_none().size_0(),
         };
 
-        let window_dots = div()
-            .flex()
-            .items_center()
-            .gap(px(SCHEME_DOT_GAP))
-            .child(
-                div()
-                    .size(px(PREVIEW_WINDOW_DOT_SIZE))
-                    .rounded_full()
-                    .bg(red),
-            )
-            .child(
-                div()
-                    .size(px(PREVIEW_WINDOW_DOT_SIZE))
-                    .rounded_full()
-                    .bg(yellow),
-            )
-            .child(
-                div()
-                    .size(px(PREVIEW_WINDOW_DOT_SIZE))
-                    .rounded_full()
-                    .bg(green),
-            );
-
         let preview_run = |text: &str, color: gpui::Rgba| gpui::TextRun {
             len: text.len(),
             font: preview_font.clone(),
@@ -2785,10 +2782,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .rounded(metrics.radius_large())
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER_STRONG))
             .bg(theme::swatch(palette::CARD))
-            .elevation(Elevation::Raised)
             .overflow_hidden()
             .debug_selector(|| "settings.terminal.preview".to_owned())
             .child(
@@ -2800,20 +2794,12 @@ impl ShelluneView {
                     .gap(metrics.space(spacing::TIGHT))
                     .px(metrics.space(spacing::BASE))
                     .py(metrics.space(spacing::TIGHT))
-                    .bg(theme::swatch(palette::CHROME))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .child(window_dots)
-                            .child(
-                                div()
-                                    .text_size(metrics.caption_size())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                    .child(ux.settings_terminal_preview_label),
-                            ),
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(ux.settings_terminal_preview_label),
                     )
                     .child(
                         div()
@@ -2933,7 +2919,7 @@ impl ShelluneView {
         if block_index == 2 && self.terminal_font_picker.is_open() {
             return None;
         }
-        if block_index == 4 && self.shell_profile.is_some() {
+        if block_index == 3 && self.shell_profile.is_some() {
             return None;
         }
         if let Some(item) = self.settings_pending_reveal_item.get()
@@ -3011,6 +2997,7 @@ impl ShelluneView {
                         cx.stop_propagation();
                         window.prevent_default();
                         if !event.is_held {
+                            view.settings_maybe_show_terminal_preview();
                             view.set_terminal_ligatures(!view.terminal_ligatures, cx);
                         }
                     }
@@ -3032,13 +3019,13 @@ impl ShelluneView {
                 if matches!(event, gpui::ClickEvent::Keyboard(_)) {
                     return;
                 }
+                view.settings_maybe_show_terminal_preview();
                 view.set_terminal_ligatures(!view.terminal_ligatures, cx);
             }))
     }
 
-    /// Renders the Terminal category as five clearly titled, hairline-divided setting cards
-    /// with decoupled sibling Font Ligatures row and dedicated History, Completion & Session Logs
-    /// section (R9, R12, R13).
+    /// Renders the Terminal category with 3 core open sections visible by default and a
+    /// collapsible Advanced section holding the 10 low-frequency items (R3).
     fn settings_terminal_groups(
         &self,
         highlighted: Option<Item>,
@@ -3046,38 +3033,36 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
-        let ux = copy::ux();
-        let groups: [(&'static str, &[Item]); 5] = [
-            (
-                ux.settings_terminal_group_appearance,
-                &[Item::Scheme, Item::TerminalPadding],
-            ),
+        let locale = self.workspace.locale();
+        let ux = copy::ux_for(locale);
+        let minimal = copy::minimal_ux::minimal_ux_for(locale);
+        let advanced_open = self.settings_nav.terminal_advanced_open;
+        let common_groups: [(&'static str, &[Item]); 3] = [
+            (ux.settings_terminal_group_appearance, &[Item::Scheme]),
             (
                 ux.settings_terminal_group_typography,
-                &[
-                    Item::FontSize,
-                    Item::FontFamily,
-                    Item::LineHeight,
-                    Item::FontLigatures,
-                ],
-            ),
-            (
-                ux.settings_terminal_group_cursor_buffer,
-                &[Item::Cursor, Item::Scrollback],
+                &[Item::FontSize, Item::FontFamily, Item::LineHeight],
             ),
             (
                 ux.settings_terminal_group_behavior,
+                &[Item::Cursor, Item::DefaultShell, Item::Clipboard],
+            ),
+        ];
+        let advanced_groups: [(&'static str, &[Item]); 2] = [
+            (
+                ux.settings_terminal_group_cursor_buffer,
                 &[
-                    Item::Clipboard,
+                    Item::FontLigatures,
+                    Item::TerminalPadding,
+                    Item::Scrollback,
                     Item::Highlight,
-                    Item::DefaultShell,
-                    Item::ShellIntegration,
-                    Item::ExternalEditor,
                 ],
             ),
             (
                 ux.settings_terminal_group_history_logs,
                 &[
+                    Item::ShellIntegration,
+                    Item::ExternalEditor,
                     Item::CommandHistory,
                     Item::InlineHistorySuggestions,
                     Item::PathCompletion,
@@ -3091,41 +3076,104 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::LOOSE))
+            .gap(metrics.space(components::SECTION_GAP_WIDE))
             .debug_selector(|| "settings.group.terminal".to_owned());
 
-        for (group_index, (heading, items)) in groups.into_iter().enumerate() {
-            let block_index = group_index + 1;
-            if can_virtualize
-                && let Some(height) = self.settings_terminal_block_placeholder_height(block_index)
-            {
-                let selector = format!("settings.terminal.group.{group_index}.placeholder");
-                stack = stack.child(
-                    div()
+        let build_group =
+            |group_index: usize, heading: &'static str, items: &[Item], cx: &mut Context<Self>| {
+                let block_index = group_index + 1;
+                if can_virtualize
+                    && let Some(height) =
+                        self.settings_terminal_block_placeholder_height(block_index)
+                {
+                    let selector = format!("settings.terminal.group.{group_index}.placeholder");
+                    return div()
                         .flex_none()
                         .w_full()
                         .min_w_0()
                         .h(height)
-                        .debug_selector(move || selector.clone()),
-                );
-                continue;
+                        .debug_selector(move || selector.clone());
+                }
+                #[cfg(test)]
+                {
+                    self.settings_terminal_virtual
+                        .borrow_mut()
+                        .last_hydrated_blocks += 1;
+                }
+                let rows: Vec<_> = items
+                    .iter()
+                    .map(|&item| {
+                        self.settings_item_row_slot(item, highlighted == Some(item), cx)
+                            .into_any_element()
+                    })
+                    .collect();
+                components::open_section("terminal", heading, None, rows, metrics)
+            };
+
+        for (group_index, (heading, items)) in common_groups.into_iter().enumerate() {
+            stack = stack.child(build_group(group_index, heading, items, cx));
+        }
+
+        let hover = theme::swatch(palette::SURFACE_HOVER);
+        let toggle_label = if advanced_open {
+            minimal.settings_advanced_hide
+        } else {
+            minimal.settings_advanced_show
+        };
+        let chevron = if advanced_open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        let advanced_toggle = div()
+            .id("settings.terminal.advanced.toggle")
+            .debug_selector(|| "settings.terminal.advanced.toggle".to_owned())
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .min_w_0()
+            .px(metrics.space(spacing::BASE))
+            .py(metrics.space(spacing::SNUG))
+            .rounded(metrics.radius_large())
+            .bg(theme::swatch(palette::CARD))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings_nav.terminal_advanced_open =
+                    !this.settings_nav.terminal_advanced_open;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(icons::icon(
+                        chevron,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::TEXT_SECONDARY),
+                    ))
+                    .child(
+                        div()
+                            .text_size(metrics.body_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(minimal.settings_advanced_heading),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(toggle_label),
+            );
+        stack = stack.child(advanced_toggle);
+
+        if advanced_open {
+            for (offset, (heading, items)) in advanced_groups.into_iter().enumerate() {
+                stack = stack.child(build_group(offset + 3, heading, items, cx));
             }
-            #[cfg(test)]
-            {
-                self.settings_terminal_virtual
-                    .borrow_mut()
-                    .last_hydrated_blocks += 1;
-            }
-            let rows: Vec<_> = items
-                .iter()
-                .map(|&item| {
-                    self.settings_item_row_slot(item, highlighted == Some(item), cx)
-                        .into_any_element()
-                })
-                .collect();
-            stack = stack.child(components::card_section(
-                "terminal", heading, None, rows, metrics,
-            ));
         }
 
         let scroll = self.settings_scroll.clone();
@@ -3137,10 +3185,14 @@ impl ShelluneView {
             }
             let offset_y = scroll.offset().y;
             let mut state = virtual_state.borrow_mut();
-            for (group_index, child_bounds) in children_bounds.iter().take(5).enumerate() {
-                if child_bounds.size.height > px(0.0) {
+            // Children 0..3 are the three common blocks; child 3 is the Advanced toggle;
+            // children 4..6 (when expanded) are the two advanced blocks.
+            for (child_idx, block_idx) in [(0usize, 1usize), (1, 2), (2, 3), (4, 4), (5, 5)] {
+                if let Some(child_bounds) = children_bounds.get(child_idx)
+                    && child_bounds.size.height > px(0.0)
+                {
                     let top_y = child_bounds.origin.y - scroll_bounds.origin.y - offset_y;
-                    state.blocks[group_index + 1] = Some((top_y, child_bounds.size.height));
+                    state.blocks[block_idx] = Some((top_y, child_bounds.size.height));
                 }
             }
         })
@@ -3182,8 +3234,6 @@ impl ShelluneView {
                     .w_full()
                     .h(metrics.scale(SCHEME_SWATCH_HEIGHT))
                     .rounded(metrics.radius_small())
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
                     .overflow_hidden()
                     .child(
                         div()
@@ -3258,8 +3308,6 @@ impl ShelluneView {
                     .h(metrics.scale(SCHEME_SWATCH_HEIGHT))
                     .px(metrics.space(spacing::SNUG))
                     .rounded(metrics.radius_small())
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
                     .bg(gpui::rgb(pal.background))
                     .child(
                         div()
@@ -3278,57 +3326,27 @@ impl ShelluneView {
             let footer = div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(metrics.space(spacing::TIGHT))
                 .w_full()
                 .min_w_0()
                 .pt(metrics.space(spacing::HALF))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
                         .flex_1()
                         .min_w_0()
-                        .gap(metrics.space(spacing::HALF))
-                        .when(active, |row| {
-                            row.child(icons::icon(
-                                Icon::Check,
-                                metrics.small_icon_size(),
-                                theme::swatch(palette::ACCENT_ON_TINT),
-                            ))
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
                         })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(theme::swatch(if active {
-                                    palette::ACCENT_ON_TINT
-                                } else {
-                                    palette::TEXT_PRIMARY
-                                }))
-                                .child(SharedString::from(label)),
-                        ),
-                )
-                .when(!compact_base, |row| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(if active {
-                                palette::ACCENT_ON_TINT
-                            } else {
-                                palette::TEXT_MUTED
-                            }))
-                            .child(polarity),
-                    )
-                });
+                        .text_color(theme::swatch(if active {
+                            palette::ACCENT_ON_TINT
+                        } else {
+                            palette::TEXT_PRIMARY
+                        }))
+                        .child(SharedString::from(label)),
+                );
 
             div()
                 .id(SharedString::from(selector.clone()))
@@ -3336,6 +3354,7 @@ impl ShelluneView {
                     let selector = selector.clone();
                     move || selector.clone()
                 })
+                .tooltip(components::tooltip(format!("{label} · {polarity}")))
                 .when_some(
                     self.settings_target_focus("settings.scheme")
                         .filter(|_| active),
@@ -3359,6 +3378,7 @@ impl ShelluneView {
                                     .unwrap_or(0);
                                 let next_idx =
                                     crate::app::palette::step(current_idx, delta, all.len());
+                                view.settings_maybe_show_terminal_preview();
                                 view.set_terminal_scheme(all[next_idx], cx);
                                 cx.stop_propagation();
                             }))
@@ -3382,6 +3402,7 @@ impl ShelluneView {
                 .cursor_pointer()
                 .when(!active, |tile| tile.hover(move |style| style.bg(hover)))
                 .on_click(cx.listener(move |view, _event, _window, cx| {
+                    view.settings_maybe_show_terminal_preview();
                     view.set_terminal_scheme(candidate, cx);
                 }))
                 .child(swatch)
@@ -3515,6 +3536,7 @@ impl ShelluneView {
             TerminalFontPickerTarget::Primary => self.set_terminal_font_family(next, cx),
             TerminalFontPickerTarget::Cjk => self.set_terminal_cjk_font_family(next, cx),
         }
+        self.settings_maybe_show_terminal_preview();
         self.close_terminal_font_picker(Some(window), cx);
     }
 
@@ -4572,6 +4594,7 @@ impl ShelluneView {
                     .debug_selector(|| "settings.line_height.less".to_owned())
                     .tooltip(components::tooltip(wb.line_height_less))
                     .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.settings_maybe_show_terminal_preview();
                         this.set_terminal_line_height(this.terminal_line_height - 0.05, cx);
                     })),
             )
@@ -4624,6 +4647,7 @@ impl ShelluneView {
                                             "right" | "up" => 0.05,
                                             _ => return,
                                         };
+                                        view.settings_maybe_show_terminal_preview();
                                         view.set_terminal_line_height(
                                             view.terminal_line_height + step,
                                             cx,
@@ -4636,6 +4660,7 @@ impl ShelluneView {
                     .debug_selector(|| "settings.line_height.more".to_owned())
                     .tooltip(components::tooltip(wb.line_height_more))
                     .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.settings_maybe_show_terminal_preview();
                         this.set_terminal_line_height(this.terminal_line_height + 0.05, cx);
                     })),
             )
@@ -4692,6 +4717,7 @@ impl ShelluneView {
                     shellune_terminal::CursorShape::Underline,
                 ];
                 if let Some(&shape) = choices.get(index) {
+                    view.settings_maybe_show_terminal_preview();
                     view.set_terminal_cursor_shape(shape, cx);
                 }
             },
@@ -4849,6 +4875,7 @@ impl ShelluneView {
                     .debug_selector(|| "settings.font.less".to_owned())
                     .tooltip(components::tooltip(self.strings().terminal_smaller))
                     .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.settings_maybe_show_terminal_preview();
                         this.set_terminal_font_size(this.workspace.local_font_size() - 1.0, cx);
                     })),
             )
@@ -4902,6 +4929,7 @@ impl ShelluneView {
                                             "right" | "up" => 1.0,
                                             _ => return,
                                         };
+                                        view.settings_maybe_show_terminal_preview();
                                         view.set_terminal_font_size(
                                             view.workspace.local_font_size() + step,
                                             cx,
@@ -4914,6 +4942,7 @@ impl ShelluneView {
                     .debug_selector(|| "settings.font.more".to_owned())
                     .tooltip(components::tooltip(self.strings().terminal_larger))
                     .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.settings_maybe_show_terminal_preview();
                         this.set_terminal_font_size(this.workspace.local_font_size() + 1.0, cx);
                     })),
             )
@@ -5245,7 +5274,7 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::LOOSE))
+            .gap(metrics.space(components::SECTION_GAP_WIDE))
             .debug_selector(|| "settings.card.policy".to_owned())
             .child(self.settings_group(
                 "policy.security",
@@ -5358,10 +5387,10 @@ impl ShelluneView {
 }
 
 impl ShelluneView {
-    /// One item's controls as the rows of one card, for a page whose title already names
-    /// them. It must not stand inside another card.
+    /// One item's controls as the rows of a borderless open surface, for a page whose title
+    /// already names them (R3).
     pub(super) fn settings_card(&self, id: &'static str, rows: Vec<Div>) -> Div {
-        components::card_rows(
+        components::open_section_rows(
             id,
             rows.into_iter().map(IntoElement::into_any_element),
             self.metrics(),
@@ -5484,21 +5513,16 @@ impl ShelluneView {
             .child(div().flex().flex_col().w_full().min_w_0().child(control))
     }
 
-    /// The rows of one item that are settings of their own, set apart as the rows of the
-    /// card are.
+    /// The rows of one item that are settings of their own, separated by generous vertical
+    /// breathing room without inter-row hairlines (R3).
     pub(super) fn settings_row_stack(&self, rows: impl IntoIterator<Item = Div>) -> Div {
         div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(self.metrics().space(spacing::SNUG))
-            .children(rows.into_iter().enumerate().flat_map(|(index, row)| {
-                (index > 0)
-                    .then(components::card_divider)
-                    .into_iter()
-                    .chain([row])
-            }))
+            .gap(self.metrics().space(spacing::BASE))
+            .children(rows)
     }
 
     /// The words of a row: its name and, when `drawn`, the sentence under it. A sentence
@@ -6208,21 +6232,15 @@ impl ShelluneView {
                     ))
                     .child(keys)
             });
-        // Every row is as high as the others, the first with a line that is not drawn: the
-        // list reckons the rows it leaves out from the height of one.
+        // Every row keeps uniform vertical rhythm so virtualization estimates remain exact.
+        let _ = index;
         div()
             .flex()
             .flex_col()
             .flex_none()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::HALF))
-            .pb(metrics.space(spacing::HALF))
-            .child(
-                div()
-                    .px(metrics.space(spacing::TIGHT))
-                    .child(components::card_divider().when(index == 0, |line| line.invisible())),
-            )
+            .py(metrics.space(spacing::HAIRLINE))
             .child(row)
     }
 }
@@ -6286,7 +6304,7 @@ impl ShelluneView {
         if changed {
             self.settings_item_offsets.borrow_mut().clear();
         }
-        if category == Category::McpServer {
+        if self.settings_nav.shows_item(Item::McpServer) {
             self.mcp_hydrate_token();
         }
         self.settings_reveal(category);
@@ -6326,10 +6344,13 @@ impl ShelluneView {
         self.settings_nav.set_item(category, index);
         let target_item = self.settings_nav.current();
         self.settings_nav.highlighted_item = Some(target_item);
+        if is_terminal_advanced(target_item) {
+            self.settings_nav.terminal_advanced_open = true;
+        }
         if changed {
             self.settings_item_offsets.borrow_mut().clear();
         }
-        if category == Category::McpServer || target_item == Item::McpServer {
+        if target_item == Item::McpServer || self.settings_nav.shows_item(Item::McpServer) {
             self.mcp_hydrate_token();
         }
         self.settings_nav.nav_focus = false;
@@ -6366,7 +6387,7 @@ impl ShelluneView {
         self.settings_nav.category = all[crate::app::palette::step(at, delta, all.len())];
         self.settings_nav.highlighted_item = None;
         self.settings_item_offsets.borrow_mut().clear();
-        if self.settings_nav.category == Category::McpServer {
+        if self.settings_nav.shows_item(Item::McpServer) {
             self.mcp_hydrate_token();
         }
         self.settings_reveal(self.settings_nav.category);
@@ -6392,6 +6413,12 @@ impl ShelluneView {
         self.settings_nav.set_item(category, next);
         let target = self.settings_nav.current();
         self.settings_nav.highlighted_item = Some(target);
+        if is_terminal_advanced(target) {
+            self.settings_nav.terminal_advanced_open = true;
+        }
+        if target == Item::McpServer {
+            self.mcp_hydrate_token();
+        }
         self.settings_reveal_item(category, target);
         cx.notify();
     }
@@ -6651,7 +6678,7 @@ impl ShelluneView {
         self.settings_keys_virtual.borrow().last_hydrated_rows
     }
 
-    /// Opens one settings page, for a capture (R2).
+    /// Opens one settings page, for a capture (R2, R3).
     #[cfg(feature = "ui-capture")]
     pub fn capture_settings_page(&mut self, item: Item, cx: &mut Context<Self>) {
         let category = item.category();
@@ -6662,17 +6689,22 @@ impl ShelluneView {
             .unwrap_or_default();
         self.settings_nav.category = category;
         self.settings_nav.set_item(category, index);
-        // The page is one scrolled column: the shot has to scroll to the page it
-        // names, as a press in the navigation does, or it photographs the top of the
-        // page under the name of another one.
-        self.settings_reveal(category);
+        if is_terminal_advanced(item) {
+            self.settings_nav.terminal_advanced_open = true;
+        }
+        if item == Item::McpServer {
+            self.mcp_hydrate_token();
+        }
+        // Reveal `item` so merged categories (Notices in Appearance, Monitor in Connection,
+        // Sync in Data, Rules/Linkage in Workspace) scroll directly to the captured section.
+        self.settings_reveal_item(category, item);
         cx.notify();
     }
 
     /// Opens one settings page with `item` chosen, scrolled to `top` (an item of the
     /// same category) rather than to the top of the category, for a capture whose
     /// subject sits further down a long category: `top` is the first item of the
-    /// subject's card, so the card's heading is in the shot too (R2, R9).
+    /// subject's card, so the card's heading is in the shot too (R2, R3, R9).
     #[cfg(feature = "ui-capture")]
     pub fn capture_settings_item(&mut self, item: Item, top: Item, cx: &mut Context<Self>) {
         let category = item.category();
@@ -6683,6 +6715,12 @@ impl ShelluneView {
             .unwrap_or_default();
         self.settings_nav.category = category;
         self.settings_nav.set_item(category, index);
+        if is_terminal_advanced(item) || is_terminal_advanced(top) {
+            self.settings_nav.terminal_advanced_open = true;
+        }
+        if matches!(item, Item::FontLigatures | Item::FontFamily | Item::Scheme) {
+            self.settings_nav.terminal_preview_open = true;
+        }
         self.settings_reveal_item(category, top);
         cx.notify();
     }

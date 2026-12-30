@@ -646,15 +646,11 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .bg(theme::swatch(super::super::PAGE_FLOOR))
-                .p(metrics.space(components::PAGE_MARGIN))
+                .py(metrics.space(components::PAGE_MARGIN))
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
+                    components::centered_page_column(components::PAGE_SETTINGS_MAX_WIDTH, metrics)
                         .flex_1()
-                        .w_full()
-                        .max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH))
-                        .min_w_0()
+                        .px(metrics.space(components::PAGE_MARGIN))
                         .min_h_0()
                         .gap(metrics.space(spacing::TIGHT))
                         .child(

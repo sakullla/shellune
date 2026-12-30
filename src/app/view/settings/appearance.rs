@@ -103,83 +103,39 @@ impl ShelluneView {
                 .w_full()
                 .h(metrics.scale(SCHEME_SWATCH_HEIGHT))
                 .rounded(metrics.radius_small())
-                .border_1()
-                .border_color(gpui::rgb(preview.border))
                 .overflow_hidden()
                 .child(
-                    // Mini shell sidebar chrome + accent rail indicator
                     div()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .gap(metrics.space(spacing::HALF))
                         .w(metrics.space(spacing::LOOSE))
                         .h_full()
-                        .px(metrics.space(spacing::HAIRLINE))
-                        .bg(gpui::rgb(preview.chrome))
-                        .border_r_1()
-                        .border_color(gpui::rgb(preview.border))
-                        .child(
-                            div()
-                                .w_full()
-                                .h(metrics.space(spacing::HAIRLINE))
-                                .rounded_full()
-                                .bg(gpui::rgb(preview.accent)),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(metrics.space(spacing::HALF))
-                                .rounded_full()
-                                .bg(gpui::rgb(preview.border)),
-                        ),
+                        .bg(gpui::rgb(preview.chrome)),
                 )
                 .child(
-                    // Linked terminal canvas preview
                     div()
                         .flex()
                         .flex_1()
-                        .items_center()
-                        .justify_between()
-                        .px(metrics.space(spacing::TIGHT))
-                        .bg(gpui::rgb(preview.terminal_bg))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(metrics.space(spacing::HALF))
-                                .font_family(terminal::monospace_family())
-                                .text_size(px(SCHEME_TAG_TEXT))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(
-                                    div()
-                                        .text_color(gpui::rgb(preview.terminal_green))
-                                        .child("~"),
-                                )
-                                .child(div().text_color(gpui::rgb(preview.terminal_fg)).child("$")),
-                        )
-                        .child(
-                            div()
-                                .size(metrics.space(spacing::NARROW))
-                                .rounded_full()
-                                .bg(gpui::rgb(preview.accent)),
-                        ),
+                        .h_full()
+                        .bg(gpui::rgb(preview.terminal_bg)),
+                )
+                .child(
+                    div()
+                        .w(metrics.space(spacing::SNUG))
+                        .h_full()
+                        .bg(gpui::rgb(preview.accent)),
+                )
+                .child(
+                    div()
+                        .w(metrics.space(spacing::TIGHT))
+                        .h_full()
+                        .bg(gpui::rgb(preview.terminal_green)),
                 );
 
             let footer = div()
                 .flex()
                 .items_center()
-                .gap(metrics.space(spacing::HAIRLINE))
                 .w_full()
                 .min_w_0()
                 .pt(metrics.space(spacing::HAIRLINE))
-                .when(active, |row| {
-                    row.child(icons::icon(
-                        Icon::Check,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::ACCENT_ON_TINT),
-                    ))
-                })
                 .child(
                     div()
                         .flex_1()
@@ -197,13 +153,6 @@ impl ShelluneView {
                             palette::TEXT_PRIMARY
                         }))
                         .child(label),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(polarity),
                 );
 
             grid = grid.child(
