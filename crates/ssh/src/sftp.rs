@@ -906,6 +906,52 @@ impl SftpClient {
         }
     }
 
+    /// Creates one remote directory at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrowseFailure::AlreadyExists`] if `path` already exists, or another
+    /// [`BrowseFailure`] on permission, missing-parent, or transport errors.
+    pub async fn create_dir(&self, path: &str) -> Result<(), BrowseFailure> {
+        validate_non_empty_path(path, "remote directory")?;
+        match self.session.try_exists(path).await {
+            Ok(true) => {
+                return Err(BrowseFailure::AlreadyExists {
+                    path: path.to_owned(),
+                });
+            }
+            Ok(false) => {}
+            Err(error) => return Err(describe(&error, path)),
+        }
+        self.session
+            .create_dir(path)
+            .await
+            .map_err(|error| describe(&error, path))
+    }
+
+    /// Sets POSIX permission bits (`0o0000..=0o7777`) on `path` via SFTP `setstat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrowseFailure::Refused`] for out-of-range modes, or another
+    /// [`BrowseFailure`] on permission, missing-path, or transport errors.
+    pub async fn set_permissions(&self, path: &str, mode: u32) -> Result<(), BrowseFailure> {
+        validate_non_empty_path(path, "remote path")?;
+        if mode > 0o7777 {
+            return Err(BrowseFailure::Refused {
+                reason: format!("invalid permission mode: {mode:o}"),
+            });
+        }
+        let attrs = FileAttributes {
+            permissions: Some(mode),
+            ..FileAttributes::empty()
+        };
+        self.session
+            .set_metadata(path, attrs)
+            .await
+            .map_err(|error| describe(&error, path))
+    }
+
     /// Cleanly closes this SFTP subsystem channel without disturbing the SSH transport.
     ///
     /// # Errors
@@ -2152,7 +2198,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_directory_is_left_in_place_when_something_inside_it_was_refused() {
+    fn delete_guard_and_path_validation_protect_parent_and_root_paths() {
         let steps = vec![
             MutationStep::done("/home/deploy/tree/a.txt", Some(FileKind::File)),
             MutationStep::failed(
@@ -2169,6 +2215,10 @@ mod tests {
         );
         assert!(has_failed_below(&steps, "/home/deploy/tree/sub"));
         assert!(
+            !has_failed_below(&steps, "/home/deploy/sub/locked.txt"),
+            "an item in another subtree does not block"
+        );
+        assert!(
             !has_failed_below(&steps, "/home/deploy/tree/sub/locked.txt"),
             "an item is not below itself"
         );
@@ -2180,10 +2230,7 @@ mod tests {
             !has_failed_below(&steps[..1], "/home/deploy/tree"),
             "items that were removed do not stop anything"
         );
-    }
 
-    #[test]
-    fn validate_paths_rejects_empty_and_root_delete() {
         assert!(matches!(
             validate_non_empty_path("", "remote path"),
             Err(BrowseFailure::Refused { .. })

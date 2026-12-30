@@ -18,7 +18,9 @@
 //! what makes it usable as the vault's duplicate-import key: the same public key
 //! always produces the same string, whatever file it arrived in.
 
+use base64::Engine as _;
 use russh::keys::ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData, RsaKeypair};
+use russh::keys::ssh_key::public::KeyData;
 use russh::keys::ssh_key::{self, Cipher, EcdsaCurve, Kdf, LineEnding, PrivateKey};
 use sha2::{Digest, Sha256};
 use shellune_core::SecretString;
@@ -494,6 +496,172 @@ pub fn profile(authorized_key: &str) -> Option<KeyProfile> {
     })
 }
 
+/// Validated, normalized single-line OpenSSH public key ready for `authorized_keys` (R6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedAuthorizedKey {
+    /// Wire algorithm name (e.g. `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ssh-rsa`).
+    pub algorithm: String,
+    /// Canonical base64-encoded SSH wire public key blob used for deduplication.
+    pub key_blob: String,
+    /// Single-line sanitized comment (empty if absent).
+    pub comment: String,
+    /// Canonical single-line `authorized_keys` entry (`<algorithm> <key_blob>[ <comment>]`).
+    pub normalized_line: String,
+    /// SHA-256 fingerprint (`SHA256:...`) matching `ssh-keygen -lf`.
+    pub fingerprint: String,
+}
+
+/// Validates and normalizes a single OpenSSH public key line for deployment to
+/// `~/.ssh/authorized_keys` (R6).
+///
+/// Rejects empty input, comments, multi-line/newline-injected strings, control characters,
+/// malformed base64/wire payloads, and unsupported opaque algorithms.
+///
+/// # Errors
+///
+/// Returns a human-readable validation reason (never containing secrets) when `raw` is not
+/// a valid single-line OpenSSH public key.
+pub fn parse_authorized_key(raw: &str) -> Result<ParsedAuthorizedKey, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("public key is empty".to_owned());
+    }
+    if trimmed.contains(['\n', '\r', '\0']) {
+        return Err("public key must be a single line without line breaks or NUL bytes".to_owned());
+    }
+    if trimmed.starts_with('#') {
+        return Err("public key line must not start with a comment marker".to_owned());
+    }
+    let (alg_token, blob_token, raw_comment) = split_openssh_key_tokens(trimmed)
+        .ok_or_else(|| "public key must contain an algorithm and base64 key blob".to_owned())?;
+    let canonical_input = if raw_comment.is_empty() {
+        format!("{alg_token} {blob_token}")
+    } else {
+        format!("{alg_token} {blob_token} {raw_comment}")
+    };
+    let public = ssh_key::PublicKey::from_openssh(&canonical_input)
+        .map_err(|error| format!("invalid OpenSSH public key: {error}"))?;
+    validate_public_key_data(&public)?;
+    if profile(&canonical_input).is_none() {
+        return Err("public key profile could not be determined".to_owned());
+    }
+    let bytes = public
+        .to_bytes()
+        .map_err(|error| format!("public key could not be encoded: {error}"))?;
+    let fingerprint = shellune_core::sha256_fingerprint(&Sha256::digest(&bytes))
+        .ok_or_else(|| "the public key digest is not a SHA-256".to_owned())?;
+    let algorithm = public.algorithm().as_str().to_owned();
+    let key_blob = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let parsed_comment = public
+        .comment()
+        .as_str()
+        .map_err(|error| format!("invalid public key comment: {error}"))?;
+    let comment = normalize_comment(parsed_comment);
+    let normalized_line = if comment.is_empty() {
+        format!("{algorithm} {key_blob}")
+    } else {
+        format!("{algorithm} {key_blob} {comment}")
+    };
+    Ok(ParsedAuthorizedKey {
+        algorithm,
+        key_blob,
+        comment,
+        normalized_line,
+        fingerprint,
+    })
+}
+
+/// Extracts the canonical `(algorithm, key_blob)` identity from one line of an existing
+/// `~/.ssh/authorized_keys` file, ignoring blank lines and `#` comments and tolerating
+/// leading OpenSSH key options (such as `command="..."` or `from="..."`) (R6).
+#[must_use]
+pub fn extract_authorized_key_identity(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    if let Some(identity) = parse_public_key_identity(trimmed) {
+        return Some(identity);
+    }
+    let without_options = strip_authorized_keys_options(trimmed)?;
+    parse_public_key_identity(without_options)
+}
+
+fn validate_public_key_data(public: &ssh_key::PublicKey) -> Result<(), String> {
+    if matches!(public.key_data(), KeyData::Other(_)) {
+        pqc::validate_composite_public_key(public)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn split_openssh_key_tokens(line: &str) -> Option<(&str, &str, &str)> {
+    let trimmed = line.trim();
+    let alg_end = trimmed.find([' ', '\t'])?;
+    let alg = &trimmed[..alg_end];
+    let after_alg = trimmed[alg_end..].trim_start_matches([' ', '\t']);
+    if after_alg.is_empty() {
+        return None;
+    }
+    match after_alg.find([' ', '\t']) {
+        Some(blob_end) => {
+            let blob = &after_alg[..blob_end];
+            let comment = after_alg[blob_end..].trim();
+            Some((alg, blob, comment))
+        }
+        None => Some((alg, after_alg, "")),
+    }
+}
+
+fn parse_public_key_identity(candidate: &str) -> Option<(String, String)> {
+    let (alg, blob, _) = split_openssh_key_tokens(candidate)?;
+    let canonical = format!("{alg} {blob}");
+    let public = ssh_key::PublicKey::from_openssh(&canonical).ok()?;
+    validate_public_key_data(&public).ok()?;
+    let bytes = public.to_bytes().ok()?;
+    Some((
+        public.algorithm().as_str().to_owned(),
+        base64::engine::general_purpose::STANDARD.encode(bytes),
+    ))
+}
+
+/// Strips a single leading OpenSSH `authorized_keys` options field, respecting double-quoted
+/// strings and backslash escapes per `sshd(8)`.
+fn strip_authorized_keys_options(line: &str) -> Option<&str> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut split_at = None;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            ' ' | '\t' => {
+                split_at = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    let rest = line[split_at?..].trim_start_matches([' ', '\t']);
+    if rest.is_empty() { None } else { Some(rest) }
+}
+
 /// Exports a private key as OpenSSH text: encrypted with a passphrase (defaulting to
 /// [`DEFAULT_BCRYPT_ROUNDS`] = 100 bcrypt-pbkdf rounds), or plain.
 ///
@@ -751,6 +919,90 @@ NZRdk6+zKFeuUAAAAKdmVjdG9yLXJzYQE=
         ] {
             let read = parse_private_key(exported.expose(), given.as_ref());
             assert_eq!(read.is_ok(), opens, "the encrypted export with {name}");
+        }
+
+        // Public-key validation and authorized_keys identity extraction (R6).
+        let ed_pub = public_data(&key).expect("ed25519 public");
+        let parsed = parse_authorized_key(&format!("  {}  \n", ed_pub.authorized_key))
+            .expect("valid ed25519 public key");
+        assert_eq!(parsed.algorithm, "ssh-ed25519");
+        assert_eq!(parsed.fingerprint, ED25519_FINGERPRINT);
+        assert_eq!(parsed.comment, "vector-ed25519");
+        assert_eq!(parsed.normalized_line, ed_pub.authorized_key);
+
+        let pq_key = generate_with_comment(ManagedKeyKind::MlDsa44Ed25519, "pq-host")
+            .expect("generate PQ key");
+        let pq_pub = public_data(&pq_key).expect("PQ public data");
+        let pq_parsed =
+            parse_authorized_key(&pq_pub.authorized_key).expect("valid composite PQ public key");
+        assert_eq!(pq_parsed.algorithm, pqc::ALG_MLDSA44_ED25519);
+        assert_eq!(pq_parsed.fingerprint, pq_pub.fingerprint);
+
+        // Deduplication identity ignores comment differences, whitespace, and leading options.
+        let expected_id = Some((parsed.algorithm.clone(), parsed.key_blob.clone()));
+        for (name, line, expected) in [
+            (
+                "plain line",
+                ed_pub.authorized_key.as_str(),
+                expected_id.clone(),
+            ),
+            (
+                "different comment and tabs",
+                &format!("ssh-ed25519\t\t{}   other@host", parsed.key_blob),
+                expected_id.clone(),
+            ),
+            (
+                "with quoted options",
+                &format!(
+                    "no-port-forwarding,from=\"10.0.0.1\",command=\"/bin/echo \\\"hi there\\\"\" ssh-ed25519 {} ops",
+                    parsed.key_blob
+                ),
+                expected_id.clone(),
+            ),
+            (
+                "commented out key",
+                &format!("# {}", ed_pub.authorized_key),
+                None,
+            ),
+            ("blank line", "   \t  ", None),
+            (
+                "unclosed quote options",
+                "command=\"unclosed ssh-ed25519 AAAA",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                extract_authorized_key_identity(line),
+                expected,
+                "extract_authorized_key_identity case: {name}"
+            );
+        }
+
+        // Invalid public key lines are rejected cleanly.
+        for (name, bad) in [
+            ("empty", ""),
+            ("whitespace only", "   \t "),
+            ("comment line", &format!("# {}", ed_pub.authorized_key)),
+            (
+                "multi-line injection",
+                &format!("{}\n{}", ed_pub.authorized_key, ed_pub.authorized_key),
+            ),
+            (
+                "carriage return injection",
+                &format!("{}\rextra", ed_pub.authorized_key),
+            ),
+            ("nul byte", &format!("{}\0", ed_pub.authorized_key)),
+            ("malformed base64", "ssh-ed25519 not-valid-base64!!!"),
+            ("unsupported opaque algorithm", "ssh-slh-dsa-fake AAAA"),
+            (
+                "options prefix on deploy input",
+                &format!("no-pty {}", ed_pub.authorized_key),
+            ),
+        ] {
+            assert!(
+                parse_authorized_key(bad).is_err(),
+                "expected invalid public key to be rejected: {name}"
+            );
         }
     }
 }

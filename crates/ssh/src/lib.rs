@@ -11,6 +11,8 @@
 //! * [keys] imports, generates and exports the OpenSSH keys the application vault
 //!   keeps, and reports the public material and fingerprint a duplicate check or an
 //!   `authorized_keys` line needs;
+//! * [deploy] safely and idempotently installs a validated public key into a remote
+//!   account's `~/.ssh/authorized_keys` over SFTP (`ssh-copy-id`);
 //! * [auth] reads a private key file, decrypting it when a passphrase was given;
 //! * [agent] reaches SSH_AUTH_SOCK, the Windows OpenSSH pipe or Pageant;
 //! * [session] runs one direct attempt and the remote shell;
@@ -36,6 +38,7 @@ pub mod agent;
 pub mod auth;
 pub mod batch;
 mod chain;
+pub mod deploy;
 pub mod direct;
 pub mod error;
 pub mod forwarding;
@@ -74,6 +77,10 @@ pub use agent::AgentForwardStatus;
 pub use chain::{
     ChainEvent, ChainRequest, ChainSession, ConnectionProxy, HopAuth, connection_proxy,
 };
+pub use deploy::{
+    AUTHORIZED_KEYS_MODE, DeployKeyError, DeployKeyOutcome, MAX_AUTHORIZED_KEYS_BYTES,
+    SSH_DIR_MODE, deploy_public_key, verify_deployed_key_chain, verify_deployed_key_direct,
+};
 pub use direct::DirectTcpOpening;
 pub use error::{ChainFailure, ConnectError, HopLocation, ProxyStage};
 pub use forwarding::{ForwardCommand, ForwardEvent, ForwardFailure, ForwardLink, ForwardSpec};
@@ -83,7 +90,8 @@ pub use hostkey::{
 };
 pub use keys::{
     DEFAULT_BCRYPT_ROUNDS, HIGH_BCRYPT_ROUNDS, KeyExportBundle, KeyExportOptions, ManagedKeyError,
-    ManagedKeyKind, ManagedKeyPublic, STANDARD_BCRYPT_ROUNDS,
+    ManagedKeyKind, ManagedKeyPublic, ParsedAuthorizedKey, STANDARD_BCRYPT_ROUNDS,
+    extract_authorized_key_identity, parse_authorized_key,
 };
 pub use monitor::{
     ContainerAction, ContainerEngine, ContainerEnginePreference, ContainerImage, ContainerInfo,
