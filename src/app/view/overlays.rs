@@ -1526,9 +1526,20 @@ impl ShelluneView {
                     current: false,
                 },
             );
+            palette::compact_groups(&mut results.entries);
             results.entries.truncate(palette::MAX_RESULTS);
         }
         self.palette_matches = results;
+    }
+
+    /// The groups of currently displayed palette results, in order, for tests.
+    #[cfg(test)]
+    pub fn palette_result_groups(&self) -> Vec<palette::Group> {
+        self.palette_matches
+            .entries
+            .iter()
+            .map(|entry| entry.group)
+            .collect()
     }
 
     /// The highlighted entry, for keyboard-navigation tests.
@@ -1765,14 +1776,7 @@ impl ShelluneView {
             Command::ApplyLayoutTemplate(_) => {
                 if let Some(template) = chosen_layout {
                     self.close_tools_for_modal(cx);
-                    let restored = template
-                        .layout
-                        .restore(|id| self.book.contains_connection(id));
-                    if let Some(restored_window) = restored.windows().first() {
-                        self.workspace.install_restored_window(restored_window);
-                        self.show_layout_tab(window, cx);
-                        self.checkpoint_layout();
-                    }
+                    self.apply_layout_template(template, window, cx);
                 }
             }
             Command::OpenSettingsCategory(idx) => {

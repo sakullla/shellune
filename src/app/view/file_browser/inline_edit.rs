@@ -48,6 +48,18 @@ pub(in crate::app::view) struct InlineEditState {
     pub(in crate::app::view) unsaved_confirm: Option<InlineUnsavedAction>,
     pub(in crate::app::view) conflict_diff: Option<files::preview::InlineEditDiff>,
     pub(in crate::app::view) conflict_diff_loading: bool,
+    /// Dedicated staging temp file for an in-flight remote inline save (`UploadFromTemp`),
+    /// keeping `edit.local_temp_path` untouched at the confirmed baseline until upload succeeds.
+    pub(in crate::app::view) staging_temp_path: Option<std::path::PathBuf>,
+}
+
+impl InlineEditState {
+    /// Removes any in-flight remote save staging temp file without touching the baseline temp file.
+    pub(in crate::app::view) fn cleanup_staging_temp(&mut self) {
+        if let Some(path) = self.staging_temp_path.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Maps a syntax token kind from `shellune_core::syntax` to the active theme palette token.
@@ -206,6 +218,9 @@ impl ShelluneView {
             area.set_monospace(true, cx);
             area.set_frameless(true, cx);
             area.set_fills_height(true, cx);
+            area.set_line_numbers(true, cx);
+            area.set_gutter_selector("files.inline.gutter", cx);
+            area.move_to_start();
             area
         });
         let rp_obs = remote_path.to_owned();
@@ -304,6 +319,7 @@ impl ShelluneView {
                 unsaved_confirm: None,
                 conflict_diff: None,
                 conflict_diff_loading: false,
+                staging_temp_path: None,
             });
         }
         self.field_focus_pending = Some(focus);
@@ -365,20 +381,19 @@ impl ShelluneView {
             Err(_) => return,
         };
 
-        if let Err(err) = std::fs::write(&temp_path, &bytes) {
-            if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
-                e.session == id
-                    && e.remote_path == remote_path
-                    && e.mode == RemoteEditMode::InlineEdit
-            }) {
-                edit.last_error = Some(err.to_string());
-            }
-            cx.notify();
-            return;
-        }
-
         let sha = files::external_edit::sha256_bytes(&bytes);
         if is_local {
+            if let Err(err) = std::fs::write(&temp_path, &bytes) {
+                if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                    e.session == id
+                        && e.remote_path == remote_path
+                        && e.mode == RemoteEditMode::InlineEdit
+                }) {
+                    edit.last_error = Some(err.to_string());
+                }
+                cx.notify();
+                return;
+            }
             let refreshed =
                 files::preview::InlineEditDocument::from_bytes(remote_path, &bytes).ok();
             let leaf = file_name(remote_path).unwrap_or(remote_path);
@@ -410,27 +425,48 @@ impl ShelluneView {
             return;
         }
 
+        // Stage remote inline saves to a dedicated temp file so `edit.local_temp_path`
+        // keeps the confirmed remote baseline intact if upload hits Conflict or fails (R7).
+        let leaf = file_name(remote_path).unwrap_or("file");
+        let staging_path = Self::remote_edit_temp_path(&format!("inline-save-{leaf}"));
+        if let Err(err) = std::fs::write(&staging_path, &bytes) {
+            if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                e.session == id
+                    && !e.is_local
+                    && e.remote_path == remote_path
+                    && e.mode == RemoteEditMode::InlineEdit
+            }) {
+                edit.last_error = Some(err.to_string());
+            }
+            cx.notify();
+            return;
+        }
+
         if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
             e.session == id
                 && !e.is_local
                 && e.remote_path == remote_path
                 && e.mode == RemoteEditMode::InlineEdit
         }) {
-            edit.local_sha256 = sha;
             edit.uploading = true;
             edit.uploading_sha256 = Some(sha);
             edit.last_upload_auto = false;
             edit.conflict = None;
             edit.last_error = None;
             if let Some(inline) = edit.inline_edit.as_mut() {
+                inline.cleanup_staging_temp();
+                inline.staging_temp_path = Some(staging_path.clone());
                 inline.conflict_diff = None;
                 inline.unsaved_confirm = None;
             }
         }
-        if let Some(req_id) =
-            self.files
-                .upload_from_temp(id, temp_path, remote_path.to_owned(), expected_meta, force)
-        {
+        if let Some(req_id) = self.files.upload_from_temp(
+            id,
+            staging_path,
+            remote_path.to_owned(),
+            expected_meta,
+            force,
+        ) {
             self.pending_remote_uploads
                 .insert((id, req_id), remote_path.to_owned());
             self.watch_files(cx);
@@ -439,6 +475,9 @@ impl ShelluneView {
             .iter_mut()
             .find(|e| e.session == id && !e.is_local && e.remote_path == remote_path)
         {
+            if let Some(inline) = edit.inline_edit.as_mut() {
+                inline.cleanup_staging_temp();
+            }
             edit.uploading = false;
             edit.uploading_sha256 = None;
             edit.pending_reconnect = true;
@@ -565,9 +604,13 @@ impl ShelluneView {
                         && e.remote_path == remote_path
                         && e.mode == RemoteEditMode::InlineEdit
                 }) {
-                    edit.inline_edit = None;
+                    if let Some(mut inline) = edit.inline_edit.take() {
+                        inline.cleanup_staging_temp();
+                    }
                     edit.mode = RemoteEditMode::Preview;
                     edit.dirty = false;
+                    edit.conflict = None;
+                    edit.last_error = None;
                 }
                 self.files_open_preview_externally(id, remote_path, cx);
             }
@@ -1151,50 +1194,18 @@ impl ShelluneView {
             );
         }
 
-        // Body: Edit (line-numbered TextArea) / Preview (highlighted draft) / Diff (Myers hunks)
+        // Body: Edit (TextArea with integrated line-number gutter) / Preview / Diff (Myers hunks)
         let body = match inline.tab {
-            InlineEditTab::Edit => {
-                let line_count = draft.split('\n').count().max(1);
-                let gutter_w = metrics.scale(REMOTE_PREVIEW_LINE_GUTTER_WIDTH);
-                let mut gutter = div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w(gutter_w)
-                    .pr(metrics.space(spacing::TIGHT))
-                    .py(metrics.space(spacing::HALF))
-                    .font_family(terminal::monospace_family())
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(|| "files.inline.gutter".to_owned());
-                for line_no in 1..=line_count {
-                    gutter = gutter.child(
-                        div()
-                            .text_right()
-                            .child(SharedString::from(line_no.to_string())),
-                    );
-                }
-                div()
-                    .id("files.inline.editor")
-                    .debug_selector(|| "files.inline.editor".to_owned())
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .h(metrics.scale(INLINE_EDITOR_HEIGHT))
-                    .overflow_y_scroll()
-                    .px(metrics.space(spacing::TIGHT))
-                    .py(metrics.space(spacing::HAIRLINE))
-                    .rounded(metrics.radius_small())
-                    .bg(theme::swatch(palette::CANVAS))
-                    .child(gutter)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_full()
-                            .child(inline.editor.clone()),
-                    )
-            }
+            InlineEditTab::Edit => div()
+                .id("files.inline.editor")
+                .debug_selector(|| "files.inline.editor".to_owned())
+                .flex()
+                .flex_col()
+                .h(metrics.scale(INLINE_EDITOR_HEIGHT))
+                .overflow_hidden()
+                .rounded(metrics.radius_small())
+                .bg(theme::swatch(palette::CANVAS))
+                .child(inline.editor.clone()),
             InlineEditTab::Preview => {
                 let (lines, truncated) = inline.doc.highlight_draft(&draft);
                 let gutter_w = metrics.scale(REMOTE_PREVIEW_LINE_GUTTER_WIDTH);

@@ -223,9 +223,99 @@ fn instantiate(
     WorkspaceSnapshot::from_windows(vec![window]).map_err(|err| err.to_string())
 }
 
+/// Opens a restored layout snapshot in an additional window, preserving source
+/// window persistence settings, secrets, MCP state, and preferences (R8).
+fn open_snapshot_in_new_window(
+    root: PathBuf,
+    secrets: std::sync::Arc<dyn shellune_storage::SecretStore>,
+    online: bool,
+    prefs: shellune_storage::Preferences,
+    persist: bool,
+    snapshot: WorkspaceSnapshot,
+    cx: &mut gpui::App,
+) -> Result<(), String> {
+    let handle = crate::app::open_additional_window(cx, root, Some(secrets), None, online)?;
+    handle
+        .update(cx, |view, window, cx| {
+            if !persist {
+                // Keep unreadable startup data intact across edits and quit.
+                // Registration publishes an empty layout for a new window.
+                // AppHub uses that fallback on quit even with persistence off.
+                view.layout_persist = false;
+                view.hub_workspaces
+                    .borrow_mut()
+                    .retain(|(_, id, _)| *id != handle.window_id());
+            }
+            view.apply_hub_broadcast(
+                crate::app::hub::HubBroadcast::Preferences(Box::new(prefs)),
+                cx,
+            );
+            let restored = snapshot.restore(|id| view.book.contains_connection(id));
+            if let Some(restored_window) = restored.windows().first() {
+                view.workspace.install_restored_window(restored_window);
+                view.show_layout_tab(window, cx);
+                view.checkpoint_layout();
+            }
+        })
+        .map_err(|e| e.to_string())
+}
+
 impl ShelluneView {
     pub(in crate::app::view) fn templates_title(&self) -> &'static str {
         Words(self.workspace.locale()).title()
+    }
+
+    /// Safely instantiates a saved layout template from the command palette (R8).
+    ///
+    /// Installs in-place only when the current window has zero open tabs or active
+    /// sessions; otherwise opens the template in an additional window so existing
+    /// live sessions are never orphaned.
+    pub(in crate::app::view) fn apply_layout_template(
+        &mut self,
+        template: LayoutTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_existing_sessions = !self.workspace.layout().tabs().is_empty()
+            || !self.workspace.tab_anchors().is_empty()
+            || !self.attempts.is_empty()
+            || self
+                .workspace
+                .sessions()
+                .items()
+                .iter()
+                .any(|s| !self.is_closed(s.id()));
+        if !has_existing_sessions {
+            let restored = template
+                .layout
+                .restore(|id| self.book.contains_connection(id));
+            if let Some(restored_window) = restored.windows().first() {
+                self.workspace.install_restored_window(restored_window);
+                self.show_layout_tab(window, cx);
+                self.checkpoint_layout();
+            }
+            return;
+        }
+        let persist = self.layout_persist;
+        if persist {
+            self.publish_own_workspace_to_hub();
+        }
+        let root = self.store.root().to_path_buf();
+        let secrets = self.secrets.clone();
+        let online = self.mcp.online;
+        let prefs = self.current_preferences();
+        let snapshot = template.layout;
+        let origin = cx.entity().downgrade();
+        let title = self.templates_title();
+        cx.defer(move |cx| {
+            if let Err(err) =
+                open_snapshot_in_new_window(root, secrets, online, prefs, persist, snapshot, cx)
+            {
+                let _ = origin.update(cx, |view, cx| {
+                    view.toast(Tone::Warning, title, Some(err), cx);
+                });
+            }
+        });
     }
 
     pub(in crate::app::view) fn open_templates(&self, cx: &mut Context<Self>) {
@@ -449,30 +539,15 @@ impl Manager {
         let secrets = view.secrets.clone();
         let online = view.mcp.online;
         let prefs = view.current_preferences();
-        let handle =
-            crate::app::open_additional_window(cx, self.root.clone(), Some(secrets), None, online)?;
-        handle
-            .update(cx, |view, window, cx| {
-                if !persist {
-                    // Keep unreadable startup data intact across edits and quit.
-                    // Registration publishes an empty layout for a new window.
-                    // AppHub uses that fallback on quit even with persistence off.
-                    view.layout_persist = false;
-                    view.hub_workspaces
-                        .borrow_mut()
-                        .retain(|(_, id, _)| *id != handle.window_id());
-                }
-                view.apply_hub_broadcast(
-                    crate::app::hub::HubBroadcast::Preferences(Box::new(prefs)),
-                    cx,
-                );
-                let restored = snapshot.restore(|id| view.book.contains_connection(id));
-                view.workspace
-                    .install_restored_window(&restored.windows()[0]);
-                view.show_layout_tab(window, cx);
-                view.checkpoint_layout();
-            })
-            .map_err(|e| e.to_string())
+        open_snapshot_in_new_window(
+            self.root.clone(),
+            secrets,
+            online,
+            prefs,
+            persist,
+            snapshot,
+            cx,
+        )
     }
     fn button(
         &self,

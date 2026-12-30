@@ -51,6 +51,22 @@ impl ShelluneView {
             },
         );
 
+        self.files_note_column(id, window, cx);
+        // Build the toolbar before the panes so `self.files_bar.fit` is updated
+        // before `files_path_bar` reads `follow_in_bar` (avoids duplicate `files.follow`).
+        // In the drawer this row is part of the drawer's own header.
+        let toolbar = (!in_drawer).then(|| {
+            let tabs = self.right_dock_integrated_tabs(cx);
+            let room = self.files_area_width() - metrics.space(spacing::SNUG) * 2.0;
+            components::toolbar(metrics)
+                .when(compact, |el| {
+                    el.min_h(metrics.compact_control_height())
+                        .py(metrics.space(spacing::HAIRLINE))
+                })
+                .bg(theme::swatch(palette::CHROME))
+                .child(self.files_toolbar_controls(id, tabs, room, cx))
+        });
+
         let mut panes = div()
             .flex()
             .flex_row()
@@ -104,20 +120,6 @@ impl ShelluneView {
         if wide || shown == FileSource::Remote {
             panes = panes.child(self.files_panel(id, FileSource::Remote, compact, cx));
         }
-
-        self.files_note_column(id, window, cx);
-        // In the drawer this row is part of the drawer's own header.
-        let toolbar = (!in_drawer).then(|| {
-            let tabs = self.right_dock_integrated_tabs(cx);
-            let room = self.files_area_width() - metrics.space(spacing::SNUG) * 2.0;
-            components::toolbar(metrics)
-                .when(compact, |el| {
-                    el.min_h(metrics.compact_control_height())
-                        .py(metrics.space(spacing::HAIRLINE))
-                })
-                .bg(theme::swatch(palette::CHROME))
-                .child(self.files_toolbar_controls(id, tabs, room, cx))
-        });
         let remote_edit_bar = self.files_remote_edit_bar(id, asking, cx);
 
         // In the drawer the queue has its own tab. Keep the first file stationary

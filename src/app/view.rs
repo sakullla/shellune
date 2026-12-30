@@ -24174,6 +24174,63 @@ impl ShelluneView {
         self.active_remote_edits = kept;
     }
 
+    /// Dismisses any clean `RemoteEditMode::InlineEdit` entries for `session`, cleaning up
+    /// non-local temp files and staging files before a new remote or local preview starts (R7).
+    fn dismiss_clean_inline_edits_for_session(
+        &mut self,
+        session: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel_keys: Vec<(SessionId, u64)> = self
+            .pending_remote_edits
+            .iter()
+            .filter_map(|(&key, pending)| {
+                (key.0 == session
+                    && matches!(
+                        pending.kind,
+                        PendingRemoteEditKind::InlineConflictDiff { .. }
+                    ))
+                .then_some(key)
+            })
+            .collect();
+        for (sid, req_id) in cancel_keys {
+            if let Some(pending) = self.pending_remote_edits.remove(&(sid, req_id)) {
+                let _ = std::fs::remove_file(&pending.local_temp_path);
+            }
+            self.files.cancel_remote_op(sid, req_id);
+        }
+        let readonly_paths: Vec<std::path::PathBuf> = self
+            .readonly_external_temp_files
+            .get(&session)
+            .cloned()
+            .unwrap_or_default();
+        let mut kept = Vec::with_capacity(self.active_remote_edits.len());
+        for mut edit in self.active_remote_edits.drain(..) {
+            let clean_inline = edit.session == session
+                && edit.mode == RemoteEditMode::InlineEdit
+                && !edit.uploading
+                && edit
+                    .inline_edit
+                    .as_ref()
+                    .is_none_or(|inline| !inline.doc.is_dirty(inline.editor.read(cx).text()));
+            if clean_inline {
+                Self::release_preview_body(edit.preview_body.take(), cx);
+                if let Some(mut inline) = edit.inline_edit.take() {
+                    inline.cleanup_staging_temp();
+                }
+                if !edit.is_local
+                    && !edit.local_temp_path.as_os_str().is_empty()
+                    && !readonly_paths.iter().any(|p| p == &edit.local_temp_path)
+                {
+                    let _ = std::fs::remove_file(&edit.local_temp_path);
+                }
+            } else {
+                kept.push(edit);
+            }
+        }
+        self.active_remote_edits = kept;
+    }
+
     fn start_remote_preview(&mut self, id: SessionId, name: &str, cx: &mut Context<Self>) {
         let Some(browser) = self.files.browser_in(id, FileSource::Remote) else {
             return;
@@ -24186,8 +24243,10 @@ impl ShelluneView {
         let limit = format.max_bytes();
         let entry_size = browser.entry(name).and_then(shellune_core::DirEntry::size);
 
-        // Cancel any previous preview on this session so stale reads or images are dropped.
+        // Cancel any previous preview and dismiss any clean inline editor on this session
+        // so stale reads, temp files, or zombie inline editors cannot linger.
         self.cancel_pending_previews_for_session(id, cx);
+        self.dismiss_clean_inline_edits_for_session(id, cx);
         let generation = self.next_preview_generation();
 
         if let Some(size) = entry_size
@@ -24381,6 +24440,7 @@ impl ShelluneView {
         let limit = format.max_bytes();
 
         self.cancel_pending_previews_for_session(id, cx);
+        self.dismiss_clean_inline_edits_for_session(id, cx);
         let generation = self.next_preview_generation();
 
         let meta_res = std::fs::metadata(&local_path);
@@ -25113,6 +25173,9 @@ impl ShelluneView {
                     self.files.cancel_remote_op(session, req);
                 }
                 Self::release_preview_body(removed.preview_body.take(), cx);
+                if let Some(mut inline) = removed.inline_edit.take() {
+                    inline.cleanup_staging_temp();
+                }
                 if !removed.is_local
                     && !removed.local_temp_path.as_os_str().is_empty()
                     && !self.is_readonly_external_temp_file(session, &removed.local_temp_path)
@@ -25176,6 +25239,9 @@ impl ShelluneView {
                     edit.reloading = false;
                     edit.pending_reconnect = true;
                     edit.reconnected_needs_confirm = false;
+                    if let Some(inline) = edit.inline_edit.as_mut() {
+                        inline.cleanup_staging_temp();
+                    }
                     if edit.mode == RemoteEditMode::External {
                         if !was_pending {
                             newly_pending_paths.push(edit.remote_path.clone());
@@ -25280,6 +25346,9 @@ impl ShelluneView {
         for mut edit in self.active_remote_edits.drain(..) {
             if edit.session == session {
                 Self::release_preview_body(edit.preview_body.take(), cx);
+                if let Some(mut inline) = edit.inline_edit.take() {
+                    inline.cleanup_staging_temp();
+                }
                 let clean = !Self::remote_edit_has_unsynced_changes(&edit);
                 if clean && !edit.is_local && !edit.local_temp_path.as_os_str().is_empty() {
                     let _ = std::fs::remove_file(&edit.local_temp_path);
@@ -26355,6 +26424,7 @@ impl ShelluneView {
                                     )
                                 {
                                     let text = doc.original_lf.clone();
+                                    inline.cleanup_staging_temp();
                                     inline.doc = doc;
                                     inline.conflict_diff = None;
                                     inline.unsaved_confirm = None;
@@ -26362,7 +26432,7 @@ impl ShelluneView {
                                 }
                             }
                             if let Some((editor, text)) = inline_reload {
-                                editor.update(cx, |area, cx| area.replace_all(&text, cx));
+                                editor.update(cx, |area, cx| area.reset_content(&text, cx));
                             }
                             self.toast(
                                 Tone::Positive,
@@ -26495,8 +26565,27 @@ impl ShelluneView {
                         edit.unchanged_save_skipped = false;
                         edit.last_synced_unix = Some(remote::now_unix());
                         if was_inline {
+                            edit.local_sha256 = synced_sha;
                             if let Some(inline) = edit.inline_edit.as_mut() {
-                                if let Ok(raw) = std::fs::read(&edit.local_temp_path)
+                                let promoted_raw = if let Some(staging_path) =
+                                    inline.staging_temp_path.take()
+                                {
+                                    let raw = std::fs::read(&staging_path).ok();
+                                    if let Some(bytes) = raw.as_ref() {
+                                        if edit.local_temp_path.as_os_str().is_empty() {
+                                            edit.local_temp_path = staging_path;
+                                        } else {
+                                            let _ = std::fs::write(&edit.local_temp_path, bytes);
+                                            let _ = std::fs::remove_file(&staging_path);
+                                        }
+                                    } else {
+                                        let _ = std::fs::remove_file(&staging_path);
+                                    }
+                                    raw
+                                } else {
+                                    std::fs::read(&edit.local_temp_path).ok()
+                                };
+                                if let Some(raw) = promoted_raw
                                     && let Ok(doc) = files::preview::InlineEditDocument::from_bytes(
                                         &remote_path,
                                         &raw,
@@ -26552,6 +26641,9 @@ impl ShelluneView {
                         edit.uploading = false;
                         edit.uploading_sha256 = None;
                         edit.conflict = Some(actual);
+                        if let Some(inline) = edit.inline_edit.as_mut() {
+                            inline.cleanup_staging_temp();
+                        }
                     }
                 }
                 shellune_ssh::FileOpResponse::Failed { request, failure } => {
@@ -26622,6 +26714,9 @@ impl ShelluneView {
                     {
                         edit.uploading = false;
                         edit.uploading_sha256 = None;
+                        if let Some(inline) = edit.inline_edit.as_mut() {
+                            inline.cleanup_staging_temp();
+                        }
                         if failure.is_connection_lost() {
                             edit.pending_reconnect = true;
                         } else {

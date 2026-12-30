@@ -285,7 +285,17 @@ async fn r3_external_edit_auto_upload_noop_skip_pause_manual_and_conflict_paths(
         }) => (*request, local_temp_path.clone()),
         other => panic!("expected preview DownloadToTemp, got {other:?}"),
     };
-    let crlf_original = "server {\r\n    listen 80;\r\n    # main\r\n}\r\n";
+    let mut crlf_lines = vec!["server {".to_owned()];
+    for i in 1..=30 {
+        crlf_lines.push(format!("    # line {i}"));
+    }
+    crlf_lines.push("    listen 80;".to_owned());
+    crlf_lines.push("    # main".to_owned());
+    crlf_lines.push("}".to_owned());
+    let crlf_original = format!("{}\r\n", crlf_lines.join("\r\n"));
+    let lf_original = format!("{}\n", crlf_lines.join("\n"));
+    let crlf_edited = crlf_original.replace("listen 80;", "listen 443;");
+    let lf_edited = lf_original.replace("listen 80;", "listen 443;");
     std::fs::write(&prev_temp, crlf_original.as_bytes()).expect("seed crlf nginx.conf");
     let nginx_meta = RemoteFileMeta {
         size: crlf_original.len() as u64,
@@ -309,17 +319,44 @@ async fn r3_external_edit_auto_upload_noop_skip_pause_manual_and_conflict_paths(
 
     // Enter inline edit mode.
     click(vcx, "files.preview.inline_edit");
-    assert!(vcx.debug_bounds("files.inline.editor").is_some());
-    assert!(vcx.debug_bounds("files.inline.gutter").is_some());
+    let editor_bounds = bounds_of(vcx, "files.inline.editor");
+    let gutter_bounds = bounds_of(vcx, "files.inline.gutter");
+    assert_eq!(
+        gutter_bounds.top(),
+        editor_bounds.top(),
+        "integrated gutter aligns flush with editor top"
+    );
+    assert_eq!(
+        gutter_bounds.bottom(),
+        editor_bounds.bottom(),
+        "integrated gutter aligns flush with editor bottom"
+    );
     assert!(vcx.debug_bounds("files.inline.tabs").is_some());
 
-    // Edit text, verify dirty + diff counts, test undo/redo, and test in-file find.
+    // Clicking Undo on a freshly opened clean file must NOT wipe content or mark dirty.
     let editor = vcx
         .update(|_w, app| view.read(app).files_inline_editor_for_test(id))
         .expect("inline editor TextArea");
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).scroll_ratio()),
+        0.0,
+        "inline editor starts scrolled to the top"
+    );
+    click(vcx, "files.inline.undo");
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).text().to_owned()),
+        lf_original,
+        "undo on clean freshly opened file keeps baseline intact"
+    );
+    let clean_summary = vcx
+        .update(|_w, app| view.read(app).files_inline_edit_summary_for_test(id, app))
+        .expect("clean summary after noop undo");
+    assert!(!clean_summary.0, "clean file stays clean after noop undo");
+
+    // Edit text, verify dirty + diff counts, test undo/redo, and test in-file find.
     vcx.update(|_w, app| {
         editor.update(app, |area, cx| {
-            area.replace_all("server {\n    listen 443;\n    # main\n}\n", cx);
+            area.replace_all(&lf_edited, cx);
         });
     });
     vcx.run_until_parked();
@@ -330,32 +367,49 @@ async fn r3_external_edit_auto_upload_noop_skip_pause_manual_and_conflict_paths(
     assert_eq!(summary.1, "CRLF");
     assert_eq!((summary.2, summary.3), (1, 1));
 
-    // Undo restores clean baseline; Redo restores edit.
+    // Undo restores clean baseline; a second Undo does not wipe baseline; Redo restores edit.
     click(vcx, "files.inline.undo");
     let after_undo = vcx
         .update(|_w, app| view.read(app).files_inline_edit_summary_for_test(id, app))
         .expect("summary after undo");
     assert!(!after_undo.0, "undo returns to clean baseline");
+    click(vcx, "files.inline.undo");
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).text().to_owned()),
+        lf_original,
+        "extra undo past baseline keeps baseline intact"
+    );
     click(vcx, "files.inline.redo");
     let after_redo = vcx
         .update(|_w, app| view.read(app).files_inline_edit_summary_for_test(id, app))
         .expect("summary after redo");
     assert!(after_redo.0, "redo restores dirty edit");
 
-    // In-file find counts matches.
+    // Move back to top, then run in-file find on an off-screen line -> scrolls TextArea to reveal it.
+    vcx.update(|_w, app| {
+        editor.update(app, |area, cx| {
+            area.move_to_start();
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
     click(vcx, "files.inline.find.toggle");
     assert!(vcx.debug_bounds("files.inline.find.bar").is_some());
     let find_field = vcx
         .update(|_w, app| view.read(app).files_inline_find_field_for_test(id))
         .expect("inline find field");
     vcx.update(|_w, app| {
-        find_field.update(app, |field, cx| field.set_text("listen", cx));
+        find_field.update(app, |field, cx| field.set_text("listen 443", cx));
     });
     vcx.run_until_parked();
     let after_find = vcx
         .update(|_w, app| view.read(app).files_inline_edit_summary_for_test(id, app))
         .expect("summary after find");
     assert_eq!(after_find.4, 1, "find locates matching occurrence");
+    assert!(
+        vcx.update(|_w, app| editor.read(app).scroll_handle().offset().y < px(0.0)),
+        "in-file find scrolls TextArea (and its integrated gutter) to reveal off-screen match"
+    );
 
     // Review diff tab renders diff summary & hunks.
     click(vcx, "files.inline.tab.diff");
@@ -368,17 +422,19 @@ async fn r3_external_edit_auto_upload_noop_skip_pause_manual_and_conflict_paths(
     click(vcx, "files.inline.unsaved_cancel");
     assert!(vcx.debug_bounds("files.inline.unsaved_confirm").is_none());
 
-    // Save to remote uses UploadFromTemp with conflict check and preserves CRLF line endings.
+    // Save to remote stages to a dedicated temp path (leaving baseline local_temp_path intact)
+    // and enforces conflict check while preserving CRLF line endings.
     click(vcx, "files.inline.save");
-    let (inline_up_req, inline_up_force) = match remote.op_requests().last() {
+    let (inline_up_req, inline_stage_temp, inline_up_force) = match remote.op_requests().last() {
         Some(FileOpRequest::UploadFromTemp {
             request,
+            local_temp_path,
             force,
             expected,
             ..
         }) => {
             assert_eq!(expected.permissions, Some(0o640));
-            (*request, *force)
+            (*request, local_temp_path.clone(), *force)
         }
         other => panic!("expected inline UploadFromTemp, got {other:?}"),
     };
@@ -386,14 +442,23 @@ async fn r3_external_edit_auto_upload_noop_skip_pause_manual_and_conflict_paths(
         !inline_up_force,
         "normal inline save enforces conflict guard"
     );
-    let saved_bytes = std::fs::read(&prev_temp).expect("read staged inline save");
+    assert_ne!(
+        inline_stage_temp, prev_temp,
+        "remote inline save stages to a dedicated temp file before upload confirmation"
+    );
+    let saved_bytes = std::fs::read(&inline_stage_temp).expect("read staged inline save");
     assert_eq!(
         std::str::from_utf8(&saved_bytes).unwrap(),
-        "server {\r\n    listen 443;\r\n    # main\r\n}\r\n",
+        crlf_edited,
         "inline save preserves original CRLF line endings"
     );
+    assert_eq!(
+        std::fs::read_to_string(&prev_temp).expect("read untouched baseline"),
+        crlf_original,
+        "baseline local_temp_path stays untouched before upload succeeds"
+    );
 
-    // Simulate remote conflict -> blocks overwrite, offers diff/reload/force overwrite.
+    // Simulate remote conflict -> blocks overwrite, cleans up staging temp, offers diff/reload/force.
     remote.reply_op(FileOpResponse::Conflict {
         request: inline_up_req,
         remote_path: "/etc/nginx/nginx.conf".to_owned(),
@@ -405,38 +470,168 @@ async fn r3_external_edit_auto_upload_noop_skip_pause_manual_and_conflict_paths(
         },
     });
     pump_files(vcx, &view);
+    assert!(
+        !inline_stage_temp.exists(),
+        "staging temp file is cleaned up on Conflict"
+    );
     assert!(vcx.debug_bounds("files.edit.conflict").is_some());
     assert!(vcx.debug_bounds("files.inline.conflict_diff").is_some());
     assert!(vcx.debug_bounds("files.edit.reload_remote").is_some());
     assert!(vcx.debug_bounds("files.edit.force_upload").is_some());
 
-    // Force overwrite sends UploadFromTemp with force=true and clears dirty on reply.
+    // Force overwrite sends UploadFromTemp with force=true and promotes baseline on reply.
     click(vcx, "files.edit.force_upload");
-    let force_req = match remote.op_requests().last() {
-        Some(FileOpRequest::UploadFromTemp { request, force, .. }) => {
+    let (force_req, force_stage_temp) = match remote.op_requests().last() {
+        Some(FileOpRequest::UploadFromTemp {
+            request,
+            local_temp_path,
+            force,
+            ..
+        }) => {
             assert!(*force, "explicit overwrite sets force=true");
-            *request
+            (*request, local_temp_path.clone())
         }
         other => panic!("expected forced UploadFromTemp, got {other:?}"),
+    };
+    let saved_meta = RemoteFileMeta {
+        size: saved_bytes.len() as u64,
+        modified_unix: Some(1_700_000_300),
+        permissions: Some(0o640),
     };
     remote.reply_op(FileOpResponse::UploadedFromTemp {
         request: force_req,
         remote_path: "/etc/nginx/nginx.conf".to_owned(),
-        meta: RemoteFileMeta {
-            size: saved_bytes.len() as u64,
-            modified_unix: Some(1_700_000_300),
-            permissions: Some(0o640),
-        },
+        meta: saved_meta.clone(),
     });
     pump_files(vcx, &view);
+    assert!(
+        !force_stage_temp.exists(),
+        "staging temp file is removed after promoting into baseline"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&prev_temp).expect("read promoted baseline"),
+        crlf_edited,
+        "confirmed upload updates baseline local_temp_path"
+    );
     let after_save = vcx
         .update(|_w, app| view.read(app).files_inline_edit_summary_for_test(id, app))
         .expect("summary after save");
     assert!(!after_save.0, "save clears dirty state");
+
+    // Reload Remote on an inline conflict resets undo history so pressing Undo keeps the
+    // reloaded baseline intact and clean; then Conflict + Discard + SwitchToExternal must NOT
+    // promote rejected draft bytes as baseline.
+    let reloaded_crlf = crlf_edited.replace("listen 443;", "listen 8080;");
+    let reloaded_lf = lf_edited.replace("listen 443;", "listen 8080;");
+    let rejected_draft = lf_edited.replace("listen 443;", "listen 8443;");
+    vcx.update(|_w, app| {
+        editor.update(app, |area, cx| {
+            area.replace_all(&rejected_draft, cx);
+        });
+    });
+    vcx.run_until_parked();
+    click(vcx, "files.inline.save");
+    let (conflict2_req, conflict2_stage) = match remote.op_requests().last() {
+        Some(FileOpRequest::UploadFromTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected second UploadFromTemp, got {other:?}"),
+    };
+    let reloaded_meta = RemoteFileMeta {
+        size: reloaded_crlf.len() as u64,
+        modified_unix: Some(1_700_000_350),
+        permissions: Some(0o640),
+    };
+    remote.reply_op(FileOpResponse::Conflict {
+        request: conflict2_req,
+        remote_path: "/etc/nginx/nginx.conf".to_owned(),
+        expected: saved_meta,
+        actual: reloaded_meta.clone(),
+    });
+    pump_files(vcx, &view);
+    assert!(!conflict2_stage.exists());
+    click(vcx, "files.edit.reload_remote");
+    let inline_reload_req = match remote.op_requests().last() {
+        Some(FileOpRequest::DownloadToTemp { request, .. }) => *request,
+        other => panic!("expected inline reload DownloadToTemp, got {other:?}"),
+    };
+    std::fs::write(&prev_temp, reloaded_crlf.as_bytes()).expect("write reloaded inline baseline");
+    remote.reply_op(FileOpResponse::DownloadedToTemp {
+        request: inline_reload_req,
+        remote_path: "/etc/nginx/nginx.conf".to_owned(),
+        local_temp_path: prev_temp.clone(),
+        meta: reloaded_meta.clone(),
+    });
+    pump_files(vcx, &view);
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).text().to_owned()),
+        reloaded_lf
+    );
+    click(vcx, "files.inline.tab.edit");
+    click(vcx, "files.inline.undo");
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).text().to_owned()),
+        reloaded_lf,
+        "undo after ExternalReload must keep reloaded baseline intact"
+    );
+    let after_reload_undo = vcx
+        .update(|_w, app| view.read(app).files_inline_edit_summary_for_test(id, app))
+        .expect("summary after reload undo");
+    assert!(
+        !after_reload_undo.0,
+        "reloaded inline editor stays clean after noop undo"
+    );
+
+    // Now edit again, hit Conflict, and Discard + SwitchToExternal -> baseline stays reloaded_crlf.
+    vcx.update(|_w, app| {
+        editor.update(app, |area, cx| {
+            area.replace_all(&rejected_draft, cx);
+        });
+    });
+    vcx.run_until_parked();
+    click(vcx, "files.inline.save");
+    let (conflict3_req, conflict3_stage) = match remote.op_requests().last() {
+        Some(FileOpRequest::UploadFromTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected third UploadFromTemp, got {other:?}"),
+    };
+    remote.reply_op(FileOpResponse::Conflict {
+        request: conflict3_req,
+        remote_path: "/etc/nginx/nginx.conf".to_owned(),
+        expected: reloaded_meta,
+        actual: RemoteFileMeta {
+            size: 64,
+            modified_unix: Some(1_700_000_380),
+            permissions: Some(0o640),
+        },
+    });
+    pump_files(vcx, &view);
+    assert!(!conflict3_stage.exists());
+    click(vcx, "files.edit.switch_external");
+    assert!(vcx.debug_bounds("files.inline.unsaved_confirm").is_some());
+    click(vcx, "files.inline.unsaved_discard");
+    assert_eq!(
+        std::fs::read_to_string(&prev_temp).expect("baseline preserved after conflict discard"),
+        reloaded_crlf,
+        "discarding a conflicted inline draft before SwitchToExternal preserves confirmed baseline"
+    );
+    let ext_flags = vcx
+        .update(|_w, app| {
+            view.read(app)
+                .remote_edit_watch_flags_for_test(id, "/etc/nginx/nginx.conf")
+        })
+        .expect("external edit active after switch");
+    assert!(!ext_flags.0 && !ext_flags.3, "external edit starts clean");
     click(vcx, "files.edit.discard");
 
-    // Binary file & >1 MiB file are guarded against inline edit and offer safe fallback.
-    // Re-populate listing after the post-save directory refresh.
+    // Re-populate listing, open a clean InlineEdit on nginx.conf, then open blob.bin preview
+    // without closing InlineEdit first -> old clean InlineEdit & its temp file must be dismissed
+    // (no zombie resurrection on closing blob.bin).
     set_remote_dir(
         vcx,
         &view,
@@ -456,10 +651,44 @@ async fn r3_external_edit_auto_upload_noop_skip_pause_manual_and_conflict_paths(
     );
     vcx.update(|_w, app| {
         view.update(app, |v, cx| {
+            v.files_open_remote_preview(id, "nginx.conf", cx);
+        });
+    });
+    vcx.run_until_parked();
+    let (clean_req, clean_inline_temp) = match remote.op_requests().last() {
+        Some(FileOpRequest::DownloadToTemp {
+            request,
+            local_temp_path,
+            ..
+        }) => (*request, local_temp_path.clone()),
+        other => panic!("expected nginx preview DownloadToTemp, got {other:?}"),
+    };
+    std::fs::write(&clean_inline_temp, b"worker_processes 1;\n").expect("seed clean inline");
+    remote.reply_op(FileOpResponse::DownloadedToTemp {
+        request: clean_req,
+        remote_path: "/etc/nginx/nginx.conf".to_owned(),
+        local_temp_path: clean_inline_temp.clone(),
+        meta: RemoteFileMeta {
+            size: 20,
+            modified_unix: Some(1_700_000_400),
+            permissions: Some(0o640),
+        },
+    });
+    pump_files(vcx, &view);
+    click(vcx, "files.preview.inline_edit");
+    assert!(clean_inline_temp.exists());
+
+    // Now open blob.bin preview while nginx.conf InlineEdit is clean -> dismisses old InlineEdit.
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
             v.files_open_remote_preview(id, "blob.bin", cx);
         });
     });
     vcx.run_until_parked();
+    assert!(
+        !clean_inline_temp.exists(),
+        "opening a new preview dismisses clean InlineEdit and deletes its temp file"
+    );
     let (bin_req, bin_temp) = match remote.op_requests().last() {
         Some(FileOpRequest::DownloadToTemp {
             request,
@@ -482,6 +711,11 @@ async fn r3_external_edit_auto_upload_noop_skip_pause_manual_and_conflict_paths(
     pump_files(vcx, &view);
     assert!(vcx.debug_bounds("files.preview.fallback").is_some());
     assert!(vcx.debug_bounds("files.preview.inline_edit").is_none());
+    click(vcx, "files.edit.discard");
+    assert!(
+        !vcx.update(|_w, app| view.read(app).has_active_remote_edits_for_test()),
+        "closing blob.bin preview must not resurrect the dismissed clean InlineEdit"
+    );
 
     vcx.update(|_w, app| {
         view.update(app, |v, cx| {

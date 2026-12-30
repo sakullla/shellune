@@ -47,6 +47,12 @@ const FIND_MATCH_ALPHA: f32 = 0.26;
 /// Stronger warning fill opacity for the currently active in-editor find match.
 const FIND_ACTIVE_MATCH_ALPHA: f32 = 0.54;
 
+/// Minimum width of the right-aligned line-number gutter in logical pixels before zoom.
+const GUTTER_MIN_WIDTH: f32 = 28.0;
+
+/// Minimum positive text-wrapping width in pixels when subtracting the gutter from bounds.
+const MIN_TEXT_WIDTH: f32 = 1.0;
+
 type TabHandler = Box<dyn Fn(bool, &mut Window, &mut App) -> bool>;
 type PasteImageHandler = Box<dyn Fn(gpui::Image, &mut App)>;
 
@@ -108,6 +114,12 @@ pub struct TextArea {
     /// Whether the area omits its own outer frame/background so a parent card
     /// (such as the AI composer or Notes editor surface) can frame it cleanly.
     frameless: bool,
+    /// Whether to draw an integrated right-aligned logical line-number gutter on the
+    /// left inside the scrollable text surface, sharing exact font metrics, wrapping,
+    /// padding, and scroll offset with the text lines (R7).
+    line_numbers: bool,
+    /// Optional debug selector emitted for the integrated line-number gutter strip.
+    gutter_selector: Option<SharedString>,
     /// Whether pressing plain Enter automatically continues Markdown lists and checklists.
     smart_markdown_enter: bool,
     /// Where the right-click context menu is open, in window coordinates.
@@ -138,8 +150,12 @@ pub struct TextArea {
 struct AreaLayout {
     lines: Vec<DrawnLine>,
     line_height: Pixels,
-    /// The element's own bounds when it was painted, in window coordinates.
-    bounds: Bounds<Pixels>,
+    /// The text region's own bounds (excluding any left line-number gutter), in window coordinates.
+    text_bounds: Bounds<Pixels>,
+    /// Width of the right-aligned line-number text column (`0` when line numbers are disabled).
+    gutter_text_w: Pixels,
+    /// Horizontal offset from the element's left edge to `text_bounds.left()`.
+    text_origin_x: Pixels,
 }
 
 #[derive(Clone)]
@@ -197,12 +213,13 @@ impl AreaLayout {
 }
 
 impl TextArea {
-    /// An area holding `text`, with the caret at its end.
+    /// An area holding `text`, with the caret at its end and a clean undo baseline.
     pub fn new(text: impl Into<String>, max_height: Pixels, cx: &mut Context<Self>) -> Self {
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let mut model = LineModel::new(String::new());
         model.set_keeps_line_breaks(true);
         model.insert(&text.into());
+        model.clear_history();
         Self {
             id: SharedString::from(format!(
                 "text-area.{}",
@@ -217,6 +234,8 @@ impl TextArea {
             invalid: false,
             monospace: false,
             frameless: false,
+            line_numbers: false,
+            gutter_selector: None,
             smart_markdown_enter: false,
             menu: None,
             selecting: false,
@@ -290,6 +309,24 @@ impl TextArea {
             self.frameless = frameless;
             cx.notify();
         }
+    }
+
+    /// Enables or disables the integrated line-number gutter inside the scrollable area (R7).
+    pub fn set_line_numbers(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.line_numbers != enabled {
+            self.line_numbers = enabled;
+            cx.notify();
+        }
+    }
+
+    /// Sets an optional debug selector for the integrated line-number gutter strip.
+    pub fn set_gutter_selector(
+        &mut self,
+        selector: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.gutter_selector = Some(selector.into());
+        cx.notify();
     }
 
     /// Applies a lightweight Markdown formatting action to the current selection or caret (R6).
@@ -366,13 +403,27 @@ impl TextArea {
         self.reveal = true;
     }
 
-    /// Replaces everything, with the caret at the end.
+    /// Replaces everything, with the caret at the end (recorded as an undoable edit).
     pub fn replace_all(&mut self, text: &str, cx: &mut Context<Self>) {
         self.marked = None;
         self.edit(cx, |model| {
             model.select_all();
             model.insert(text);
         });
+    }
+
+    /// Replaces the entire buffer with `text`, clears undo/redo history, and moves the
+    /// caret to the start (used when loading or reloading a document baseline, R7).
+    pub fn reset_content(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.marked = None;
+        self.model.set_text("");
+        self.model.insert(text);
+        self.model.clear_history();
+        self.model.move_to(0);
+        self.invalid = false;
+        self.goal_x = None;
+        self.reveal = true;
+        cx.notify();
     }
 
     /// Inserts `text` at the current caret (replacing any active selection).
@@ -795,7 +846,7 @@ impl TextArea {
         let Some(layout) = layout.as_ref() else {
             return self.model.text().len();
         };
-        let local = position - layout.bounds.origin;
+        let local = position - layout.text_bounds.origin;
         self.text_offset(layout.offset(local))
     }
 
@@ -1490,11 +1541,35 @@ impl Render for TextArea {
             }))
             .child(AreaElement { area: cx.entity() });
 
+        let gutter_marker = (self.line_numbers)
+            .then(|| self.gutter_selector.clone())
+            .flatten()
+            .map(|selector| {
+                let line_count = self.model.text().bytes().filter(|&b| b == b'\n').count() + 1;
+                let gutter_w = self
+                    .layout
+                    .borrow()
+                    .as_ref()
+                    .map(|layout| layout.gutter_text_w)
+                    .filter(|w| *w > px(0.0))
+                    .unwrap_or_else(|| {
+                        gutter_layout(line_count, metrics.caption_size(), metrics).0
+                    });
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(inset_x)
+                    .w(gutter_w)
+                    .debug_selector(move || selector.to_string())
+            });
+
         div()
             .relative()
             .w_full()
             .min_w_0()
             .when(fills, |root| root.flex().flex_col().flex_1().min_h_0())
+            .children(gutter_marker)
             .child(box_view)
             .child(scrollbar::bar(scrollbar_id, self.scroll.clone()))
             .children(self.menu(window, cx))
@@ -1504,6 +1579,20 @@ impl Render for TextArea {
 // ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
+
+/// Width of the right-aligned line-number text column and total horizontal offset
+/// (including the gutter-to-text gap) before the editable text begins.
+fn gutter_layout(
+    line_count: usize,
+    font_size: Pixels,
+    metrics: theme::Metrics,
+) -> (Pixels, Pixels) {
+    let digits = line_count.max(1).ilog10() as usize + 1;
+    let text_w = px((digits.max(3) as f32) * (f32::from(font_size) * 0.65))
+        .max(metrics.scale(GUTTER_MIN_WIDTH));
+    let gap = metrics.space(spacing::TIGHT);
+    (text_w, text_w + gap)
+}
 
 struct AreaElement {
     area: Entity<TextArea>,
@@ -1579,13 +1668,13 @@ impl Element for AreaElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let (text, is_placeholder) = {
+        let (text, is_placeholder, line_numbers) = {
             let area = self.area.read(cx);
             let display = area.display_text();
             if display.is_empty() && !area.placeholder.is_empty() {
-                (area.placeholder.to_string(), true)
+                (area.placeholder.to_string(), true, area.line_numbers)
             } else {
-                (display, false)
+                (display, false, area.line_numbers)
             }
         };
         let mut style = Style::default();
@@ -1597,8 +1686,18 @@ impl Element for AreaElement {
                     AvailableSpace::Definite(width) => Some(width),
                     _ => None,
                 });
+                let text_width = width.map(|w| {
+                    if line_numbers {
+                        let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+                        let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+                        let (_, origin_x) = gutter_layout(line_count, font_size, theme::metrics());
+                        (w - origin_x).max(px(MIN_TEXT_WIDTH))
+                    } else {
+                        w
+                    }
+                });
                 let color = is_placeholder.then(|| theme::swatch(palette::TEXT_MUTED).into());
-                let (_, height) = shape(&text, width, color, window);
+                let (_, height) = shape(&text, text_width, color, window);
                 size(width.unwrap_or(px(0.0)), height)
             },
         );
@@ -1624,11 +1723,25 @@ impl Element for AreaElement {
         } else {
             (display.as_str(), None)
         };
-        let (lines, _) = shape(text, Some(bounds.size.width), color, window);
+        let (gutter_text_w, text_origin_x) = if area.line_numbers {
+            let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+            let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+            gutter_layout(line_count, font_size, theme::metrics())
+        } else {
+            (px(0.0), px(0.0))
+        };
+        let text_width = (bounds.size.width - text_origin_x).max(px(MIN_TEXT_WIDTH));
+        let text_bounds = Bounds::new(
+            point(bounds.left() + text_origin_x, bounds.top()),
+            size(text_width, bounds.size.height),
+        );
+        let (lines, _) = shape(text, Some(text_width), color, window);
         let layout = AreaLayout {
             lines,
             line_height: window.line_height(),
-            bounds,
+            text_bounds,
+            gutter_text_w,
+            text_origin_x,
         };
         // Keep the caret inside the box after it moved: the box scrolls by the least
         // that shows the caret's line.
@@ -1671,7 +1784,7 @@ impl Element for AreaElement {
         let Some(layout) = prepaint.take() else {
             return;
         };
-        let (focus, selection, caret, find_ranges, find_active) = {
+        let (focus, selection, caret, find_ranges, find_active, viewport) = {
             let area = self.area.read(cx);
             let selection = area.model.selection();
             let find_ranges: Vec<Range<usize>> = area
@@ -1690,6 +1803,7 @@ impl Element for AreaElement {
                 area.display_offset(area.model.caret()),
                 find_ranges,
                 area.find_active,
+                area.scroll.bounds(),
             )
         };
         window.handle_input(
@@ -1699,6 +1813,7 @@ impl Element for AreaElement {
         );
         let focused = focus.is_focused(window);
         let line_height = layout.line_height;
+        let text_bounds = layout.text_bounds;
         let paint_band = |range: Range<usize>, color: gpui::Rgba, window: &mut Window| {
             if range.is_empty() {
                 return;
@@ -1708,14 +1823,18 @@ impl Element for AreaElement {
             let mut y = start.y;
             while y <= end.y {
                 let from = if y == start.y { start.x } else { px(0.0) };
-                let to = if y == end.y { end.x } else { bounds.size.width };
+                let to = if y == end.y {
+                    end.x
+                } else {
+                    text_bounds.size.width
+                };
                 if to > from || y != end.y {
                     window.paint_quad(fill(
                         Bounds::from_corners(
-                            point(bounds.left() + from, bounds.top() + y),
+                            point(text_bounds.left() + from, text_bounds.top() + y),
                             point(
-                                bounds.left() + to.max(from + px(BREAK_MARK_WIDTH)),
-                                bounds.top() + y + line_height,
+                                text_bounds.left() + to.max(from + px(BREAK_MARK_WIDTH)),
+                                text_bounds.top() + y + line_height,
                             ),
                         ),
                         color,
@@ -1743,12 +1862,43 @@ impl Element for AreaElement {
         );
         // The selection, one band per drawn row it covers.
         paint_band(selection.clone(), tint, window);
-        for line in &layout.lines {
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let gutter_color: Hsla = theme::swatch(palette::TEXT_MUTED).into();
+        let cull = viewport.size.height > px(0.0);
+        for (idx, line) in layout.lines.iter().enumerate() {
+            let line_y = bounds.top() + line.top;
+            let line_h = line.shaped.size(line_height).height.max(line_height);
+            if cull
+                && (line_y + line_h < viewport.top() - line_height
+                    || line_y > viewport.bottom() + line_height)
+            {
+                continue;
+            }
+            if layout.gutter_text_w > px(0.0) {
+                let label = (idx + 1).to_string();
+                let run = TextRun {
+                    len: label.len(),
+                    font: style.font(),
+                    color: gutter_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped_num = window.text_system().shape_line(
+                    SharedString::from(label),
+                    font_size,
+                    &[run],
+                    None,
+                );
+                let num_x = bounds.left() + (layout.gutter_text_w - shaped_num.width).max(px(0.0));
+                let _ = shaped_num.paint(point(num_x, line_y), line_height, window, cx);
+            }
             let _ = line.shaped.paint(
-                point(bounds.left(), bounds.top() + line.top),
+                point(text_bounds.left(), line_y),
                 line_height,
                 TextAlign::Left,
-                Some(bounds),
+                Some(text_bounds),
                 window,
                 cx,
             );
@@ -1757,7 +1907,7 @@ impl Element for AreaElement {
             let at = layout.position(caret);
             window.paint_quad(fill(
                 Bounds::new(
-                    point(bounds.left() + at.x, bounds.top() + at.y),
+                    point(text_bounds.left() + at.x, text_bounds.top() + at.y),
                     size(px(CARET_WIDTH), line_height),
                 ),
                 theme::swatch(palette::ACCENT),
@@ -1881,7 +2031,7 @@ impl EntityInputHandler for TextArea {
         };
         let text = self.model.text();
         let at = layout.position(self.display_offset(offset_from_utf16(text, range_utf16.start)));
-        let origin = element_bounds.origin + at;
+        let origin = element_bounds.origin + point(layout.text_origin_x, px(0.0)) + at;
         Some(Bounds::new(
             origin,
             size(px(CARET_WIDTH), layout.line_height),

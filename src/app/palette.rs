@@ -614,6 +614,28 @@ fn rank_with_frecency_at(
     }
 }
 
+/// Re-groups `entries` contiguously by [`Group`] in order of each group's first
+/// appearance, preserving the relative order of entries within each group so
+/// dynamically injected items (such as `QuickConnectDirect`) never split an
+/// existing section into duplicate headings.
+pub fn compact_groups(entries: &mut Vec<Entry>) {
+    let mut group_order: Vec<Group> = Vec::new();
+    for entry in entries.iter() {
+        if !group_order.contains(&entry.group) {
+            group_order.push(entry.group);
+        }
+    }
+    let mut compacted = Vec::with_capacity(entries.len());
+    for group in group_order {
+        for entry in entries.iter() {
+            if entry.group == group {
+                compacted.push(entry.clone());
+            }
+        }
+    }
+    *entries = compacted;
+}
+
 /// Share the available rows across non-empty groups. Small groups give their
 /// surplus back to larger ones, including in a single-scope search.
 fn balanced_unfiltered(sorted: &[&Entry]) -> Vec<Entry> {
@@ -893,6 +915,19 @@ mod tests {
         let best = rank(&entries, "prod").into_iter().next();
         if best.as_ref().map(|entry| entry.title.as_str()) != Some("prod-web") {
             failures.push(format!("a title is not ahead of an address: {best:?}"));
+        }
+        // compact_groups keeps QuickConnectDirect contiguous with existing Group::Hosts entries
+        // so two separate "Hosts" headings can never appear when another group sits in between.
+        let mut mixed = vec![
+            entry("Session 1", "ops@10.0.0.5", Group::Sessions),
+            entry("Quick connect", "ops@10.0.0.5", Group::Hosts),
+            entry("Split right", "Split active pane", Group::Actions),
+            entry("staging", "ops@10.0.0.50", Group::Hosts),
+        ];
+        compact_groups(&mut mixed);
+        let groups: Vec<Group> = mixed.iter().map(|e| e.group).collect();
+        if groups != vec![Group::Sessions, Group::Hosts, Group::Hosts, Group::Actions] {
+            failures.push(format!("compact_groups did not coalesce Hosts: {groups:?}"));
         }
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }

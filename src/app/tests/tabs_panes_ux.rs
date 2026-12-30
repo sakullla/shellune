@@ -74,6 +74,24 @@ async fn palette_never_runs_or_moves_a_result_while_choosing_an_ime_candidate(
             .is_some_and(|title| title.contains("deploy@10.9.9.9:2222")),
         "unknown quick-connect target stays at index 0"
     );
+    // QuickConnectDirect never splits Group::Hosts into non-contiguous sections.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.set_palette_search("web@10.0.0.9".to_owned(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let result_groups = cx.update(|_, app| view.read(app).palette_result_groups());
+    let mut seen_groups = Vec::new();
+    for group in result_groups {
+        if seen_groups.last() != Some(&group) {
+            assert!(
+                !seen_groups.contains(&group),
+                "palette group {group:?} was split into duplicate headings: {seen_groups:?}"
+            );
+            seen_groups.push(group);
+        }
+    }
 
     // Settings category search lands directly on the consolidated 8 categories (R3, R8).
     cx.update(|window, app| {
@@ -144,6 +162,14 @@ async fn row_commands_appear_with_the_keyboard_and_answer_their_keys(cx: &mut Te
         )
         .expect("persist templates");
     }
+    let first = live_remote(cx, &view);
+    let second = live_remote_second(cx, &view, first);
+    let tabs = |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).open_tabs());
+    assert_eq!(tabs(cx), vec![first, second]);
+
+    // R8: Executing ApplyLayoutTemplate from the command palette while live tabs/sessions
+    // exist opens the template in an additional window instead of wiping/orphaning current tabs.
+    let windows_before = cx.update(|_, app| app.windows().len());
     go(cx, crate::app::actions::OpenPalette);
     cx.update(|window, app| {
         view.update(app, |v, cx| {
@@ -157,12 +183,17 @@ async fn row_commands_appear_with_the_keyboard_and_answer_their_keys(cx: &mut Te
         Some("Prod Ops Layout"),
         "saved layout template indexed directly in command palette"
     );
-    press_key(cx, "escape");
-
-    let first = live_remote(cx, &view);
-    let second = live_remote_second(cx, &view, first);
-    let tabs = |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).open_tabs());
-    assert_eq!(tabs(cx), vec![first, second]);
+    press_key(cx, "enter");
+    assert_eq!(
+        tabs(cx),
+        vec![first, second],
+        "ApplyLayoutTemplate must not wipe or orphan live tabs in the current window"
+    );
+    assert_eq!(
+        cx.update(|_, app| app.windows().len()),
+        windows_before + 1,
+        "ApplyLayoutTemplate opens in a new window when tabs/sessions already exist"
+    );
 
     // The keyboard's row alone shows its commands, in the place kept for them.
     go(cx, crate::app::keymap::OpenTabsOverview);
