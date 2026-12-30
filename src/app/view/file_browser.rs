@@ -1,4 +1,5 @@
 //! File workspace with a shared command row and independent browser columns.
+pub(super) mod inline_edit;
 mod list;
 mod question;
 pub(super) mod toolbar;
@@ -364,9 +365,10 @@ impl ShelluneView {
     }
 
     /// What the follow switch's tooltip says: its state, then why the column is not
-    /// showing the shell's directory when it is not (R15).
+    /// showing the shell's directory when it is not (R15, R8).
     fn files_follow_tooltip(&self, id: SessionId) -> String {
         let strings = self.strings();
+        let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
         let state = if self.files.follows(id) {
             strings.files_follow_on
         } else {
@@ -381,8 +383,8 @@ impl ShelluneView {
             Some(FollowNote::Following { .. }) | None => None,
         };
         match reason {
-            Some(reason) => format!("{state} \u{b7} {reason}"),
-            None => state.to_owned(),
+            Some(reason) => format!("{} \u{b7} {state} \u{b7} {reason}", minimal.sftp_follow_cwd),
+            None => format!("{} \u{b7} {state}", minimal.sftp_follow_cwd),
         }
     }
 
@@ -789,7 +791,8 @@ impl ShelluneView {
         }
         let drop_overlay = (source == FileSource::Remote).then(|| {
             let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-            let title = copy::fill(sftp_ux.drop_overlay_title, &[("dir", &drop_target_dir)]);
+            let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+            let title = copy::fill(minimal.sftp_drop_upload_hint, &[("dir", &drop_target_dir)]);
             div()
                 .hidden()
                 .group_drag_over::<gpui::ExternalPaths>("files.remote.dropzone", |style| {
@@ -799,20 +802,15 @@ impl ShelluneView {
                 .inset_0()
                 .items_center()
                 .justify_center()
-                .bg(theme::faded(theme::swatch(palette::ACCENT_TINT), 0.88))
+                .bg(theme::faded(theme::swatch(palette::ACCENT_TINT), 0.9))
                 .debug_selector(|| "files.remote.drop_overlay".to_owned())
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
+                    components::soft_surface(metrics)
                         .items_center()
                         .gap(metrics.space(spacing::HAIRLINE))
                         .px(metrics.space(spacing::LOOSE))
                         .py(metrics.space(spacing::BASE))
-                        .rounded(metrics.radius_large())
                         .bg(theme::swatch(palette::SURFACE))
-                        .border_2()
-                        .border_color(theme::swatch(palette::ACCENT))
                         .child(icons::icon(
                             Icon::Upload,
                             metrics.icon_size(),

@@ -1063,7 +1063,7 @@ impl ShelluneView {
                 .text_color(muted)
                 .min_w_0()
         };
-        let mut footer = components::modal_footer(metrics);
+        let mut footer_buttons: Vec<gpui::Stateful<Div>> = Vec::new();
         let actions = browser.actions();
         let button = |action: Action| {
             let (id, label, active) = match action {
@@ -1210,9 +1210,11 @@ impl ShelluneView {
                                     } else {
                                         entry.target.clone()
                                     };
-                                    let card = components::entry_card(state, metrics)
+                                    let card = components::list_row_frame(state, metrics)
                                         .w_full()
                                         .h(card_height)
+                                        .px(metrics.space(spacing::SNUG))
+                                        .gap(metrics.space(spacing::SNUG))
                                         .id(SharedString::from(selector.clone()))
                                         .debug_selector(move || selector.clone())
                                         .cursor_pointer()
@@ -1283,8 +1285,6 @@ impl ShelluneView {
                         .into_any_element()
                 };
 
-                footer = footer.child(caption().whitespace_nowrap().mr_auto().child(strings.local));
-
                 div()
                     .flex()
                     .flex_col()
@@ -1294,6 +1294,7 @@ impl ShelluneView {
                         metrics.scale(RECORDS_MAX_WIDTH)
                             + metrics.space(components::PAGE_MARGIN) * 2.0,
                     )
+                    .mx_auto()
                     .min_w_0()
                     .min_h_0()
                     .px(metrics.space(components::PAGE_MARGIN))
@@ -1305,7 +1306,7 @@ impl ShelluneView {
             }
             Page::Options => {
                 let path = browser.logs.directory(self.store.root());
-                footer = footer.child(button(Action::Back));
+                footer_buttons.push(button(Action::Back));
                 div()
                     .id("logs.browser.body")
                     .debug_selector(|| "logs.browser.body".to_owned())
@@ -1321,12 +1322,12 @@ impl ShelluneView {
                     .pb(metrics.space(spacing::SNUG))
                     .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
                     .child(
-                        components::card_section(
+                        components::open_section(
                             "logs.options.card",
                             strings.options,
                             Some(strings.privacy),
                             [
-                                components::card_row(
+                                components::open_row(
                                     ux.settings_session_logs_format,
                                     None,
                                     components::segmented(metrics)
@@ -1335,7 +1336,7 @@ impl ShelluneView {
                                     metrics,
                                 )
                                 .into_any_element(),
-                                components::card_row(
+                                components::open_row(
                                     ux.settings_session_logs_folder,
                                     Some(path.display().to_string().into()),
                                     button(Action::ChooseFolder),
@@ -1345,12 +1346,13 @@ impl ShelluneView {
                             ],
                             metrics,
                         )
-                        .max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH)),
+                        .max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH))
+                        .mx_auto(),
                     )
                     .into_any_element()
             }
             Page::Preview(preview) => {
-                let mut container = components::card(metrics)
+                let mut container = components::soft_surface(metrics)
                     .debug_selector(|| "logs.preview.card".to_owned())
                     .flex_1()
                     .w_full()
@@ -1427,9 +1429,8 @@ impl ShelluneView {
                                 .child(label),
                         );
                     }
-                    footer = footer
-                        .child(button(Action::Back))
-                        .child(button(Action::EndFind));
+                    footer_buttons.push(button(Action::Back));
+                    footer_buttons.push(button(Action::EndFind));
                 } else {
                     let location = preview.entry.path.display().to_string();
                     // What was recorded and where, with the one thing to do in it beside.
@@ -1477,7 +1478,7 @@ impl ShelluneView {
                         .child(caption().flex_none().w_full().truncate().child(location));
                     for action in [Action::Back, Action::Forget, Action::Reveal, Action::Open] {
                         if actions.contains(&action) {
-                            footer = footer.child(button(action));
+                            footer_buttons.push(button(action));
                         }
                     }
                 }
@@ -1664,6 +1665,12 @@ impl ShelluneView {
             }
         };
 
+        let footer = (!footer_buttons.is_empty()).then(|| {
+            components::modal_footer(metrics)
+                .children(footer_buttons)
+                .flex_none()
+                .w_full()
+        });
         let surface = div()
             .flex()
             .flex_col()
@@ -1685,7 +1692,7 @@ impl ShelluneView {
                     .children(self.log_notices(browser.opened_after_toast)),
             )
             .child(main_content)
-            .child(footer.flex_none().w_full());
+            .children(footer);
         super::workspace_page(surface, Some("logs.workspace.sheet"))
     }
 }

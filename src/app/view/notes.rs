@@ -6463,9 +6463,7 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::HALF))
             .p(metrics.scale(spacing::HALF))
             .rounded(px(radius::MEDIUM))
-            .bg(theme::swatch(palette::SEGMENT_TRACK))
-            .border_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7));
+            .bg(theme::swatch(palette::SEGMENT_TRACK));
         let mut add = |segments: Div, label, selector, filter| {
             segments.child(
                 self.notes_segment(label, selector, filter, cx)
@@ -6705,9 +6703,7 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::HAIRLINE))
             .p(metrics.scale(spacing::HAIRLINE))
             .rounded(px(radius::MEDIUM))
-            .bg(theme::swatch(palette::SEGMENT_TRACK))
-            .border_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7));
+            .bg(theme::swatch(palette::SEGMENT_TRACK));
         if self.active.is_some() {
             segments = segments.child(self.notes_segment(
                 strings.scope_session,
@@ -6743,8 +6739,6 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .pb(metrics.scale(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
             .debug_selector(|| "notes.filters".to_owned())
             .child(segments);
 
@@ -7973,7 +7967,11 @@ impl ShelluneView {
             .when(fit == NotesFit::SidePanel, |pane| {
                 pane.px(metrics.space(spacing::HAIRLINE))
             })
-            .child(content.max_w(metrics.scale(NOTES_DOC_MAX_WIDTH)))
+            .child(
+                content
+                    .max_w(metrics.scale(NOTES_DOC_MAX_WIDTH))
+                    .when(workspace, |col| col.mx_auto()),
+            )
             .overflow_y_scroll()
             .track_scroll(&self.notes_panel.detail_scroll);
 
@@ -9086,7 +9084,11 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .min_h_0()
-                .child(editor_col.max_w(metrics.scale(NOTES_DOC_MAX_WIDTH * columns)))
+                .child(
+                    editor_col
+                        .max_w(metrics.scale(NOTES_DOC_MAX_WIDTH * columns))
+                        .mx_auto(),
+                )
         } else {
             editor_col
         }

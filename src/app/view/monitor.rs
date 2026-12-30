@@ -2458,7 +2458,7 @@ impl ShelluneView {
     /// Says that what is shown stands still, with the way on beside it (R7).
     fn monitor_paused_note(&self, metrics: Metrics, cx: &mut Context<Self>) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
-        let note = components::card(metrics)
+        let note = components::soft_surface(metrics)
             .flex_row()
             .items_center()
             .gap(metrics.space(spacing::TIGHT))
@@ -2852,9 +2852,7 @@ impl ShelluneView {
             .flex_none()
             .p(metrics.scale(spacing::HAIRLINE))
             .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::CANVAS))
+            .bg(theme::swatch(palette::SURFACE_SUNKEN))
             .debug_selector(move || selector.to_owned());
         for (label, item_selector, selected, on_pick) in items {
             let tooltip_text = label.clone();

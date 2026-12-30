@@ -26,8 +26,6 @@ use crate::app::workbench::{
 /// The narrowest shared column that names the tools taking turns in it, before zoom. The
 /// active tool's own row stands beside them; a narrower column shows their icons.
 const DOCK_NAMES_MIN_WIDTH: f32 = 620.0;
-/// Subtle border opacity separating the left workbench sidebar from the workspace canvas.
-const SIDEBAR_BORDER_ALPHA: f32 = 0.55;
 /// Width of the draggable divider between right-dock panels, before scaling.
 const DOCK_DIVIDER_BAND: f32 = RightDockState::DIVIDER_WIDTH;
 /// Crisp 1px divider line inside the right-dock split handle.
@@ -563,11 +561,6 @@ impl ShelluneView {
             .h_full()
             .min_h_0()
             .bg(theme::swatch(palette::CHROME))
-            .border_r_1()
-            .border_color(theme::faded(
-                theme::swatch(palette::BORDER),
-                SIDEBAR_BORDER_ALPHA,
-            ))
             .child(self.sidebar_page_row(cx))
             .child(
                 div()
@@ -2516,8 +2509,6 @@ fn quick_tree_row_element(
                 } else {
                     theme::swatch(palette::SURFACE_HOVER)
                 })
-                .border_1()
-                .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.35))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::swatch(palette::ACCENT_TINT)))
                 .on_click(move |event: &gpui::ClickEvent, window, cx| {

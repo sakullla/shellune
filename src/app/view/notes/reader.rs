@@ -56,6 +56,22 @@ impl ShelluneView {
                     .debug_selector(|| "notes.detail.scope".to_owned()),
             )
         };
+        let inner = div()
+            .flex()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .when(workspace, |row| {
+                row.max_w(metrics.scale(NOTES_DOC_MAX_WIDTH))
+                    .mx_auto()
+                    .gap(metrics.space(spacing::SNUG))
+            })
+            .when(!workspace, |row| row.gap(metrics.space(spacing::HALF)))
+            .child(leading)
+            .child(self.notes_reader_tools(note, workspace, false, cx))
+            .when(show_dock, |row| {
+                row.child(self.notes_fullscreen_dock_button(cx))
+            });
         div()
             .flex()
             .flex_none()
@@ -63,21 +79,13 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .when(workspace, |row| {
-                row.gap(metrics.space(spacing::SNUG))
-                    .px(metrics.space(components::PAGE_MARGIN))
+                row.px(metrics.space(components::PAGE_MARGIN))
                     .pt(metrics.space(components::PAGE_MARGIN))
                     .pb(components::page_title_gap(metrics))
             })
-            .when(!workspace, |row| {
-                row.gap(metrics.space(spacing::HALF))
-                    .pb(metrics.space(spacing::TIGHT))
-            })
+            .when(!workspace, |row| row.pb(metrics.space(spacing::TIGHT)))
             .debug_selector(|| "notes.detail.header".to_owned())
-            .child(leading)
-            .child(self.notes_reader_tools(note, workspace, false, cx))
-            .when(show_dock, |row| {
-                row.child(self.notes_fullscreen_dock_button(cx))
-            })
+            .child(inner)
     }
 
     /// The way back from a note open in the side panel: to the list, or out of focus

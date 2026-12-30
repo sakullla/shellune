@@ -157,10 +157,6 @@ pub(super) fn platform_header_room(platform: Platform, metrics: theme::Metrics) 
     buttons + (lights - brand).max(px(0.0))
 }
 
-/// Subtle right hairline opacity separating the left global activity rail from the
-/// workspace secondary Chrome sidebar or the page.
-const RAIL_BORDER_ALPHA: f32 = 0.55;
-
 /// The logical room one notice of the top row takes as an icon: a newer release, a
 /// failed or conflicting sync, a run this window drives (R2, R9).
 const NOTICE_ICON_ROOM: f32 = 30.0;
@@ -333,7 +329,7 @@ impl ShelluneView {
                         .right_0()
                         .bottom_0()
                         .h(px(components::HAIRLINE_WIDTH))
-                        .bg(theme::swatch(palette::BORDER)),
+                        .bg(theme::swatch(palette::BORDER_SUBTLE)),
                 )
             })
             .child(self.top_bar(window, cx))
@@ -730,11 +726,6 @@ impl ShelluneView {
                 spacing::TIGHT
             }))
             .bg(theme::swatch(palette::CHROME))
-            .border_r_1()
-            .border_color(theme::faded(
-                theme::swatch(palette::BORDER),
-                RAIL_BORDER_ALPHA,
-            ))
             .debug_selector(|| "nav.rail".to_owned())
             .child(top_group)
             .child(bottom_group)
@@ -1512,8 +1503,6 @@ impl ShelluneView {
                 .mr(metrics.space(spacing::HAIRLINE))
                 .rounded_full()
                 .bg(theme::swatch(tone.tint()))
-                .border_1()
-                .border_color(theme::faded(tone.text(), 0.3))
                 .text_size(metrics.caption_size())
                 .text_color(tone.text())
                 .cursor_pointer()

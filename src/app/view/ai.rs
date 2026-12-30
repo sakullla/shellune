@@ -10292,7 +10292,7 @@ impl ShelluneView {
             .border_color(if prompt_focused {
                 theme::swatch(palette::FOCUS_RING)
             } else {
-                theme::swatch(palette::BORDER_STRONG)
+                theme::swatch(palette::BORDER_SUBTLE)
             })
             .bg(theme::swatch(palette::CARD))
             .when(prompt_focused, |card| {

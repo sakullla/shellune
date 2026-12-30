@@ -41,8 +41,6 @@ impl ShelluneView {
         let width =
             px(components::PALETTE_WIDTH).min(viewport.width - metrics.space(spacing::LOOSE) * 2.0);
         let (mode, query) = palette::parse_query(&self.palette_query);
-        let search_state =
-            components::field_state(field.read(cx).focus_handle().is_focused(window), false);
         let panel = components::popover_surface()
             .id("palette")
             .debug_selector(|| "palette".to_owned())
@@ -61,20 +59,27 @@ impl ShelluneView {
             }))
             .child(
                 div()
+                    .flex()
                     .flex_none()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
                     .w_full()
                     .min_w_0()
-                    .p(metrics.space(spacing::SNUG))
+                    .px(metrics.space(spacing::BASE))
+                    .py(metrics.space(spacing::SNUG))
+                    .border_b_1()
+                    .border_color(theme::swatch(colors::BORDER_SUBTLE))
                     .debug_selector(|| "palette.field".to_owned())
-                    .child(components::search_field(
-                        field.into_any_element(),
-                        None,
-                        None,
-                        search_state,
-                        metrics,
-                    )),
+                    .child(
+                        icons::icon(
+                            Icon::Search,
+                            metrics.icon_size(),
+                            theme::swatch(colors::TEXT_MUTED),
+                        )
+                        .flex_none(),
+                    )
+                    .child(div().flex_1().min_w_0().child(field)),
             )
-            .child(self.palette_scopes(mode, cx))
             .child(self.palette_list(mode, !query.trim().is_empty(), cx))
             .child(crate::app::scrollbar::bar(
                 "palette.scrollbar",
@@ -104,52 +109,6 @@ impl ShelluneView {
                     .child(theme::enter(panel, "palette.enter", theme::Enter::Settle)),
             ),
         )
-    }
-
-    fn palette_scopes(&self, mode: QueryMode, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let wb = workbench_ux_for(self.workspace.locale());
-        let scopes = [
-            (QueryMode::All, "palette.all", "", wb.palette_mode_all),
-            (
-                QueryMode::Connections,
-                "palette.connections",
-                "@",
-                wb.palette_mode_connections,
-            ),
-            (
-                QueryMode::Commands,
-                "palette.commands",
-                ">",
-                wb.palette_mode_commands,
-            ),
-            (
-                QueryMode::Library,
-                "palette.library",
-                "#",
-                wb.palette_mode_library,
-            ),
-        ];
-        let mut bar = components::segmented_lines(metrics);
-        for (scope, id, prefix, label) in scopes {
-            let label = format!("{prefix} {label}");
-            bar = bar.child(
-                components::page_tab(label.trim_start().to_owned(), scope == mode, metrics)
-                    .flex_grow()
-                    .id(id)
-                    .debug_selector(move || id.to_owned())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let query = scope.apply(&this.palette_query);
-                        this.set_palette_search(query, window, cx);
-                    })),
-            );
-        }
-        div()
-            .flex_none()
-            .w_full()
-            .px(metrics.space(spacing::SNUG))
-            .pb(metrics.space(spacing::TIGHT))
-            .child(bar)
     }
 
     fn palette_list(
@@ -197,7 +156,6 @@ impl ShelluneView {
         if results.is_empty() {
             return list.child(self.palette_empty(mode, cx));
         }
-        let show_groups = searching && results.iter().any(|entry| entry.group != results[0].group);
         for row in drawn {
             list = match row {
                 Row::Heading(group) => list.child(
@@ -211,7 +169,7 @@ impl ShelluneView {
                     .px(metrics.space(spacing::TIGHT)),
                 ),
                 Row::Item(index) => list.child(
-                    self.palette_row(&results[index], index, searching, show_groups, cx)
+                    self.palette_row(&results[index], index, searching, false, cx)
                         .h(row_height),
                 ),
             };

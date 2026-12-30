@@ -66,8 +66,6 @@ impl ResourceData<'_> {
             .size_full()
             .justify_center()
             .gap(self.metrics.space(spacing::NARROW))
-            .border_y_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(|| "monitor.trend.missing".to_owned())
             .children(bar)
             .child(monitor_detail_line(words.to_owned(), self.metrics))
@@ -179,7 +177,7 @@ impl ShelluneView {
             return content.child(board.when(waiting, |board| {
                 if paused {
                     return board.child(
-                        components::card(metrics)
+                        components::soft_surface(metrics)
                             .child(monitor_empty_row(ux.paused_empty, metrics))
                             .debug_selector(|| "monitor.paused.empty".to_owned()),
                     );
@@ -1401,7 +1399,7 @@ impl ShelluneView {
 
 /// One card of the page, or a closer one in the panel.
 fn resource_card(fullscreen: bool, metrics: Metrics) -> Div {
-    components::card(metrics)
+    components::soft_surface(metrics)
         .gap(card_gap(metrics))
         .p(card_padding(fullscreen, metrics))
 }

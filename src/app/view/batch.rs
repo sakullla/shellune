@@ -1685,7 +1685,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
         let ux = copy::ux();
-        let mut section = components::card(metrics)
+        let mut section = components::soft_surface(metrics)
             .flex_none()
             .gap(metrics.space(spacing::HAIRLINE))
             .py(metrics.space(spacing::SNUG))
@@ -2117,7 +2117,7 @@ impl ShelluneView {
                 format!("{}  ·  {policy}", ux.batch_failure),
                 metrics,
             ));
-        components::card(metrics)
+        components::soft_surface(metrics)
             .debug_selector(|| "batch.library.preview".into())
             .child(
                 div()
@@ -2157,7 +2157,6 @@ impl ShelluneView {
                     )
                     .child(row),
             )
-            .child(components::card_divider())
             .child(if fill {
                 self.batch_filling(details)
                     .child(crate::app::scrollbar::bar(
@@ -2574,7 +2573,7 @@ impl ShelluneView {
             )),
         ];
         let actions = vec![back.into_any_element(), retry.into_any_element()];
-        let card = components::card(metrics)
+        let card = components::soft_surface(metrics)
             .flex_none()
             .py(metrics.space(spacing::SNUG))
             .gap(metrics.space(spacing::HAIRLINE));
@@ -2838,7 +2837,7 @@ impl ShelluneView {
         let ux = copy::ux();
         let metrics = self.metrics();
         let Some(host) = self.batch.stored_host() else {
-            return components::card(metrics).child(
+            return components::soft_surface(metrics).child(
                 components::form_hint(ux.batch_history_no_host, metrics)
                     .debug_selector(|| "batch.history.output.no_host".to_owned()),
             );
@@ -2929,10 +2928,9 @@ impl ShelluneView {
         let settings = self.batch_limits_section(cx);
         editor = editor
             .child(
-                components::card(metrics)
+                components::soft_surface(metrics)
                     .when(!self.batch.is_retry(), |card| {
                         card.child(self.maintenance_controls(cx))
-                            .child(components::card_divider())
                     })
                     .child(self.batch_steps_section(cx)),
             )
@@ -3322,7 +3320,7 @@ impl ShelluneView {
         }
         let concurrency = self.batch.concurrency().cloned();
         let name = self.batch.name().cloned();
-        components::card(metrics)
+        components::soft_surface(metrics)
             .debug_selector(|| "batch.limits".to_owned())
             .child(
                 div()
@@ -3571,7 +3569,7 @@ impl ShelluneView {
                 .text_color(tone.text())
                 .child(explanation)
         });
-        let card = components::card(metrics)
+        let card = components::soft_surface(metrics)
             .flex_none()
             .py(metrics.space(spacing::SNUG))
             .gap(metrics.space(spacing::TIGHT));

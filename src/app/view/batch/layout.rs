@@ -313,7 +313,7 @@ impl ShelluneView {
                     .overflow_y_scroll()
             })
             .children(timeline);
-        components::card(metrics)
+        components::soft_surface(metrics)
             .debug_selector(move || format!("{prefix}.output.card"))
             .gap(metrics.space(spacing::TIGHT))
             .child(

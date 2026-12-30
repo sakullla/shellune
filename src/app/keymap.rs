@@ -56,7 +56,10 @@ gpui::actions!(
         FocusTabStrip,
         ToggleBroadcast,
         OpenCommandHistory,
-        HostsPageNew
+        HostsPageNew,
+        UiZoomIn,
+        UiZoomOut,
+        UiZoomReset
     ]
 );
 use crate::app::copy::Locale;
@@ -394,6 +397,27 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_en: "Interface text size",
         name_zh: "界面文字大小",
         defaults: &[DefaultKey::Modifier("shift-=")],
+    },
+    ActionSpec {
+        id: "ui.zoom_in",
+        context: Context::OutsideTerminal,
+        name_en: "Zoom in interface",
+        name_zh: "放大界面",
+        defaults: &[DefaultKey::Modifier("=")],
+    },
+    ActionSpec {
+        id: "ui.zoom_out",
+        context: Context::OutsideTerminal,
+        name_en: "Zoom out interface",
+        name_zh: "缩小界面",
+        defaults: &[DefaultKey::Modifier("-")],
+    },
+    ActionSpec {
+        id: "ui.zoom_reset",
+        context: Context::OutsideTerminal,
+        name_en: "Reset interface zoom",
+        name_zh: "重置界面缩放",
+        defaults: &[DefaultKey::Modifier("0")],
     },
     ActionSpec {
         id: "shell.new",
@@ -1557,6 +1581,9 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "nav.next" => KeyBinding::new(keystroke, NextDestination, context),
         "nav.previous" => KeyBinding::new(keystroke, PreviousDestination, context),
         "text.size" => KeyBinding::new(keystroke, CycleTextSize, context),
+        "ui.zoom_in" => KeyBinding::new(keystroke, UiZoomIn, context),
+        "ui.zoom_out" => KeyBinding::new(keystroke, UiZoomOut, context),
+        "ui.zoom_reset" => KeyBinding::new(keystroke, UiZoomReset, context),
         "shell.new" => KeyBinding::new(keystroke, NewLocalShell, context),
         "window.new" => KeyBinding::new(keystroke, NewWindow, context),
         "language.toggle" => KeyBinding::new(keystroke, ToggleLanguage, context),

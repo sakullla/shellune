@@ -72,7 +72,7 @@ use crate::app::hub::{
 use crate::app::icons::{self, Icon};
 use crate::app::keymap::{
     self, AiAskSelection, AiTogglePanel, Keymap, McpApprovalFocus, McpApprovalFocusPrev, NotesNew,
-    NotesTogglePanel, Problem, ToggleFocusMode,
+    NotesTogglePanel, Problem, ToggleFocusMode, UiZoomIn, UiZoomOut, UiZoomReset,
 };
 use crate::app::mcp::McpController;
 use crate::app::nav::{Destination, Platform};
@@ -560,10 +560,11 @@ static NEXT_REMOTE_EDIT_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteEditMode {
     Preview,
+    InlineEdit,
     External,
 }
 
-/// What a pending `DownloadToTemp` request is being used for (R3, R4).
+/// What a pending `DownloadToTemp` request is being used for (R3, R4, R7).
 #[derive(Clone, Debug)]
 enum PendingRemoteEditKind {
     Preview {
@@ -572,6 +573,9 @@ enum PendingRemoteEditKind {
     },
     ExternalInitial,
     ExternalReload {
+        remote_path: String,
+    },
+    InlineConflictDiff {
         remote_path: String,
     },
     ExternalOpenReadOnly {
@@ -591,7 +595,7 @@ struct PendingRemoteEdit {
     kind: PendingRemoteEditKind,
 }
 
-/// Rendered body of an SFTP multi-format read-only preview (R4).
+/// Rendered body of an SFTP multi-format read-only preview (R4, R7).
 #[derive(Clone, Debug)]
 enum PreviewBody {
     Loading {
@@ -606,14 +610,20 @@ enum PreviewBody {
     },
     Markdown {
         source: String,
+        line_ending: files::preview::LineEnding,
         truncated: bool,
     },
     NumberedLines {
         format: files::preview::PreviewFormat,
-        lines: Vec<String>,
+        language: Option<&'static str>,
+        line_ending: files::preview::LineEnding,
+        lines: Vec<files::preview::HighlightedLine>,
         truncated: bool,
     },
-    Csv(files::preview::CsvTableData),
+    Csv {
+        table: files::preview::CsvTableData,
+        line_ending: files::preview::LineEnding,
+    },
     Fallback {
         kind: files::preview::PreviewFallbackKind,
         detail: Option<String>,
@@ -622,7 +632,7 @@ enum PreviewBody {
     },
 }
 
-/// Active remote file preview or controlled external-edit watch session (R3, R4, R9).
+/// Active remote file preview, built-in inline editor, or controlled external-edit watch session (R3, R4, R7, R9).
 #[derive(Clone, Debug)]
 struct RemoteEditSession {
     session: SessionId,
@@ -635,6 +645,7 @@ struct RemoteEditSession {
     preview_format: files::preview::PreviewFormat,
     preview_generation: u64,
     preview_body: Option<PreviewBody>,
+    inline_edit: Option<file_browser::inline_edit::InlineEditState>,
     sync_mode: files::external_edit::ExternalEditSyncMode,
     baseline_sha256: [u8; 32],
     local_sha256: [u8; 32],
@@ -1809,6 +1820,10 @@ pub struct ShelluneView {
     palette_query: String,
     /// Cached base palette entries built when opening the palette to avoid per-frame rebuilds.
     palette_cache: Vec<crate::app::palette::Entry>,
+    /// Snapshot of saved layout templates indexed when opening the command palette (R8).
+    palette_layout_templates: Vec<shellune_storage::templates::LayoutTemplate>,
+    /// Remembers `(was_open, follow_cwd)` for SFTP browsers across transient reconnects (R8).
+    files_reconnect_restore: std::collections::HashMap<SessionId, (bool, bool)>,
     /// The same ranked rows drive painting, pointer input and keyboard selection.
     palette_matches: crate::app::palette::Matches,
     /// Device-local command palette frecency rankings (R11, R12).
@@ -4994,6 +5009,8 @@ impl ShelluneView {
             palette: None,
             palette_query: String::new(),
             palette_cache: Vec::new(),
+            palette_layout_templates: Vec::new(),
+            files_reconnect_restore: std::collections::HashMap::new(),
             palette_matches: Default::default(),
             palette_frecency: crate::app::palette::FrecencyStore::load_from_dir(&data_root),
             tab_drag: None,
@@ -16625,6 +16642,7 @@ impl ShelluneView {
             }
         }
         if let Some(link) = file_link {
+            let restore = self.files_reconnect_restore.remove(&id);
             self.files.attach(
                 id,
                 host.name(),
@@ -16633,6 +16651,20 @@ impl ShelluneView {
             );
             if !ephemeral {
                 self.files.bind_bookmark_host(id, &host);
+            }
+            if let Some((was_open, follow)) = restore {
+                self.files.set_follow(id, follow);
+                let panel_showing = was_open
+                    || (self.active == Some(id)
+                        && (self
+                            .bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::Files)
+                            || self
+                                .right_dock
+                                .contains(crate::app::workbench::DockTool::Files)));
+                if panel_showing && !self.files.is_open(id) && self.files.open(id) {
+                    self.ensure_files_filters(id, cx);
+                    self.watch_files(cx);
+                }
             }
             self.on_session_reconnected_remote_edits(id, cx);
         }
@@ -23749,6 +23781,16 @@ impl ShelluneView {
         if self.active == Some(id) {
             self.files_on_close();
         }
+        if matches!(
+            mode,
+            FilesEndMode::ConnectionLost | FilesEndMode::Restarting
+        ) && self.files.can_browse(id)
+        {
+            self.files_reconnect_restore
+                .insert(id, (self.files.is_open(id), self.files.follows(id)));
+        } else if mode == FilesEndMode::Closed {
+            self.files_reconnect_restore.remove(&id);
+        }
         self.cancel_pending_previews_for_session(id, cx);
         self.ai_detach_file_channel(id);
         self.files.detach(id);
@@ -24170,6 +24212,7 @@ impl ShelluneView {
                     size_bytes: Some(size),
                     limit_bytes: Some(limit),
                 }),
+                inline_edit: None,
                 sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
                 baseline_sha256: [0; 32],
                 local_sha256: [0; 32],
@@ -24220,6 +24263,7 @@ impl ShelluneView {
                 preview_format: format,
                 preview_generation: generation,
                 preview_body: Some(PreviewBody::Loading { request_id: req_id }),
+                inline_edit: None,
                 sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
                 baseline_sha256: [0; 32],
                 local_sha256: [0; 32],
@@ -24287,13 +24331,16 @@ impl ShelluneView {
         }
     }
 
-    /// Downloads a remote file to a controlled temp path and opens multi-format read-only preview (R4, R9).
+    /// Downloads a remote file to a controlled temp path and opens multi-format read-only preview (R4, R7, R9).
     pub(super) fn files_open_remote_preview(
         &mut self,
         id: SessionId,
         name: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.files_inline_guard_new_preview(id, name, false, cx) {
+            return;
+        }
         self.start_remote_preview(id, name, cx);
     }
 
@@ -24318,6 +24365,9 @@ impl ShelluneView {
         name: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.files_inline_guard_new_preview(id, name, true, cx) {
+            return;
+        }
         let Some(browser) = self.files.browser_in(id, FileSource::Local) else {
             return;
         };
@@ -24356,6 +24406,7 @@ impl ShelluneView {
                         size_bytes: None,
                         limit_bytes: Some(limit),
                     }),
+                    inline_edit: None,
                     sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
                     baseline_sha256: [0; 32],
                     local_sha256: [0; 32],
@@ -24398,6 +24449,7 @@ impl ShelluneView {
                     size_bytes: Some(size),
                     limit_bytes: Some(limit),
                 }),
+                inline_edit: None,
                 sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
                 baseline_sha256: [0; 32],
                 local_sha256: [0; 32],
@@ -24441,6 +24493,7 @@ impl ShelluneView {
                         size_bytes: Some(size),
                         limit_bytes: Some(limit),
                     }),
+                    inline_edit: None,
                     sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
                     baseline_sha256: [0; 32],
                     local_sha256: [0; 32],
@@ -24478,6 +24531,7 @@ impl ShelluneView {
                 preview_format: format,
                 preview_generation: generation,
                 preview_body: Some(PreviewBody::DecodingImage),
+                inline_edit: None,
                 sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
                 baseline_sha256: [0; 32],
                 local_sha256: [0; 32],
@@ -24535,27 +24589,11 @@ impl ShelluneView {
             return;
         }
 
-        let body = match files::preview::prepare_text_preview(format, &native_path, &raw) {
-            files::preview::PreparedTextPreview::Markdown { source, truncated } => {
-                PreviewBody::Markdown { source, truncated }
-            }
-            files::preview::PreparedTextPreview::NumberedLines {
-                format,
-                lines,
-                truncated,
-            } => PreviewBody::NumberedLines {
-                format,
-                lines,
-                truncated,
-            },
-            files::preview::PreparedTextPreview::Csv(table) => PreviewBody::Csv(table),
-            files::preview::PreparedTextPreview::Binary => PreviewBody::Fallback {
-                kind: files::preview::PreviewFallbackKind::Binary,
-                detail: None,
-                size_bytes: Some(size),
-                limit_bytes: Some(limit),
-            },
-        };
+        let body = Self::preview_body_from_rich(
+            files::preview::prepare_highlighted_preview(format, &native_path, &raw),
+            size,
+            limit,
+        );
         self.active_remote_edits.push(RemoteEditSession {
             session: id,
             is_local: true,
@@ -24570,6 +24608,7 @@ impl ShelluneView {
             preview_format: format,
             preview_generation: generation,
             preview_body: Some(body),
+            inline_edit: None,
             sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
             baseline_sha256: [0; 32],
             local_sha256: [0; 32],
@@ -25029,8 +25068,11 @@ impl ShelluneView {
     /// file exists on disk) rather than `pending_reconnect` alone, so a clean edit whose session
     /// disconnects and closes never leaks its temp file.
     fn remote_edit_has_unsynced_changes(edit: &RemoteEditSession) -> bool {
-        if edit.mode != RemoteEditMode::External {
+        if edit.mode == RemoteEditMode::Preview {
             return false;
+        }
+        if edit.mode == RemoteEditMode::InlineEdit {
+            return edit.dirty || edit.conflict.is_some() || edit.last_error.is_some();
         }
         if edit.dirty
             || edit.conflict.is_some()
@@ -25063,7 +25105,8 @@ impl ShelluneView {
             .position(|e| e.session == session && e.remote_path == remote_path)
         {
             let mut removed = self.active_remote_edits.remove(pos);
-            if removed.mode == RemoteEditMode::Preview {
+            if removed.mode == RemoteEditMode::Preview || removed.mode == RemoteEditMode::InlineEdit
+            {
                 if let Some(PreviewBody::Loading { request_id, .. }) = &removed.preview_body {
                     let req = *request_id;
                     self.pending_remote_edits.remove(&(session, req));
@@ -25133,10 +25176,12 @@ impl ShelluneView {
                     edit.reloading = false;
                     edit.pending_reconnect = true;
                     edit.reconnected_needs_confirm = false;
-                    if !was_pending {
-                        newly_pending_paths.push(edit.remote_path.clone());
+                    if edit.mode == RemoteEditMode::External {
+                        if !was_pending {
+                            newly_pending_paths.push(edit.remote_path.clone());
+                        }
+                        has_external = true;
                     }
-                    has_external = true;
                     retained.push(edit);
                 }
             } else {
@@ -25173,7 +25218,10 @@ impl ShelluneView {
         let mut has_external = false;
         let mut needs_confirm_paths = Vec::new();
         for edit in &mut self.active_remote_edits {
-            if edit.session == session && edit.mode == RemoteEditMode::External {
+            if edit.session == session && edit.mode == RemoteEditMode::InlineEdit {
+                edit.pending_reconnect = false;
+                edit.reconnected_needs_confirm = false;
+            } else if edit.session == session && edit.mode == RemoteEditMode::External {
                 has_external = true;
                 if edit.pending_reconnect {
                     edit.pending_reconnect = false;
@@ -25274,9 +25322,13 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let edit = self.active_remote_edit_for(id)?;
+        if edit.mode == RemoteEditMode::InlineEdit {
+            return Some(self.render_inline_edit_bar(id, edit, asking, cx));
+        }
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let sftp_ux = copy::sftp_ux::sftp_ux_for(locale);
+        let minimal = copy::minimal_ux::minimal_ux_for(locale);
         let remote_path = edit.remote_path.clone();
         let temp_path = edit.local_temp_path.clone();
 
@@ -25307,7 +25359,9 @@ impl ShelluneView {
             .text_size(metrics.caption_size());
 
         let title = match edit.mode {
-            RemoteEditMode::Preview => copy::fill(sftp_ux.preview_title, &[("path", &remote_path)]),
+            RemoteEditMode::Preview | RemoteEditMode::InlineEdit => {
+                copy::fill(sftp_ux.preview_title, &[("path", &remote_path)])
+            }
             RemoteEditMode::External => copy::fill(sftp_ux.edit_title, &[("path", &remote_path)]),
         };
 
@@ -25318,12 +25372,26 @@ impl ShelluneView {
             .gap(metrics.space(spacing::TIGHT));
 
         if edit.mode == RemoteEditMode::Preview {
-            header = header.child(
-                components::tag(
+            let preview_meta = match &edit.preview_body {
+                Some(PreviewBody::NumberedLines {
+                    language: Some(lang),
+                    line_ending,
+                    ..
+                }) => format!("{lang} · {}", line_ending.label()),
+                Some(
+                    PreviewBody::NumberedLines { line_ending, .. }
+                    | PreviewBody::Markdown { line_ending, .. }
+                    | PreviewBody::Csv { line_ending, .. },
+                ) => format!(
+                    "{} · {}",
                     Self::preview_format_label(edit.preview_format, sftp_ux),
-                    metrics,
-                )
-                .debug_selector(|| "files.preview.format".to_owned()),
+                    line_ending.label()
+                ),
+                _ => Self::preview_format_label(edit.preview_format, sftp_ux).to_owned(),
+            };
+            header = header.child(
+                components::tag(SharedString::from(preview_meta), metrics)
+                    .debug_selector(|| "files.preview.format".to_owned()),
             );
         } else {
             let status_label = if edit.uploading {
@@ -25442,6 +25510,43 @@ impl ShelluneView {
                                 }
                             },
                         )),
+                    );
+                }
+            }
+            let can_inline_edit = matches!(
+                edit.preview_body,
+                Some(
+                    PreviewBody::NumberedLines { .. }
+                        | PreviewBody::Markdown { .. }
+                        | PreviewBody::Csv { .. }
+                )
+            ) && !edit.local_temp_path.as_os_str().is_empty();
+            if can_inline_edit {
+                if files::preview::check_inline_edit_size(edit.meta.size).is_ok() {
+                    let rp_inline = remote_path.clone();
+                    header = header.child(
+                        components::compact_button(
+                            minimal.sftp_inline_edit,
+                            Variant::Primary,
+                            metrics,
+                        )
+                        .id("files.preview.inline_edit")
+                        .debug_selector(|| "files.preview.inline_edit".to_owned())
+                        .on_click(cx.listener(
+                            move |view, _event, _window, cx| {
+                                view.files_enter_inline_edit(id, &rp_inline, cx);
+                            },
+                        )),
+                    );
+                } else {
+                    header = header.child(
+                        div()
+                            .text_color(Tone::Warning.text())
+                            .debug_selector(|| "files.preview.inline_oversized".to_owned())
+                            .child(SharedString::from(copy::fill(
+                                minimal.sftp_inline_too_large,
+                                &[("limit", "1 MiB")],
+                            ))),
                     );
                 }
             }
@@ -25818,7 +25923,9 @@ impl ShelluneView {
                             .child(image_el),
                     )
             }
-            PreviewBody::Markdown { source, truncated } => {
+            PreviewBody::Markdown {
+                source, truncated, ..
+            } => {
                 let blocks = shellune_core::parse_markdown(source);
                 let options = self.markdown_options("files.preview.md", cx);
                 frame
@@ -25841,6 +25948,7 @@ impl ShelluneView {
                 format,
                 lines,
                 truncated,
+                ..
             } => {
                 let selector = match format {
                     files::preview::PreviewFormat::Json => "files.preview.json",
@@ -25853,28 +25961,25 @@ impl ShelluneView {
                     .debug_selector(move || selector.to_owned());
                 let gutter_w = metrics.scale(REMOTE_PREVIEW_LINE_GUTTER_WIDTH);
                 for (idx, line) in lines.iter().enumerate() {
-                    list = list.child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(gutter_w)
-                                    .text_right()
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(SharedString::from((idx + 1).to_string())),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(SharedString::from(line.clone())),
-                            ),
-                    );
+                    list =
+                        list.child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(metrics.space(spacing::TIGHT))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(gutter_w)
+                                        .text_right()
+                                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                                        .child(SharedString::from((idx + 1).to_string())),
+                                )
+                                .child(div().flex_1().min_w_0().whitespace_normal().child(
+                                    file_browser::inline_edit::render_highlighted_line(line),
+                                )),
+                        );
                 }
                 if *truncated {
                     list = list.child(
@@ -25886,7 +25991,7 @@ impl ShelluneView {
                 }
                 list
             }
-            PreviewBody::Csv(table) => {
+            PreviewBody::Csv { table, .. } => {
                 let mut container = frame
                     .flex()
                     .flex_col()
@@ -26150,37 +26255,15 @@ impl ShelluneView {
                                 })
                                 .detach();
                             } else {
-                                let prepared = files::preview::prepare_text_preview(
-                                    format,
-                                    &remote_path,
-                                    &raw,
+                                let body = Self::preview_body_from_rich(
+                                    files::preview::prepare_highlighted_preview(
+                                        format,
+                                        &remote_path,
+                                        &raw,
+                                    ),
+                                    meta.size,
+                                    format.max_bytes(),
                                 );
-                                let body = match prepared {
-                                    files::preview::PreparedTextPreview::Markdown {
-                                        source,
-                                        truncated,
-                                    } => PreviewBody::Markdown { source, truncated },
-                                    files::preview::PreparedTextPreview::NumberedLines {
-                                        format,
-                                        lines,
-                                        truncated,
-                                    } => PreviewBody::NumberedLines {
-                                        format,
-                                        lines,
-                                        truncated,
-                                    },
-                                    files::preview::PreparedTextPreview::Csv(table) => {
-                                        PreviewBody::Csv(table)
-                                    }
-                                    files::preview::PreparedTextPreview::Binary => {
-                                        PreviewBody::Fallback {
-                                            kind: files::preview::PreviewFallbackKind::Binary,
-                                            detail: None,
-                                            size_bytes: Some(meta.size),
-                                            limit_bytes: Some(format.max_bytes()),
-                                        }
-                                    }
-                                };
                                 if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
                                     e.session == session && e.preview_generation == generation
                                 }) {
@@ -26224,6 +26307,7 @@ impl ShelluneView {
                                 preview_format: files::preview::PreviewFormat::Text,
                                 preview_generation: 0,
                                 preview_body: None,
+                                inline_edit: None,
                                 sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
                                 baseline_sha256: sha256,
                                 local_sha256: sha256,
@@ -26246,10 +26330,11 @@ impl ShelluneView {
                         PendingRemoteEditKind::ExternalReload {
                             remote_path: target,
                         } => {
-                            let sha256 = files::external_edit::sha256_file(&local_temp_path)
-                                .unwrap_or([0; 32]);
+                            let raw = std::fs::read(&local_temp_path).unwrap_or_default();
+                            let sha256 = files::external_edit::sha256_bytes(&raw);
                             let stamp =
                                 files::external_edit::FileStamp::from_path(&local_temp_path);
+                            let mut inline_reload: Option<(Entity<TextArea>, String)> = None;
                             if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
                                 e.session == session && !e.is_local && e.remote_path == target
                             }) {
@@ -26263,6 +26348,21 @@ impl ShelluneView {
                                 edit.last_error = None;
                                 edit.reconnected_needs_confirm = false;
                                 edit.unchanged_save_skipped = false;
+                                if edit.mode == RemoteEditMode::InlineEdit
+                                    && let Some(inline) = edit.inline_edit.as_mut()
+                                    && let Ok(doc) = files::preview::InlineEditDocument::from_bytes(
+                                        &target, &raw,
+                                    )
+                                {
+                                    let text = doc.original_lf.clone();
+                                    inline.doc = doc;
+                                    inline.conflict_diff = None;
+                                    inline.unsaved_confirm = None;
+                                    inline_reload = Some((inline.editor.clone(), text));
+                                }
+                            }
+                            if let Some((editor, text)) = inline_reload {
+                                editor.update(cx, |area, cx| area.replace_all(&text, cx));
                             }
                             self.toast(
                                 Tone::Positive,
@@ -26270,6 +26370,52 @@ impl ShelluneView {
                                 Some(remote_path),
                                 cx,
                             );
+                        }
+                        PendingRemoteEditKind::InlineConflictDiff {
+                            remote_path: target,
+                        } => {
+                            let remote_raw = std::fs::read(&local_temp_path).unwrap_or_default();
+                            let _ = std::fs::remove_file(&local_temp_path);
+                            let draft = self
+                                .active_remote_edits
+                                .iter()
+                                .find(|e| {
+                                    e.session == session
+                                        && !e.is_local
+                                        && e.remote_path == target
+                                        && e.mode == RemoteEditMode::InlineEdit
+                                })
+                                .and_then(|e| {
+                                    e.inline_edit
+                                        .as_ref()
+                                        .map(|inline| inline.editor.read(cx).text().to_owned())
+                                });
+                            if let Some(draft) = draft
+                                && let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                                    e.session == session
+                                        && !e.is_local
+                                        && e.remote_path == target
+                                        && e.mode == RemoteEditMode::InlineEdit
+                                })
+                                && let Some(inline) = edit.inline_edit.as_mut()
+                            {
+                                inline.conflict_diff_loading = false;
+                                match inline.doc.diff_against_remote(&remote_raw, &draft) {
+                                    Ok(diff) => {
+                                        inline.conflict_diff = Some(diff);
+                                        inline.tab = file_browser::inline_edit::InlineEditTab::Diff;
+                                    }
+                                    Err(_) => {
+                                        edit.last_error = Some(
+                                            copy::minimal_ux::minimal_ux_for(
+                                                self.workspace.locale(),
+                                            )
+                                            .sftp_inline_binary
+                                            .to_owned(),
+                                        );
+                                    }
+                                }
+                            }
                         }
                         PendingRemoteEditKind::ExternalOpenReadOnly {
                             remote_path: target,
@@ -26318,14 +26464,29 @@ impl ShelluneView {
                 } => {
                     self.pending_remote_uploads.remove(&(session, request));
                     let mut was_auto = false;
+                    let mut was_inline = false;
+                    let inline_draft = self
+                        .active_remote_edits
+                        .iter()
+                        .find(|e| {
+                            e.session == session
+                                && !e.is_local
+                                && e.remote_path == remote_path
+                                && e.mode == RemoteEditMode::InlineEdit
+                        })
+                        .and_then(|e| {
+                            e.inline_edit
+                                .as_ref()
+                                .map(|i| i.editor.read(cx).text().to_owned())
+                        });
                     if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
                         e.session == session && !e.is_local && e.remote_path == remote_path
                     }) {
                         was_auto = edit.last_upload_auto;
+                        was_inline = edit.mode == RemoteEditMode::InlineEdit;
                         let synced_sha = edit.uploading_sha256.take().unwrap_or(edit.local_sha256);
                         edit.meta = meta;
                         edit.baseline_sha256 = synced_sha;
-                        edit.dirty = edit.local_sha256 != edit.baseline_sha256;
                         edit.uploading = false;
                         edit.conflict = None;
                         edit.last_error = None;
@@ -26333,18 +26494,50 @@ impl ShelluneView {
                         edit.reconnected_needs_confirm = false;
                         edit.unchanged_save_skipped = false;
                         edit.last_synced_unix = Some(remote::now_unix());
+                        if was_inline {
+                            if let Some(inline) = edit.inline_edit.as_mut() {
+                                if let Ok(raw) = std::fs::read(&edit.local_temp_path)
+                                    && let Ok(doc) = files::preview::InlineEditDocument::from_bytes(
+                                        &remote_path,
+                                        &raw,
+                                    )
+                                {
+                                    inline.doc = doc;
+                                }
+                                inline.conflict_diff = None;
+                                inline.unsaved_confirm = None;
+                                edit.dirty = inline_draft
+                                    .as_deref()
+                                    .is_some_and(|draft| inline.doc.is_dirty(draft));
+                            } else {
+                                edit.dirty = false;
+                            }
+                        } else {
+                            edit.dirty = edit.local_sha256 != edit.baseline_sha256;
+                        }
                     }
                     self.files.refresh_after_write(session, FileSource::Remote);
-                    self.toast(
-                        Tone::Positive,
-                        if was_auto {
-                            sftp_ux.toast_auto_uploaded
-                        } else {
-                            sftp_ux.toast_manual_uploaded
-                        },
-                        Some(remote_path),
-                        cx,
-                    );
+                    if was_inline {
+                        let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+                        let leaf = file_name(&remote_path).unwrap_or(&remote_path);
+                        self.toast(
+                            Tone::Positive,
+                            copy::fill(minimal.sftp_inline_saved, &[("name", leaf)]),
+                            None,
+                            cx,
+                        );
+                    } else {
+                        self.toast(
+                            Tone::Positive,
+                            if was_auto {
+                                sftp_ux.toast_auto_uploaded
+                            } else {
+                                sftp_ux.toast_manual_uploaded
+                            },
+                            Some(remote_path),
+                            cx,
+                        );
+                    }
                 }
                 shellune_ssh::FileOpResponse::Conflict {
                     request,
@@ -26381,6 +26574,19 @@ impl ShelluneView {
                                         size_bytes: Some(edit.meta.size),
                                         limit_bytes: Some(format.max_bytes()),
                                     });
+                                }
+                            }
+                            PendingRemoteEditKind::InlineConflictDiff { remote_path } => {
+                                let _ = std::fs::remove_file(&pending.local_temp_path);
+                                if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                                    e.session == session
+                                        && !e.is_local
+                                        && e.remote_path == remote_path
+                                }) {
+                                    if let Some(inline) = edit.inline_edit.as_mut() {
+                                        inline.conflict_diff_loading = false;
+                                    }
+                                    edit.last_error = Some(failure_text);
                                 }
                             }
                             PendingRemoteEditKind::ExternalReload { remote_path } => {
@@ -31712,6 +31918,21 @@ impl Render for ShelluneView {
             }))
             .on_action(cx.listener(|this, _: &CycleTextSize, _window, cx| {
                 this.workspace.cycle_text_size();
+                this.persist_preferences();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &UiZoomIn, _window, cx| {
+                this.workspace.zoom_in();
+                this.persist_preferences();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &UiZoomOut, _window, cx| {
+                this.workspace.zoom_out();
+                this.persist_preferences();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &UiZoomReset, _window, cx| {
+                this.workspace.reset_zoom();
                 this.persist_preferences();
                 cx.notify();
             }))

@@ -534,8 +534,9 @@ async fn t6_auto_reconnect_backoff_controls_and_hard_no_retry_guards(cx: &mut Te
     assert!(
         cx.debug_bounds("terminal.auto_reconnect.retry_now")
             .is_some()
-            && cx.debug_bounds("terminal.auto_reconnect.cancel").is_some(),
-        "countdown banner exposes Retry now and Cancel auto-reconnect buttons"
+            && cx.debug_bounds("terminal.auto_reconnect.cancel").is_some()
+            && cx.debug_bounds("terminal.failure").is_none(),
+        "countdown banner exposes Retry now and Cancel without stacking a duplicate failure banner"
     );
 
     // Cancelling stops the loop and marks manual disconnect so subsequent drops don't loop.

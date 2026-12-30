@@ -702,7 +702,7 @@ impl ShelluneView {
 
 /// The card a menu of the header or of a toolbar opens in, in the flow of the panel.
 pub(super) fn monitor_menu_card(selector: &'static str, metrics: Metrics) -> Div {
-    components::card(metrics)
+    components::soft_surface(metrics)
         .flex_none()
         .gap(metrics.space(spacing::TIGHT))
         .p(metrics.space(spacing::SNUG))

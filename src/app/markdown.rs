@@ -2341,22 +2341,22 @@ fn word_bounds_at(text: &str, index: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// The frame of a code block, a table or an image: the window's card on a page or a panel,
-/// and a flat well where the document itself is a sheet, so no card stands on another.
+/// The frame of a code block, a table or an image: a borderless soft tonal well so
+/// code and tables breathe cleanly without stacked borders or shadows (R4).
 fn block_card(options: &MarkdownOptions, metrics: Metrics) -> Div {
-    let card = if options.on_sheet {
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .rounded(metrics.radius_large())
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-            .bg(theme::swatch(palette::SURFACE_SUNKEN))
+    let bg = if options.on_sheet {
+        palette::SURFACE_SUNKEN
     } else {
-        components::card(metrics).gap(Pixels::ZERO).p(Pixels::ZERO)
+        palette::CARD
     };
-    card.flex_none().w_full()
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .rounded(metrics.radius_large())
+        .bg(theme::swatch(bg))
 }
 
 /// A fenced code block where it stands in the text: its language, its buttons and the

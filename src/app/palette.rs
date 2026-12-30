@@ -208,6 +208,7 @@ pub fn frecency_key(command: Command) -> Option<String> {
         Command::CopyMcpConfig => "action:copy_mcp_config".to_owned(),
         Command::OpenTransfers => "action:open_transfers".to_owned(),
         Command::OpenLayoutTemplates => "action:layout_templates".to_owned(),
+        Command::OpenSettingsCategory(index) => format!("settings:cat:{index}"),
         Command::OpenBatchTasks => "action:open_batch_tasks".to_owned(),
         Command::SplitRight => "action:split_right".to_owned(),
         Command::SplitDown => "action:split_down".to_owned(),
@@ -220,9 +221,13 @@ pub fn frecency_key(command: Command) -> Option<String> {
         Command::OpenCommandBlocks => "action:open_command_blocks".to_owned(),
         Command::ToggleLanguage => "action:toggle_language".to_owned(),
         Command::CycleTextSize => "action:cycle_text_size".to_owned(),
+        Command::ZoomIn => "action:zoom_in".to_owned(),
+        Command::ZoomOut => "action:zoom_out".to_owned(),
+        Command::ResetZoom => "action:zoom_reset".to_owned(),
         Command::CycleTheme => "action:cycle_theme".to_owned(),
         Command::CycleMotion => "action:cycle_motion".to_owned(),
-        Command::PreviewBatchTemplate(_)
+        Command::ApplyLayoutTemplate(_)
+        | Command::PreviewBatchTemplate(_)
         | Command::Switch(_)
         | Command::QuickConnectDirect
         | Command::CloseTab(_)
@@ -323,6 +328,10 @@ pub enum Command {
     OpenTransfers,
     /// Opens the layout manager without restoring any sessions.
     OpenLayoutTemplates,
+    /// Applies one saved layout template by index into the palette's template snapshot (R8).
+    ApplyLayoutTemplate(usize),
+    /// Opens one of the consolidated Settings categories directly (R3, R8).
+    OpenSettingsCategory(u8),
     /// Opens the batch tasks centre.
     OpenBatchTasks,
     /// Opens a preview of the template snapshot taken when the palette opened.
@@ -376,6 +385,12 @@ pub enum Command {
     ToggleLanguage,
     /// Steps the interface text size.
     CycleTextSize,
+    /// Steps interface zoom up one tier (R1).
+    ZoomIn,
+    /// Steps interface zoom down one tier (R1).
+    ZoomOut,
+    /// Resets interface zoom to 100% (R1).
+    ResetZoom,
     /// Steps the theme.
     CycleTheme,
     /// Switches short interface motion off or on.
@@ -397,6 +412,10 @@ pub enum Group {
     Snippets,
     /// Saved Runbook notes (R2).
     Notes,
+    /// Saved workspace layout templates (R8).
+    Layouts,
+    /// Consolidated Settings categories (R3, R8).
+    Settings,
     /// The pages of the window.
     Navigate,
     /// Window actions and settings.
@@ -461,7 +480,10 @@ impl QueryMode {
     pub fn matches_group(self, group: Group) -> bool {
         match self {
             Self::All => true,
-            Self::Commands => matches!(group, Group::Navigate | Group::Actions),
+            Self::Commands => matches!(
+                group,
+                Group::Layouts | Group::Settings | Group::Navigate | Group::Actions
+            ),
             Self::Connections => matches!(
                 group,
                 Group::Sessions | Group::Recent | Group::Shells | Group::Hosts
@@ -568,13 +590,27 @@ fn rank_with_frecency_at(
             .then(b.1.cmp(&a.1))
             .then(a.2.group.cmp(&b.2.group))
     });
+    // Group search results contiguously while ordering groups by their best match score
+    // so the strongest match is always first and sections stay visually coherent (R8).
+    let total = scored.len();
+    let top: Vec<(u32, u32, &Entry)> = scored.into_iter().take(MAX_RESULTS).collect();
+    let mut group_order: Vec<Group> = Vec::new();
+    for (_, _, entry) in &top {
+        if !group_order.contains(&entry.group) {
+            group_order.push(entry.group);
+        }
+    }
+    let mut grouped = Vec::with_capacity(top.len());
+    for group in group_order {
+        for (_, _, entry) in &top {
+            if entry.group == group {
+                grouped.push((*entry).clone());
+            }
+        }
+    }
     Matches {
-        total: scored.len(),
-        entries: scored
-            .into_iter()
-            .take(MAX_RESULTS)
-            .map(|(_, _, entry)| entry.clone())
-            .collect(),
+        total,
+        entries: grouped,
     }
 }
 
@@ -622,6 +658,42 @@ fn extra_keywords(command: Command) -> [&'static str; 2] {
         Command::ToggleSnippetQuickBar => [
             "favorite snippets quick bar toolbar commands",
             "收藏 快捷命令 快捷条 工具条",
+        ],
+        Command::ZoomIn | Command::ZoomOut | Command::ResetZoom => [
+            "zoom scale 4k hidpi interface size",
+            "缩放 比例 界面 放大 缩小 重置",
+        ],
+        Command::OpenSettingsCategory(0) => [
+            "settings appearance theme language density zoom notices notifications",
+            "设置 通用 外观 主题 语言 密度 缩放 通知",
+        ],
+        Command::OpenSettingsCategory(1) => [
+            "settings terminal scheme font cursor scrollback clipboard shell logs",
+            "设置 终端 配色 字体 光标 回滚 剪贴板 会话日志",
+        ],
+        Command::OpenSettingsCategory(2) => [
+            "settings connection ssh reconnect keepalive triggers monitor",
+            "设置 连接 安全 重连 保活 触发器 监控",
+        ],
+        Command::OpenSettingsCategory(3) => [
+            "settings keys shortcuts keybindings hotkeys",
+            "设置 快捷键 键位",
+        ],
+        Command::OpenSettingsCategory(4) => [
+            "settings workspace ai assistant mcp server external tools permissions",
+            "设置 AI 助手 本地 MCP 外部 工具 权限",
+        ],
+        Command::OpenSettingsCategory(5) => [
+            "settings security vault trust known hosts lock biometrics",
+            "设置 安全 密码库 主机信任 锁定 生物识别",
+        ],
+        Command::OpenSettingsCategory(6) => [
+            "settings data sync webdav backup export import ssh config",
+            "设置 数据 同步 备份 导出 导入",
+        ],
+        Command::OpenSettingsCategory(7) => [
+            "settings about version update release",
+            "设置 关于 版本 更新",
         ],
         _ => ["", ""],
     }

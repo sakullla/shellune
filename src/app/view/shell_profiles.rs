@@ -673,7 +673,7 @@ impl ShelluneView {
                         }),
                     ),
             );
-            column = column.child(components::card_divider()).child(form);
+            column = column.child(form);
         }
         column
     }

@@ -451,7 +451,7 @@ impl ShelluneView {
         }
         let expanded = self.batch.show_builtin_commands;
         let targets =
-            components::card(metrics)
+            components::soft_surface(metrics)
                 .child(
                     div()
                         .flex()
@@ -468,7 +468,7 @@ impl ShelluneView {
                         self.batch.ui.review_targets.clone(),
                     ),
                 ));
-        let mut order = components::card(metrics).child(
+        let mut order = components::soft_surface(metrics).child(
             div()
                 .flex()
                 .items_center()

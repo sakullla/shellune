@@ -914,7 +914,7 @@ impl ShelluneView {
             ))
     }
 
-    /// Banner shown during exponential-backoff automatic reconnect countdown (R10).
+    /// Banner shown during exponential-backoff automatic reconnect countdown (R8, R10).
     fn auto_reconnect_banner(
         &self,
         id: SessionId,
@@ -924,18 +924,23 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
-        let zh = self.workspace.locale() == copy::Locale::Chinese;
-        let sentence = if zh {
-            format!("将在 {remaining_secs} 秒后自动重连（第 {attempt}/{max_attempts} 次）")
+        let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
+        let secs = remaining_secs.to_string();
+        let attempt_s = attempt.to_string();
+        let sentence = if max_attempts == 0 {
+            copy::fill(
+                minimal.reconnect_waiting_unlimited,
+                &[("seconds", &secs), ("attempt", &attempt_s)],
+            )
         } else {
-            format!("Reconnecting in {remaining_secs}s (attempt {attempt}/{max_attempts})")
+            let max_s = max_attempts.to_string();
+            copy::fill(
+                minimal.reconnect_waiting_limited,
+                &[("seconds", &secs), ("attempt", &attempt_s), ("max", &max_s)],
+            )
         };
-        let retry_label = if zh { "立即重连" } else { "Retry now" };
-        let cancel_label = if zh {
-            "取消自动重连"
-        } else {
-            "Cancel auto-reconnect"
-        };
+        let retry_label = minimal.reconnect_now;
+        let cancel_label = minimal.reconnect_stop;
         let narrow = self.banner_is_narrow(id, cx);
         let retry_btn = if narrow {
             components::primary_icon_button(Icon::Refresh, metrics)

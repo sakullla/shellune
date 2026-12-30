@@ -160,7 +160,7 @@ impl ShelluneView {
         let retry = self.batch.is_retry();
         let compact = !wide && !self.batch_targets_expanded;
         if compact && !retry {
-            return components::card(metrics)
+            return components::soft_surface(metrics)
                 .flex_row()
                 .items_center()
                 .flex_wrap()
@@ -186,7 +186,7 @@ impl ShelluneView {
         let hidden = count.saturating_sub(visible.iter().filter(|(_, checked)| *checked).count());
         let only = self.batch.selected_only();
         let searching = !search.text().trim().is_empty();
-        let mut column = components::card(metrics)
+        let mut column = components::soft_surface(metrics)
             .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
             .debug_selector(|| "batch.targets".to_owned())
             .child(

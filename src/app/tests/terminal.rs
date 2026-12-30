@@ -1019,6 +1019,9 @@ async fn the_session_logs_name_only_a_recording_that_went_wrong(cx: &mut TestApp
             assert_eq!(cx.debug_bounds(state).is_some(), *marked, "{outcome:?}");
         }
         assert!(cx.debug_bounds("header.count").is_none(), "nothing narrows");
+        // R4: Session Logs list view omits the empty-shell action footer.
+        assert!(cx.debug_bounds("logs.back").is_none());
+        assert!(cx.debug_bounds("logs.open").is_none());
         type_here(cx, "web-3");
         redraw(cx);
         assert!(cx.debug_bounds("header.count").is_some());

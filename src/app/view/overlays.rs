@@ -150,13 +150,14 @@ enum Row {
     Item(usize),
 }
 
-/// The lines the palette draws for `results`: headed by group when nothing is typed,
-/// a flat ranking otherwise.
+/// The lines the palette draws for `results`: headed by group both when browsing and
+/// when grouped search results span multiple sections (R8).
 fn rows(results: &[Entry], searching: bool) -> Vec<Row> {
-    let mut rows = Vec::with_capacity(results.len() + 5);
+    let mut rows = Vec::with_capacity(results.len() + 6);
+    let show_headings = !searching || results.iter().any(|entry| entry.group != results[0].group);
     let mut last = None;
     for (index, entry) in results.iter().enumerate() {
-        if !searching && last != Some(entry.group) {
+        if show_headings && last != Some(entry.group) {
             rows.push(Row::Heading(entry.group));
             last = Some(entry.group);
         }
@@ -166,6 +167,7 @@ fn rows(results: &[Entry], searching: bool) -> Vec<Row> {
 }
 
 fn group_label(group: Group, strings: &copy::Strings, locale: copy::Locale) -> &'static str {
+    let minimal = copy::minimal_ux::minimal_ux_for(locale);
     match group {
         Group::Sessions => strings.palette_group_sessions,
         Group::Recent => strings.palette_group_recent,
@@ -173,6 +175,8 @@ fn group_label(group: Group, strings: &copy::Strings, locale: copy::Locale) -> &
         Group::Hosts => strings.palette_group_hosts,
         Group::Snippets => strings.palette_group_snippets,
         Group::Notes => copy::shared_for(locale).palette_group_notes,
+        Group::Layouts => minimal.palette_group_layouts,
+        Group::Settings => minimal.palette_group_settings,
         Group::Navigate => strings.palette_group_navigate,
         Group::Actions => strings.palette_group_actions,
     }
@@ -264,6 +268,10 @@ impl ShelluneView {
         self.palette = Some(field);
         self.palette_query.clear();
         self.batch.palette_templates = self.batch_palette_templates();
+        self.palette_layout_templates =
+            shellune_storage::templates::Templates::load(self.store.root())
+                .map(|lib| lib.entries().to_vec())
+                .unwrap_or_default();
         self.palette_cache = self.palette_entries();
         self.rank_palette();
         self.palette_selected = 0;
@@ -281,6 +289,10 @@ impl ShelluneView {
         self.palette_query = search.field.read(cx).text().to_owned();
         self.palette_focus_return = search.focus.clone();
         self.batch.palette_templates = self.batch_palette_templates();
+        self.palette_layout_templates =
+            shellune_storage::templates::Templates::load(self.store.root())
+                .map(|lib| lib.entries().to_vec())
+                .unwrap_or_default();
         self.palette_cache = self.palette_entries();
         self.rank_palette();
         let results = &self.palette_matches.entries;
@@ -1043,6 +1055,31 @@ impl ShelluneView {
             icon: Icon::Grid,
             current: false,
         });
+        let minimal = copy::minimal_ux::minimal_ux_for(locale);
+        for (idx, template) in self.palette_layout_templates.iter().enumerate() {
+            entries.push(Entry {
+                command: Command::ApplyLayoutTemplate(idx),
+                group: Group::Layouts,
+                title: template.name.clone(),
+                detail: copy::fill(minimal.palette_apply_layout, &[("name", &template.name)]),
+                shortcut: None,
+                icon: Icon::Grid,
+                current: false,
+            });
+        }
+        for (idx, category) in super::settings::Category::ALL.into_iter().enumerate() {
+            let label = category.label(locale);
+            entries.push(Entry {
+                command: Command::OpenSettingsCategory(idx as u8),
+                group: Group::Settings,
+                title: label.to_owned(),
+                detail: copy::fill(minimal.palette_open_setting, &[("name", label)]),
+                shortcut: None,
+                icon: category.icon(),
+                current: self.workspace.destination() == Destination::Settings
+                    && self.settings_active_category() == category,
+            });
+        }
         entries.push(Entry {
             command: Command::NewWindow,
             group: Group::Actions,
@@ -1153,6 +1190,33 @@ impl ShelluneView {
             title: strings.palette_text_size.to_owned(),
             detail: self.workspace.zoom().label().to_owned(),
             shortcut: self.keymap.label("text.size"),
+            icon: Icon::TextSize,
+            current: false,
+        });
+        entries.push(Entry {
+            command: Command::ZoomIn,
+            group: Group::Actions,
+            title: minimal.zoom_in.to_owned(),
+            detail: self.workspace.zoom().label().to_owned(),
+            shortcut: self.keymap.label("ui.zoom_in"),
+            icon: Icon::ZoomIn,
+            current: false,
+        });
+        entries.push(Entry {
+            command: Command::ZoomOut,
+            group: Group::Actions,
+            title: minimal.zoom_out.to_owned(),
+            detail: self.workspace.zoom().label().to_owned(),
+            shortcut: self.keymap.label("ui.zoom_out"),
+            icon: Icon::ZoomOut,
+            current: false,
+        });
+        entries.push(Entry {
+            command: Command::ResetZoom,
+            group: Group::Actions,
+            title: minimal.zoom_reset.to_owned(),
+            detail: self.workspace.zoom().label().to_owned(),
+            shortcut: self.keymap.label("ui.zoom_reset"),
             icon: Icon::TextSize,
             current: false,
         });
@@ -1399,6 +1463,7 @@ impl ShelluneView {
     fn clear_palette_search(&mut self) {
         self.palette_query.clear();
         self.palette_cache.clear();
+        self.palette_layout_templates.clear();
         self.palette_matches = Default::default();
         self.palette_last_mouse = None;
     }
@@ -1435,9 +1500,22 @@ impl ShelluneView {
         ) && let Some(target) = crate::app::hosts::parse_quick_target(query)
         {
             let label = target.label();
+            let trimmed = query.trim();
+            let needle = trimmed.to_ascii_lowercase();
+            // Do not blindly shadow exact saved-host or open-session matches (R8).
+            let insert_at = results
+                .entries
+                .iter()
+                .take_while(|entry| {
+                    matches!(entry.group, Group::Sessions | Group::Hosts | Group::Recent)
+                        && (entry.title.eq_ignore_ascii_case(trimmed)
+                            || entry.detail.eq_ignore_ascii_case(trimmed)
+                            || entry.detail.to_ascii_lowercase().starts_with(&needle))
+                })
+                .count();
             results.total += 1;
             results.entries.insert(
-                0,
+                insert_at,
                 Entry {
                     command: Command::QuickConnectDirect,
                     group: Group::Hosts,
@@ -1562,6 +1640,10 @@ impl ShelluneView {
         let quick_target = (command == Command::QuickConnectDirect)
             .then(|| crate::app::hosts::parse_quick_target(effective_query))
             .flatten();
+        let chosen_layout = match command {
+            Command::ApplyLayoutTemplate(idx) => self.palette_layout_templates.get(idx).cloned(),
+            _ => None,
+        };
         // Closing first lets the action decide where the keyboard goes next: a new
         // shell takes it, a page takes it, a form takes it.
         self.close_palette(window, cx);
@@ -1680,6 +1762,26 @@ impl ShelluneView {
             Command::CopyMcpConfig => self.mcp_copy_active_config_or_warn(cx),
             Command::OpenTransfers => self.open_tool(super::shell::Tool::Transfers, cx),
             Command::OpenLayoutTemplates => self.open_templates(cx),
+            Command::ApplyLayoutTemplate(_) => {
+                if let Some(template) = chosen_layout {
+                    self.close_tools_for_modal(cx);
+                    let restored = template
+                        .layout
+                        .restore(|id| self.book.contains_connection(id));
+                    if let Some(restored_window) = restored.windows().first() {
+                        self.workspace.install_restored_window(restored_window);
+                        self.show_layout_tab(window, cx);
+                        self.checkpoint_layout();
+                    }
+                }
+            }
+            Command::OpenSettingsCategory(idx) => {
+                self.close_tools_for_modal(cx);
+                self.select(Destination::Settings, window, cx);
+                if let Some(category) = super::settings::Category::ALL.get(idx as usize).copied() {
+                    self.settings_select_category(category, cx);
+                }
+            }
             Command::OpenBatchTasks => self.open_batch_tool(cx),
             Command::PreviewBatchTemplate(id) => {
                 if let Some(search) = search {
@@ -1760,6 +1862,21 @@ impl ShelluneView {
             Command::CycleMotion => self.cycle_motion(cx),
             Command::CycleTextSize => {
                 self.workspace.cycle_text_size();
+                self.persist_preferences();
+                cx.notify();
+            }
+            Command::ZoomIn => {
+                self.workspace.zoom_in();
+                self.persist_preferences();
+                cx.notify();
+            }
+            Command::ZoomOut => {
+                self.workspace.zoom_out();
+                self.persist_preferences();
+                cx.notify();
+            }
+            Command::ResetZoom => {
+                self.workspace.reset_zoom();
                 self.persist_preferences();
                 cx.notify();
             }

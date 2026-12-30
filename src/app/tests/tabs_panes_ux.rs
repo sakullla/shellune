@@ -45,6 +45,71 @@ async fn palette_never_runs_or_moves_a_result_while_choosing_an_ime_candidate(
             .as_deref(),
         Some("web")
     );
+    // R8: Redundant scope segmented bar is removed from the palette overlay.
+    assert!(cx.debug_bounds("palette.all").is_none());
+    assert!(cx.debug_bounds("palette.connections").is_none());
+
+    // Exact saved host address is NOT blindly suppressed by QuickConnectDirect,
+    // whereas an unknown user@host[:port] puts QuickConnectDirect first.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.set_palette_search("deploy@10.0.0.5".to_owned(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).palette_selected_title())
+            .as_deref(),
+        Some("web"),
+        "exact saved host stays ahead of QuickConnectDirect"
+    );
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.set_palette_search("deploy@10.9.9.9:2222".to_owned(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, app| view.read(app).palette_selected_title())
+            .is_some_and(|title| title.contains("deploy@10.9.9.9:2222")),
+        "unknown quick-connect target stays at index 0"
+    );
+
+    // Settings category search lands directly on the consolidated 8 categories (R3, R8).
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.set_palette_search("> webdav".to_owned(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_, app| view.update(app, |v, _| v.workspace_mut_for_test().destination())),
+        Destination::Settings
+    );
+    assert!(
+        cx.debug_bounds("settings.backup.export").is_some()
+            && cx.debug_bounds("settings.import").is_some(),
+        "Data & Sync category opened via palette"
+    );
+
+    // R1: UiZoomIn / UiZoomOut / UiZoomReset shortcuts step cleanly through the 6 tiers.
+    let initial_zoom =
+        cx.update(|_, app| view.update(app, |v, _| v.workspace_mut_for_test().zoom()));
+    go(cx, crate::app::keymap::UiZoomIn);
+    let zoomed_in = cx.update(|_, app| view.update(app, |v, _| v.workspace_mut_for_test().zoom()));
+    assert!(zoomed_in.percent() > initial_zoom.percent());
+    go(cx, crate::app::keymap::UiZoomReset);
+    assert_eq!(
+        cx.update(|_, app| view.update(app, |v, _| v.workspace_mut_for_test().zoom())),
+        crate::app::theme::Zoom::Regular
+    );
+    go(cx, crate::app::keymap::UiZoomOut);
+    assert_eq!(
+        cx.update(|_, app| view.update(app, |v, _| v.workspace_mut_for_test().zoom())),
+        crate::app::theme::Zoom::Compact
+    );
+    go(cx, crate::app::keymap::UiZoomReset);
 }
 
 /// The commands of a tab row and of a highlight rule stay out of sight until the pointer
@@ -58,6 +123,42 @@ async fn row_commands_appear_with_the_keyboard_and_answer_their_keys(cx: &mut Te
         vec![stored_host("web", "10.0.3.1", 22, "ops", None)],
     );
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+
+    // R8: Saved layout templates are indexed directly in the Cmd/Ctrl+K command palette.
+    {
+        use shellune_core::{PaneNode, PaneTarget, WorkspaceSnapshot, WorkspaceTab};
+        use shellune_storage::templates::{LayoutTemplate, Templates};
+        let tab = WorkspaceTab::new(
+            "Ops Split",
+            PaneNode::leaf(PaneTarget::local(None), Default::default()),
+        )
+        .expect("tab");
+        let snapshot = WorkspaceSnapshot::new(vec![tab], Default::default()).expect("snap");
+        Templates::update(
+            &dir.path(),
+            None,
+            Some(LayoutTemplate {
+                name: "Prod Ops Layout".to_owned(),
+                layout: snapshot,
+            }),
+        )
+        .expect("persist templates");
+    }
+    go(cx, crate::app::actions::OpenPalette);
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.set_palette_search("Prod Ops Layout".to_owned(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).palette_selected_title())
+            .as_deref(),
+        Some("Prod Ops Layout"),
+        "saved layout template indexed directly in command palette"
+    );
+    press_key(cx, "escape");
+
     let first = live_remote(cx, &view);
     let second = live_remote_second(cx, &view, first);
     let tabs = |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).open_tabs());

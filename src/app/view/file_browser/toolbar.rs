@@ -37,6 +37,9 @@ pub(in crate::app::view) enum SwitchFace {
 pub(in crate::app::view) struct BarFit {
     switch: SwitchFace,
     upload_words: bool,
+    /// Whether the follow-CWD toggle fits directly in the single-row top bar (R8).
+    /// When the bar is ultra-narrow (< ~440px), it falls back cleanly to the path row.
+    follow_in_bar: bool,
     /// Close applies here but did not fit, so the menu carries it.
     pub(in crate::app::view) close_folded: bool,
 }
@@ -50,6 +53,7 @@ struct BarNeeds {
     switch_icons: Pixels,
     switch_words: Pixels,
     upload_words: Pixels,
+    follow: bool,
     close: bool,
 }
 
@@ -64,6 +68,7 @@ impl BarFit {
             fits
         };
         let close_folded = needs.close && !take(needs.icon);
+        let follow_in_bar = needs.follow && take(needs.icon);
         let switch = if !take(needs.switch_icons) {
             SwitchFace::Toggle
         } else if take(needs.switch_words - needs.switch_icons) {
@@ -74,6 +79,7 @@ impl BarFit {
         Self {
             switch,
             upload_words: switch == SwitchFace::Words && take(needs.upload_words),
+            follow_in_bar,
             close_folded,
         }
     }
@@ -198,6 +204,7 @@ impl ShelluneView {
             let bar = [
                 &self.files_toolbar_upload_focus,
                 &self.files_toolbar_download_focus,
+                &self.files_follow_focus,
                 &self.files_bar.filter_focus,
                 &self.files_bar.more_focus,
             ];
@@ -404,6 +411,7 @@ impl ShelluneView {
                 - icon,
             upload_words: compact_button_room(strings.transfers_upload, metrics)
                 - metrics.hit_target(),
+            follow: !self.files_failed_for_want_of_sftp(id),
             close,
         }
     }
@@ -411,7 +419,10 @@ impl ShelluneView {
     /// The width the drawer keeps for this row with every command named.
     pub(in crate::app::view) fn files_drawer_bar_room(&self, id: SessionId) -> Pixels {
         let needs = self.files_bar_needs(id, false, px(0.0));
-        needs.fixed + needs.switch_words + needs.upload_words
+        needs.fixed
+            + needs.switch_words
+            + needs.upload_words
+            + if needs.follow { needs.icon } else { px(0.0) }
     }
 
     /// An icon of the command row. Enter and Space are answered by [`Self::files_key`],
@@ -558,6 +569,7 @@ impl ShelluneView {
         // The keyboard's stops of this row are listed with the last column on screen.
         let home = drawn.last().copied().unwrap_or(FileSource::Remote);
         let failed = drawn.contains(&FileSource::Remote) && self.files_remote_failed(id);
+        let follow_in_bar = fit.follow_in_bar;
         let filterable = self.files_can_filter(id);
         let switch = self.files_source_switch(id, fit.switch, cx);
         let upload = if fit.upload_words {
@@ -621,6 +633,9 @@ impl ShelluneView {
             .children(tabs)
             .children(switch)
             .when(!in_drawer && !named, |row| row.child(div().flex_1()))
+            .when(follow_in_bar, |row| {
+                row.child(self.files_follow_button(id, cx))
+            })
             .child(upload)
             .when(failed, |row| {
                 row.child(
@@ -700,10 +715,7 @@ impl ShelluneView {
             .flex_none()
             .items_center()
             .justify_center()
-            .h(metrics.hit_target())
-            .min_w(metrics.hit_target())
-            .px(metrics.space(spacing::NARROW))
-            .gap(metrics.space(spacing::HALF))
+            .size(metrics.hit_target())
             .rounded(metrics.radius_medium())
             .cursor_pointer()
             .when(on && !unreadable, |button| {
@@ -727,9 +739,8 @@ impl ShelluneView {
             .child(
                 div()
                     .debug_selector(move || format!("files.follow.{state}"))
-                    .child(icon(Icon::Follow)),
+                    .child(icon(mark.unwrap_or(Icon::Follow))),
             )
-            .children(mark.map(icon))
     }
 
     /// One column's path row: up, the path, refresh, and the follow switch.
@@ -804,9 +815,10 @@ impl ShelluneView {
                 cx,
                 move |view, cx| view.files_refresh(id, source, cx),
             ))
-            .when(remote && !unavailable, |row| {
-                row.child(self.files_follow_button(id, cx))
-            })
+            .when(
+                remote && !unavailable && !self.files_bar.fit.get().follow_in_bar,
+                |row| row.child(self.files_follow_button(id, cx)),
+            )
     }
 
     /// The path as breadcrumbs that each go back up to that folder (ADR-7).

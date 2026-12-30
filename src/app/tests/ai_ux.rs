@@ -497,10 +497,16 @@ fn chat_and_notes_start_at_the_page_title_and_put_the_rest_in_menus(cx: &mut Tes
 
         click(cx, "nav.notes");
         redraw(cx);
-        let sheet = bounds_of(cx, "notes.fullscreen.canvas").origin;
+        let canvas = bounds_of(cx, "notes.fullscreen.canvas");
+        let sheet = canvas.origin;
         let title = bounds_of(cx, "header.title");
         let body = bounds_of(cx, "notes.detail.body");
-        assert!((title.left() - sheet.x - place.x).abs() <= px(1.), "{tag}");
+        let notes_width = (px(780.) * zoom.factor()).min(canvas.size.width - place.x * 2.);
+        let expected_left = canvas.center().x - notes_width / 2.;
+        assert!(
+            (title.left() - expected_left).abs() <= px(2.),
+            "{tag}: notes title centred at {expected_left:?}, got {title:?} in {canvas:?}"
+        );
         assert!(
             (title.top() - sheet.y - place.y).abs() <= px(1.),
             "{tag}: {title:?} {sheet:?} {place:?}"

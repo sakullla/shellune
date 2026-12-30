@@ -53,7 +53,6 @@ pub(super) struct BottomDrawerDrag {
 pub(super) fn drawer_header_height(metrics: theme::Metrics) -> Pixels {
     metrics.compact_control_height()
         + metrics.space(spacing::HALF) * 2.0
-        + metrics.space(spacing::HAIRLINE) * 2.0
         + px(DRAWER_HANDLE_LINE) * 3.0
 }
 
@@ -374,7 +373,7 @@ impl ShelluneView {
                     .bg(theme::swatch(if dragging {
                         palette::ACCENT
                     } else {
-                        palette::BORDER_STRONG
+                        palette::BORDER
                     })),
             )
     }
@@ -566,7 +565,7 @@ impl ShelluneView {
             .px(metrics.space(spacing::TIGHT))
             .bg(theme::swatch(palette::CHROME))
             .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(|| "bottom_drawer.header".to_owned())
             .child(
                 div()
