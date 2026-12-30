@@ -1105,6 +1105,7 @@ impl ShelluneView {
             Some(actions.into_any_element()),
             metrics,
         )
+        .px(self.page_margin())
     }
 
     fn submit_provider_models(&mut self, cx: &mut Context<Self>) {

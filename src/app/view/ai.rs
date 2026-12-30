@@ -7664,7 +7664,7 @@ impl ShelluneView {
         let page = self.page_sheet_width(self.workbench_left_inline_width());
         metrics
             .scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH)
-            .min(page - metrics.space(components::PAGE_MARGIN) * 2.0)
+            .min(page - self.page_margin() * 2.0)
     }
 
     /// One part of the full page - its notices, its errors, its composer - in the centred
@@ -9013,7 +9013,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     // The place of every full page's title (`components::page_header`).
-                    .px(metrics.space(components::PAGE_MARGIN))
+                    .px(self.page_margin())
                     .pt(metrics.space(components::PAGE_MARGIN))
                     .pb(components::page_title_gap(metrics))
                     .debug_selector(|| "ai.thread_bar".to_owned())

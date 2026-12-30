@@ -101,7 +101,7 @@ const FILTER_PANEL_WIDTH: f32 = 380.0;
 /// Centered max width for the optional spacious 2–3 column Home grid mode before zoom
 /// (wide enough for 3 tiles of `SPACIOUS_GRID_MIN_WIDTH = 420px` plus `16px` gaps and
 /// page margins on 4K displays, R2).
-const HOME_GRID_MAX_WIDTH: f32 = 1380.0;
+const HOME_GRID_MAX_WIDTH: f32 = 1400.0;
 
 /// The widest the welcome's words run before they wrap.
 const WELCOME_WORDS_MAX_WIDTH: f32 = 460.0;
@@ -1082,7 +1082,7 @@ impl ShelluneView {
         let left_width = self.workbench_left_inline_width();
         let content_width =
             (self.viewport_width - left_width).min(metrics.scale(self.home_content_max_width()));
-        (content_width - metrics.space(components::PAGE_MARGIN * 2.0)).max(px(0.0))
+        (content_width - self.page_margin() * 2.0).max(px(0.0))
     }
 
     /// The keyboard counts the direct preview first. It wraps independently
@@ -2233,7 +2233,7 @@ impl ShelluneView {
             .min_w_0()
             .when(!short, |body| body.min_h_0())
             .gap(metrics.space(spacing::SNUG))
-            .px(metrics.space(components::PAGE_MARGIN))
+            .px(self.page_margin())
             // The list goes on to the foot of the window, and each line ends with a gap.
             .pt(metrics.roomy(spacing::SNUG, spacing::BASE))
             .children(
@@ -2502,6 +2502,7 @@ impl ShelluneView {
             Some(actions.into_any_element()),
             metrics,
         )
+        .px(self.page_margin())
     }
 
     /// The one search over the list, with the filter behind its icon.
@@ -2572,7 +2573,7 @@ impl ShelluneView {
             .gap(metrics.space(spacing::TIGHT))
             .w_full()
             .min_w_0()
-            .px(metrics.space(components::PAGE_MARGIN))
+            .px(self.page_margin())
             .child(search)
             .when(has_records || narrowing, |row| row.child(filter))
     }

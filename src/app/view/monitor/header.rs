@@ -113,13 +113,17 @@ impl ShelluneView {
             .children(name)
             .children(status)
             .children(wide.then(|| controls.take()).flatten());
+        let page_margin = self.page_margin();
         header
-            .child(components::page_header(
-                ux.panel_title,
-                Some(beside.into_any_element()),
-                Some(dock.into_any_element()),
-                metrics,
-            ))
+            .child(
+                components::page_header(
+                    ux.panel_title,
+                    Some(beside.into_any_element()),
+                    Some(dock.into_any_element()),
+                    metrics,
+                )
+                .px(page_margin),
+            )
             .children(state.map(|state| {
                 div()
                     .flex()
@@ -128,7 +132,7 @@ impl ShelluneView {
                     .items_center()
                     .justify_between()
                     .gap(metrics.space(spacing::HAIRLINE))
-                    .px(metrics.space(components::PAGE_MARGIN))
+                    .px(page_margin)
                     .pb(metrics.space(spacing::SNUG))
                     .debug_selector(|| "monitor.tab_row".to_owned())
                     .child(self.monitor_sub_tab_bar(state, None, metrics, cx))

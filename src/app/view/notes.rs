@@ -4789,15 +4789,16 @@ impl ShelluneView {
     /// Whether the list and the current document fit beside the full sidebar. Where they
     /// do not, the sidebar folds to its icons and opens over the page.
     pub(super) fn notes_fit_beside_sidebar(&self) -> bool {
-        let detail = if self.notes_panel.editor.is_some() {
-            NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH + 2.0 * components::PAGE_MARGIN
-        } else {
-            NOTES_READER_MIN_WIDTH
-        };
         let metrics = self.metrics();
-        self.page_sheet_width(
-            metrics.scale(crate::app::workbench::WorkbenchLeftState::EXPANDED_WIDTH),
-        ) >= metrics.scale(NOTES_LIST_WIDTH + detail)
+        let detail = if self.notes_panel.editor.is_some() {
+            metrics.scale(NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH) + self.page_margin() * 2.0
+        } else {
+            metrics.scale(NOTES_READER_MIN_WIDTH)
+        };
+        self.page_sheet_width(crate::app::workbench::WorkbenchLeftState::scaled_width(
+            crate::app::workbench::WorkbenchLeftMode::Expanded,
+            metrics,
+        )) >= metrics.scale(NOTES_LIST_WIDTH) + detail
     }
 
     /// The width of the full page's document beside the list, inside its margins.
@@ -4809,7 +4810,7 @@ impl ShelluneView {
         } else {
             metrics.scale(NOTES_LIST_WIDTH)
         };
-        sheet - list - metrics.scale(2.0 * components::PAGE_MARGIN)
+        sheet - list - self.page_margin() * 2.0
     }
 
     /// The width the editor's row of scope and tags is sure to have, before it is laid out:
@@ -4820,9 +4821,7 @@ impl ShelluneView {
             self.right_dock_tool_width(crate::app::workbench::DockTool::Notes)
                 - metrics.scale(2.0 * spacing::SNUG)
         } else if full_page {
-            // The page's margins follow the density as well as the zoom.
-            let margins = 2.0 * components::PAGE_MARGIN;
-            (self.notes_document_width() + metrics.scale(margins) - metrics.space(margins))
+            self.notes_document_width()
                 .min(metrics.scale(NOTES_DOC_MAX_WIDTH))
         } else {
             let margin = metrics.scale(spacing::LOOSE).min(px(spacing::BASE));
@@ -4990,7 +4989,7 @@ impl ShelluneView {
         if let Some(editor) = editing {
             workspace_body = workspace_body.child(
                 canvas
-                    .px(metrics.space(components::PAGE_MARGIN))
+                    .px(self.page_margin())
                     .pt(metrics.space(components::PAGE_MARGIN))
                     .pb(metrics.space(spacing::TIGHT))
                     .child(self.notes_editor_view(
@@ -5484,7 +5483,7 @@ impl ShelluneView {
             // The page's one ground. The search starts level with the page's title, and a
             // row's words, inside its own padding, at the page's margin (R4, R7).
             .bg(theme::swatch(super::PAGE_FLOOR))
-            .px(metrics.space(components::PAGE_MARGIN - spacing::SNUG))
+            .px((self.page_margin() - metrics.space(spacing::SNUG)).max(px(0.0)))
             .pt(metrics.space(components::PAGE_MARGIN))
             .pb(metrics.space(spacing::SNUG))
             .gap(metrics.space(spacing::TIGHT))
@@ -7592,9 +7591,7 @@ impl ShelluneView {
             count_markdown_find_matches(blocks_for_detail, &self.notes_panel.find_query);
         let find_bar = self.notes_panel.find_open.then(|| {
             self.notes_find_bar(total_matches, cx)
-                .when(fit == NotesFit::Workspace, |bar| {
-                    bar.px(metrics.space(components::PAGE_MARGIN))
-                })
+                .when(fit == NotesFit::Workspace, |bar| bar.px(self.page_margin()))
         });
 
         // Keep confirmations beside the controls that requested them, even
@@ -7961,8 +7958,7 @@ impl ShelluneView {
             .min_h_0()
             .items_start()
             .when(workspace, |pane| {
-                pane.px(metrics.space(components::PAGE_MARGIN))
-                    .pb(metrics.space(spacing::BASE))
+                pane.px(self.page_margin()).pb(metrics.space(spacing::BASE))
             })
             .when(fit == NotesFit::SidePanel, |pane| {
                 pane.px(metrics.space(spacing::HAIRLINE))

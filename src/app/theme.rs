@@ -3087,7 +3087,6 @@ impl Metrics {
     /// Scales a sidebar column width by [`Zoom`] and lets it breathe with
     /// [`EffectiveDensity::chrome_factor`] on wide/4K displays without crushing below
     /// the zoom-scaled baseline in Compact mode (R1).
-    #[allow(dead_code)]
     #[must_use]
     pub fn sidebar_width(self, base: f32) -> Pixels {
         let factor = self.density.chrome_factor().max(1.0);

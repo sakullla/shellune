@@ -328,10 +328,19 @@ impl WorkspaceTab {
 
     const fn item(self) -> Item {
         match self {
-            Self::Ai => Item::AiProviders,
+            Self::Ai => Item::Modules,
             Self::Policy => Item::ToolPermissions,
             Self::LocalMcp => Item::McpServer,
             Self::ExternalMcp => Item::ExternalMcp,
+        }
+    }
+
+    fn nav_id(self) -> &'static str {
+        match self {
+            Self::Ai => Item::AiProviders.id(),
+            Self::Policy => Item::ToolPermissions.id(),
+            Self::LocalMcp => Item::McpServer.id(),
+            Self::ExternalMcp => Item::ExternalMcp.id(),
         }
     }
 
@@ -1299,7 +1308,7 @@ impl ShelluneView {
             .overflow_x_hidden()
             .child(
                 components::centered_page_column(components::PAGE_SETTINGS_MAX_WIDTH, metrics)
-                    .px(metrics.space(components::PAGE_MARGIN))
+                    .px(self.page_margin())
                     .pb(
                         metrics.space(if self.settings_nav.shows_item(Item::HostTrust) {
                             spacing::BASE
@@ -1521,7 +1530,7 @@ impl ShelluneView {
             .min_w_0()
             .child(
                 components::centered_page_column(components::PAGE_SETTINGS_MAX_WIDTH, metrics)
-                    .px(metrics.space(components::PAGE_MARGIN))
+                    .px(self.page_margin())
                     .child(content),
             )
     }
@@ -1602,6 +1611,7 @@ impl ShelluneView {
             Some(actions.into_any_element()),
             metrics,
         )
+        .px(self.page_margin())
     }
 
     /// Clean single-row tabs inside `AI & MCP` (AI assistant / Permissions / Local MCP /
@@ -1651,12 +1661,12 @@ impl ShelluneView {
                 .position(|candidate| *candidate == page)
                 .expect("tab item belongs to Workspace");
             let selected = active_tab == tab;
-            let key = format!("settings.ai.nav.{}", page.id());
+            let key = format!("settings.ai.nav.{}", tab.nav_id());
             track = track.child(
                 components::page_tab(tab.label(locale), selected, metrics)
                     .id(SharedString::from(key.clone()))
                     .debug_selector(move || key.clone())
-                    .tooltip(components::tooltip(page.label(locale)))
+                    .tooltip(components::tooltip(tab.label(locale)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.remember_ai_provider_editor_focus(window, cx);
                         this.settings_select_item(category, idx, cx);
@@ -3050,7 +3060,7 @@ impl ShelluneView {
         ];
         let advanced_groups: [(&'static str, &[Item]); 2] = [
             (
-                ux.settings_terminal_group_cursor_buffer,
+                minimal.settings_terminal_group_rendering_buffer,
                 &[
                     Item::FontLigatures,
                     Item::TerminalPadding,

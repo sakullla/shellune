@@ -287,7 +287,8 @@ impl ShelluneView {
             None,
             Some(close.into_any_element()),
             metrics,
-        );
+        )
+        .px(self.page_margin());
         // A resumed reboot only reads the boot ID. Do not ask for another
         // reboot when every selected host has already reached that checkpoint.
         let first = task

@@ -73,7 +73,7 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.space(spacing::TIGHT))
-                .px(metrics.space(components::PAGE_MARGIN))
+                .px(self.page_margin())
                 .pb(metrics.space(if low { spacing::HALF } else { spacing::SNUG }))
                 .children(switch)
                 .children(overview)
@@ -142,7 +142,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::SNUG))
-            .px(metrics.space(components::PAGE_MARGIN))
+            .px(self.page_margin())
             .pb(metrics.space(spacing::BASE))
     }
 

@@ -1020,7 +1020,8 @@ impl ShelluneView {
                 .flex_1()
                 .size_full()
                 .bg(theme::swatch(super::PAGE_FLOOR))
-                .p(metrics.space(components::PAGE_MARGIN))
+                .px(self.page_margin())
+                .py(metrics.space(components::PAGE_MARGIN))
                 .debug_selector(|| "logs.browser".to_owned())
                 .child(components::empty_state(
                     Icon::Clock,
@@ -1050,12 +1051,14 @@ impl ShelluneView {
             .debug_selector(|| "logs.close".to_owned())
             .tooltip(components::tooltip(ux.tool_close))
             .on_click(cx.listener(|view, _, _, cx| view.close_session_logs(cx)));
+        let page_margin = self.page_margin();
         let header = components::page_header(
             ux.terminal_log_history.trim_end_matches('…'),
             count,
             Some(close.into_any_element()),
             metrics,
-        );
+        )
+        .px(page_margin);
         let muted = theme::swatch(palette::TEXT_SECONDARY);
         let caption = || {
             div()
@@ -1290,14 +1293,11 @@ impl ShelluneView {
                     .flex_col()
                     .flex_1()
                     .w_full()
-                    .max_w(
-                        metrics.scale(RECORDS_MAX_WIDTH)
-                            + metrics.space(components::PAGE_MARGIN) * 2.0,
-                    )
+                    .max_w(metrics.scale(RECORDS_MAX_WIDTH) + page_margin * 2.0)
                     .mx_auto()
                     .min_w_0()
                     .min_h_0()
-                    .px(metrics.space(components::PAGE_MARGIN))
+                    .px(page_margin)
                     .pb(metrics.space(spacing::SNUG))
                     .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
                     .child(bar)
@@ -1318,7 +1318,7 @@ impl ShelluneView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(metrics.space(components::PAGE_MARGIN))
+                    .px(page_margin)
                     .pb(metrics.space(spacing::SNUG))
                     .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
                     .child(
@@ -1658,7 +1658,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .min_h_0()
-                    .px(metrics.space(components::PAGE_MARGIN))
+                    .px(page_margin)
                     .pb(metrics.space(spacing::BASE))
                     .child(container.child(viewer))
                     .into_any_element()

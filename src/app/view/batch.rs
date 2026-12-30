@@ -1542,6 +1542,7 @@ impl ShelluneView {
             Some(actions.into_any_element()),
             metrics,
         )
+        .px(self.page_margin())
     }
 
     fn batch_page_close(
@@ -2287,7 +2288,7 @@ impl ShelluneView {
         let ux = copy::ux();
         let metrics = self.metrics();
         let offered = self.batch_history_filters();
-        let room = self.batch_sheet_width() - metrics.space(components::PAGE_MARGIN) * 2.0;
+        let room = self.batch_sheet_width() - self.page_margin() * 2.0;
         let labels = offered
             .iter()
             .map(|&state| run_state_text(state, ux))

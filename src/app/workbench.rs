@@ -153,20 +153,9 @@ impl WorkbenchLeftState {
         self.overlay_open && !place.chrome_hidden && place.categories && place.narrow
     }
 
-    /// Inline logical width reserved by the left sidebar (before scaling).
-    #[must_use]
-    pub const fn width_for_mode(mode: WorkbenchLeftMode) -> f32 {
-        match mode {
-            WorkbenchLeftMode::Expanded => Self::EXPANDED_WIDTH,
-            WorkbenchLeftMode::Rail => Self::RAIL_WIDTH,
-            WorkbenchLeftMode::Hidden => 0.0,
-        }
-    }
-
     /// Scaled inline width of the left sidebar for `mode`, letting the expanded column
     /// breathe with [`crate::app::theme::EffectiveDensity::chrome_factor`] on wide/4K
     /// displays while keeping the icon rail compact (R1).
-    #[allow(dead_code)]
     #[must_use]
     pub fn scaled_width(mode: WorkbenchLeftMode, metrics: Metrics) -> Pixels {
         match mode {

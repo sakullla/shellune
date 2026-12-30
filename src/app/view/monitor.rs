@@ -2068,10 +2068,16 @@ impl ShelluneView {
         if self.workspace.destination() == Destination::Monitor {
             self.viewport_width
                 - self.workbench_left_inline_width()
-                - monitor_page_inset(metrics) * 2.0
+                - self.monitor_page_inset(metrics) * 2.0
         } else {
             self.right_dock_tool_width(DockTool::Monitor)
         }
+    }
+
+    /// How much further in the content of the full screen starts than that of the panel, so
+    /// that its words stand under the page's title (R1, R7).
+    fn monitor_page_inset(&self, metrics: Metrics) -> Pixels {
+        (self.page_margin() - metrics.space(spacing::SNUG)).max(px(0.0))
     }
 
     /// Whether the cards stand in two columns (R8).
@@ -2353,9 +2359,7 @@ impl ShelluneView {
                     div()
                         .flex_1()
                         .p(metrics.space(spacing::SNUG))
-                        .when(fullscreen, |hint| {
-                            hint.px(metrics.space(components::PAGE_MARGIN))
-                        })
+                        .when(fullscreen, |hint| hint.px(self.page_margin()))
                         .whitespace_normal()
                         .text_size(metrics.label_size())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -2401,7 +2405,7 @@ impl ShelluneView {
             .min_w_0()
             .min_h_0()
             .when(fullscreen, |content| {
-                content.px(monitor_page_inset(metrics))
+                content.px(self.monitor_page_inset(metrics))
             });
         if let Some(state) = self.monitor.get(session_id) {
             if state.open_dropdown == Some(MonitorDropdown::Interval) {
@@ -3930,12 +3934,6 @@ fn monitor_placeholders(rows: usize, metrics: Metrics) -> Div {
         );
     }
     column
-}
-
-/// How much further in the content of the full screen starts than that of the panel, so
-/// that its words stand under the page's title (R7).
-fn monitor_page_inset(metrics: Metrics) -> Pixels {
-    metrics.space(components::PAGE_MARGIN - spacing::SNUG)
 }
 
 fn monitor_state_label(label: impl Into<SharedString>, tone: Tone, metrics: Metrics) -> Div {

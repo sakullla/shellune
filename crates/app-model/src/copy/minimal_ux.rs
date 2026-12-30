@@ -30,6 +30,7 @@ locale_table! {
         settings_advanced_heading: "Advanced settings", "高级设置";
         settings_advanced_show: "Show advanced", "展开高级设置";
         settings_advanced_hide: "Hide advanced", "收起高级设置";
+        settings_terminal_group_rendering_buffer: "Rendering & scrollback", "渲染与缓冲区";
         settings_preview_show: "Show preview", "显示预览";
         settings_preview_hide: "Hide preview", "隐藏预览";
         settings_workspace_tab_ai: "AI assistant", "AI 助手";

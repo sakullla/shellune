@@ -1482,15 +1482,19 @@ impl ShelluneView {
         } else {
             components::PAGE_LIST_MAX_WIDTH
         };
+        let page_margin = self.page_margin();
         let column = components::centered_page_column(max_width, metrics)
             .flex_1()
             .min_h_0()
-            .child(components::page_header(
-                strings.vault_nav_title,
-                state,
-                Some(toolbar_right.into_any_element()),
-                metrics,
-            ))
+            .child(
+                components::page_header(
+                    strings.vault_nav_title,
+                    state,
+                    Some(toolbar_right.into_any_element()),
+                    metrics,
+                )
+                .px(page_margin),
+            )
             .child(
                 div()
                     .id("home.vault.scroll")
@@ -1503,7 +1507,7 @@ impl ShelluneView {
                     .when(!independent_split, |col| {
                         col.overflow_y_scroll().overflow_x_hidden()
                     })
-                    .px(metrics.space(components::PAGE_MARGIN))
+                    .px(page_margin)
                     // Beside each other the list goes on to the foot of the window, and
                     // the card of the open record keeps its own margin.
                     .when(!independent_split, |col| {

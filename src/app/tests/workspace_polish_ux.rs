@@ -184,10 +184,30 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
                 sidebar.origin.x <= px(0.5),
                 "{tag}: unified Home sidebar starts at x=0 with no stacked second rail ({sidebar:?})"
             );
+            let expected_sidebar = cx.update(|_, app| {
+                crate::app::workbench::WorkbenchLeftState::scaled_width(
+                    WorkbenchLeftMode::Expanded,
+                    view.read(app).metrics_for_test(),
+                )
+            });
+            assert!(
+                (sidebar.size.width - expected_sidebar).abs() <= px(1.0),
+                "{tag}: expanded sidebar scales with density/zoom ({sidebar:?} vs {expected_sidebar:?})"
+            );
             assert_within_width(sidebar, viewport, &format!("{tag} home.sidebar"));
             let search = bounds_of(cx, "hosts.toolbar");
             let title = bounds_of(cx, "header.title");
             let header = bounds_of(cx, "page.header");
+            let expected_margin = cx.update(|_, app| {
+                crate::app::components::page_horizontal_margin(
+                    viewport.width,
+                    view.read(app).metrics_for_test(),
+                )
+            });
+            assert!(
+                ((title.left() - header.left()) - expected_margin).abs() <= px(1.5),
+                "{tag}: page header margin follows viewport breakpoint ({title:?} vs {header:?}, expected={expected_margin:?})"
+            );
             let max_col = cx.update(|_, _| {
                 crate::app::theme::metrics().scale(crate::app::components::PAGE_LIST_MAX_WIDTH)
             });
@@ -242,6 +262,88 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
             }
         }
     }
+
+    // 1b. R1 regression: 150% zoom segmented controls on 1920x1080, 720x480, and a narrow
+    // wrap viewport keep every segment inside its track bounds (single-row on 1920x1080,
+    // cleanly wrapped with enclosed track background/border when `floor > cap`), and
+    // WorkspaceTab::Ai returns to the top (`Item::Modules`).
+    for (viewport, density, expect_single_row, label) in [
+        (
+            size(px(1920.0), px(1080.0)),
+            UiDensity::Auto,
+            true,
+            "1920x1080@150%",
+        ),
+        (
+            size(px(720.0), px(480.0)),
+            UiDensity::Auto,
+            false,
+            "720x480@150%",
+        ),
+        (
+            size(px(520.0), px(480.0)),
+            UiDensity::Comfortable,
+            false,
+            "520x480@150%-wrap",
+        ),
+    ] {
+        cx.simulate_resize(viewport);
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_theme_choice_for_test(ThemeChoice::Dark, cx);
+                view.workspace_mut_for_test().set_locale(Locale::English);
+                view.set_zoom_for_test(Zoom::ExtraLarge, cx);
+                view.set_ui_density_for_test(density, cx);
+            });
+        });
+        go(cx, GoToSettings);
+        redraw(cx);
+        for (track_id, count) in [("settings.density", 4usize), ("settings.zoom", 6usize)] {
+            scroll_wholly_into_view(cx, "settings.scroll", track_id);
+            redraw(cx);
+            let track = bounds_of(cx, track_id);
+            assert_within_width(track, viewport, &format!("{label} {track_id}"));
+            let first = bounds_of(cx, &format!("{track_id}.0"));
+            for idx in 0..count {
+                let btn = bounds_of(cx, &format!("{track_id}.{idx}"));
+                assert!(
+                    btn.left() >= track.left() - px(1.0)
+                        && btn.right() <= track.right() + px(1.0)
+                        && btn.top() >= track.top() - px(1.0)
+                        && btn.bottom() <= track.bottom() + px(1.0),
+                    "{label}: {track_id}.{idx} ({btn:?}) must stay completely inside track ({track:?})"
+                );
+                if expect_single_row {
+                    assert!(
+                        (btn.top() - first.top()).abs() <= px(1.5),
+                        "{label}: {track_id}.{idx} ({btn:?}) stays on one row with {track_id}.0 ({first:?})"
+                    );
+                }
+            }
+        }
+    }
+    // Switching back to WorkspaceTab::Ai from Local MCP reveals the top of Workspace (`Item::Modules`).
+    cx.simulate_resize(size(px(1280.0), px(720.0)));
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_zoom_for_test(Zoom::Regular, cx);
+            view.set_ui_density_for_test(UiDensity::Auto, cx);
+        });
+    });
+    redraw(cx);
+    click(cx, "settings.category.workspace");
+    redraw(cx);
+    click(cx, "settings.ai.nav.mcp-server");
+    redraw(cx);
+    click(cx, "settings.ai.nav.ai-providers");
+    redraw(cx);
+    let scroll_bounds = bounds_of(cx, "settings.scroll");
+    let modules_group = bounds_of(cx, "settings.card.modules");
+    assert!(
+        modules_group.top() >= scroll_bounds.top() - px(1.0)
+            && modules_group.bottom() <= scroll_bounds.bottom() + px(1.0),
+        "clicking settings.ai.nav.ai-providers reveals Optional modules at top ({modules_group:?} in {scroll_bounds:?})"
+    );
 
     // 2. Terminal + Concurrent Right Dock (Monitor + AI) + Bottom Drawer across all 4 viewports.
     cx.simulate_resize(size(px(1920.0), px(1080.0)));
@@ -782,9 +884,11 @@ async fn one_sidebar_switches_pages_and_lists_the_categories_of_each(cx: &mut Te
                 },
             );
             assert!(column.left() <= px(0.5), "{tag}");
+            let expected_width =
+                crate::app::workbench::WorkbenchLeftState::scaled_width(Expanded, metrics);
             assert!(
-                (column.size.width - metrics.scale(232.0)).abs() < px(1.0),
-                "{tag}"
+                (column.size.width - expected_width).abs() < px(1.0),
+                "{tag}: {column:?} vs {expected_width:?}"
             );
             assert!(column.bottom() <= window.height + px(0.5), "{tag}");
             if wide {

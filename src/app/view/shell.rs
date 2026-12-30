@@ -53,10 +53,6 @@ const BAR_ICON_SIZE: f32 = 30.0;
 /// between two session tabs that are neither current.
 pub(super) const TAB_RULE_HEIGHT: f32 = 16.0;
 
-/// The padding a segmented control's floor reserves on each side: the track's own
-/// padding and a pixel of rounding room.
-const SEGMENTED_FLOOR_PADDING: f32 = 3.0;
-
 /// The logical room the bottom bar keeps for the session's status and address before
 /// any of its controls is drawn (R2).
 const STATUS_ROOM: f32 = 200.0;
@@ -2037,24 +2033,30 @@ impl ShelluneView {
         pick: impl Fn(&mut Self, usize, &mut Context<Self>) + Clone + 'static,
     ) -> Div {
         let metrics = self.metrics();
-        // The track's own floor is the sum of its segments' floors, capped at what a
-        // settings row has at the minimum window. Without it the track measured its
-        // labels' natural widths, which are narrower than the floors of short labels
-        // ("Full"), and the last segment wrapped under the others in a wide window.
+        // The track's own floor is the sum of its segments' floors, measured against the
+        // actual settings row width for this viewport. Without a floor the track measured its
+        // labels' natural widths, which are narrower than the floors of short labels ("Full"),
+        // and the last segment wrapped under the others. When the viewport is genuinely too
+        // narrow for one row, `segmented_lines` keeps a definite width so flex-wrap encloses
+        // every wrapped row inside the track's background and border.
+        let track_pad = metrics.space(spacing::HALF);
         let floor = options
             .iter()
             .map(|(label, _)| components::segment_reserved_width(label, metrics))
             .fold(px(0.0), |sum, width| sum + width)
-            + metrics.space(spacing::HALF) * options.len().saturating_sub(1) as f32
-            + metrics.scale(SEGMENTED_FLOOR_PADDING) * 2.0
+            + track_pad * options.len().saturating_sub(1) as f32
+            + track_pad * 2.0
             + px(components::HAIRLINE_WIDTH * 2.0);
-        let cap = components::settings_row_content_cap(metrics);
+        let cap = components::settings_row_content_cap_for_viewport(
+            self.viewport_width,
+            self.workbench_left_inline_width(),
+            metrics,
+        );
         let mut control = if floor <= cap {
-            components::segmented(metrics)
+            components::segmented(metrics).min_w(floor)
         } else {
-            components::segmented_lines(metrics).w_auto()
+            components::segmented_lines(metrics).w(cap)
         }
-        .min_w(floor.min(cap))
         .debug_selector(move || id.to_owned());
         let count = options.len();
         for (index, (label, selected)) in options.into_iter().enumerate() {

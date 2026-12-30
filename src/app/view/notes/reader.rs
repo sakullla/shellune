@@ -79,7 +79,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .when(workspace, |row| {
-                row.px(metrics.space(components::PAGE_MARGIN))
+                row.px(self.page_margin())
                     .pt(metrics.space(components::PAGE_MARGIN))
                     .pb(components::page_title_gap(metrics))
             })

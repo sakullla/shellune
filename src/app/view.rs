@@ -5327,10 +5327,7 @@ impl ShelluneView {
         // applied: launch, restore and the sync read all land on 100%, so a window that
         // is already at 90% or 115% does not keep it when the file says 200.
         if let Some(percent) = saved.text_size {
-            let zoom = theme::Zoom::ALL
-                .into_iter()
-                .find(|zoom| zoom_percent(*zoom) == percent)
-                .unwrap_or_default();
+            let zoom = theme::Zoom::from_percent(percent).unwrap_or_default();
             self.workspace.set_zoom(zoom);
         }
         if let Some(motion) = saved.motion.as_deref().and_then(|value| match value {
@@ -33310,11 +33307,7 @@ pub fn saved_zoom() -> theme::Zoom {
     let (saved, _problem) = PreferencesStore::at(default_store().root()).load_reported();
     saved
         .text_size
-        .and_then(|percent| {
-            theme::Zoom::ALL
-                .into_iter()
-                .find(|zoom| zoom_percent(*zoom) == percent)
-        })
+        .and_then(theme::Zoom::from_percent)
         .unwrap_or_default()
 }
 

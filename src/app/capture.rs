@@ -76,7 +76,7 @@ const USAGE: &str = "\
 usage: shellune --ui-capture [--list] [--quick] [--out <directory>]
                              [--theme dark|light|both] [--language en|zh] [--size <width>[x<height>]]
                              [--only <pattern>[,<pattern>...]] [--viewport <width>x<height>]
-                             [--density auto|compact|regular|comfortable] [--zoom 90|100|115]
+                             [--density auto|compact|regular|comfortable] [--zoom 90|100|115|125|135|150]
 
   --list                print the scenarios and their shots as JSON, capture nothing
   --quick               run the three-page preview (also the default)
@@ -88,7 +88,7 @@ usage: shellune --ui-capture [--list] [--quick] [--out <directory>]
                         repeat the flag to keep more than one
   --viewport <w>x<h>    override logical desktop dimensions (up to 4096x4096)
   --density <preset>    override spacing with auto, compact, regular or comfortable
-  --zoom <percent>      override the text size with 90, 100 or 115
+  --zoom <percent>      override the text size with 90, 100, 115, 125, 135 or 150
   --only <pattern>      keep the scenarios whose id matches (glob: * and ?); repeat or
                         separate with commas
 

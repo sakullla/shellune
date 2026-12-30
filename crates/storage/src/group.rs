@@ -108,6 +108,9 @@ pub enum GroupError {
     /// The tree file could not be written.
     #[error("{0}")]
     Persist(PersistError),
+    /// Moving, renaming, or deleting a group would create a circular jump-host chain (R5).
+    #[error("{0}")]
+    JumpCycle(String),
     /// The hosts were written and the tree was not; the hosts were put back.
     #[error("the group change could not be saved: {failed}; the saved hosts were {restored}")]
     HalfWritten {
@@ -287,6 +290,7 @@ impl GroupService {
         {
             next_groups.insert(destination)?;
         }
+        check_new_jump_cycles(hosts, groups, &next_hosts, &next_groups)?;
         let labels_without_group = next_hosts.legacy_group_labels();
         self.commit(&next_hosts, &next_groups)?;
         Ok(GroupUpdate {
@@ -314,6 +318,7 @@ impl GroupService {
         next_groups.rename(from, to)?;
         let mut next_hosts = hosts.clone();
         let moved = next_hosts.rename_group_paths(from, to)?;
+        check_new_jump_cycles(hosts, groups, &next_hosts, &next_groups)?;
         let labels_without_group = next_hosts.legacy_group_labels();
         self.commit(&next_hosts, &next_groups)?;
         Ok(GroupUpdate {
@@ -398,6 +403,7 @@ impl GroupService {
         {
             next_groups.insert(destination)?;
         }
+        check_new_jump_cycles(hosts, groups, &next_hosts, &next_groups)?;
         let labels_without_group = next_hosts.legacy_group_labels();
         self.commit(&next_hosts, &next_groups)?;
         Ok((
@@ -430,6 +436,27 @@ impl GroupService {
         }
         Ok(())
     }
+}
+
+/// Rejects group reassignments that newly introduce a cross-group jump-host cycle (R5).
+fn check_new_jump_cycles(
+    prev_hosts: &HostBook,
+    prev_groups: &GroupBook,
+    next_hosts: &HostBook,
+    next_groups: &GroupBook,
+) -> Result<(), GroupError> {
+    for host in next_hosts.hosts() {
+        if let Some(fault @ shellune_core::JumpFault::Cycle { .. }) =
+            next_hosts.connection_jump_fault_with_groups(next_groups, host.id())
+            && !matches!(
+                prev_hosts.connection_jump_fault_with_groups(prev_groups, host.id()),
+                Some(shellune_core::JumpFault::Cycle { .. })
+            )
+        {
+            return Err(GroupError::JumpCycle(fault.message().to_owned()));
+        }
+    }
+    Ok(())
 }
 
 /// Puts a file back to the bytes it held, or removes it when it did not exist.

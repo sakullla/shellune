@@ -1035,6 +1035,7 @@ def self_test() -> int:
         assert round_key(True, None, None, None) == "quick"
         assert round_key(False, "light", None, None) == "theme-light"
         assert round_key(False, None, None, None, "zh", "115") == "language-zh+zoom-115"
+        assert round_key(False, None, None, None, "en", "150") == "language-en+zoom-150"
         assert round_key(False, None, ["1536x864"], None) == "size-1536x864"
         assert round_key(False, "dark", None, ["home-hosts"]) == "theme-dark+only-home-hosts"
         long_key = round_key(False, None, None, ["a" * 40, "b" * 40])
@@ -1062,11 +1063,18 @@ def self_test() -> int:
         assert newer_source(root, binary) is None
         os.utime(source, (2 ** 31, 2 ** 31))
         assert newer_source(root, binary) == source
+    parser = build_parser()
+    for percent in ZOOM_CHOICES:
+        parsed = parser.parse_args(["--zoom", percent])
+        assert parsed.zoom == percent, percent
     print("self-test ok")
     return 0
 
 
-def main(argv) -> int:
+ZOOM_CHOICES = ("90", "100", "115", "125", "135", "150")
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Capture the real Shellune UI in a hidden window and publish the gallery.")
     parser.add_argument("--list", action="store_true",
@@ -1076,7 +1084,7 @@ def main(argv) -> int:
     parser.add_argument("--theme", choices=("dark", "light", "both"),
                         help="which palettes to capture")
     parser.add_argument("--language", choices=("en", "zh"), help="language of the shots (default: en)")
-    parser.add_argument("--zoom", choices=("90", "100", "115"),
+    parser.add_argument("--zoom", choices=ZOOM_CHOICES,
                         help="text size of the shots in percent (default: the scenario's own)")
     parser.add_argument("--size", action="append", metavar="WIDTH[xHEIGHT]",
                         help="keep the shots at this logical size; repeatable")
@@ -1092,6 +1100,11 @@ def main(argv) -> int:
                         help="reuse the binary that is already built; warns when a source is newer")
     parser.add_argument("--self-test", action="store_true",
                         help="check the publishing rules without a window or a build")
+    return parser
+
+
+def main(argv) -> int:
+    parser = build_parser()
     arguments = parser.parse_args(argv)
 
     if hasattr(sys.stdout, "reconfigure"):

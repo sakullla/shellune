@@ -153,8 +153,13 @@ impl ShelluneView {
     /// one source every page lays itself out from.
     pub(super) fn workbench_left_inline_width(&self) -> Pixels {
         let mode = self.workbench_left_effective_mode();
-        self.metrics()
-            .scale(WorkbenchLeftState::width_for_mode(mode))
+        WorkbenchLeftState::scaled_width(mode, self.metrics())
+    }
+
+    /// Horizontal page margin that breathes gently on wide / 4K viewports while staying
+    /// compact on standard and small windows (R1).
+    pub(super) fn page_margin(&self) -> Pixels {
+        components::page_horizontal_margin(self.viewport_width, self.metrics())
     }
 
     /// Toggles the unified left workbench sidebar (`Ctrl/Cmd+B` or its buttons, R1).
@@ -525,7 +530,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let dest = self.workspace.destination();
         let on_home = self.home_is_shown();
-        let width = metrics.scale(WorkbenchLeftState::EXPANDED_WIDTH);
+        let width = WorkbenchLeftState::scaled_width(WorkbenchLeftMode::Expanded, metrics);
 
         let body: AnyElement = if on_home {
             self.home_sidebar_body(window, cx).into_any_element()

@@ -1368,6 +1368,28 @@ pub(crate) fn settings_row_content_cap(metrics: Metrics) -> Pixels {
     window - rail - page_pad - row_pad
 }
 
+/// Inner width of a settings row for the current viewport and inline sidebar width.
+///
+/// Falls back to [`NARROW_LAYOUT_WIDTH`] when the viewport has not been measured yet, and
+/// caps the column at [`PAGE_SETTINGS_MAX_WIDTH`] scaled by zoom so wide / 4K screens
+/// measure their real settings column instead of shrinking to the 720px narrow floor (R1).
+pub(crate) fn settings_row_content_cap_for_viewport(
+    viewport_w: Pixels,
+    sidebar_w: Pixels,
+    metrics: Metrics,
+) -> Pixels {
+    let sheet = if viewport_w > px(0.0) {
+        (viewport_w - sidebar_w).max(px(0.0))
+    } else {
+        px(NARROW_LAYOUT_WIDTH)
+            - metrics.scale(crate::app::workbench::WorkbenchLeftState::RAIL_WIDTH)
+    };
+    let column = sheet.min(metrics.scale(PAGE_SETTINGS_MAX_WIDTH));
+    let page_pad = page_horizontal_margin(viewport_w, metrics) * 2.0;
+    let row_pad = metrics.space(spacing::BASE) * 2.0;
+    (column - page_pad - row_pad).max(metrics.scale(160.0))
+}
+
 /// Border-box floor for one [`segment`], capped so it still fits in the track.
 pub(crate) fn segment_reserved_width(label: &str, metrics: Metrics) -> Pixels {
     let text = reserved_text_width(label, metrics.label_size());
@@ -2968,7 +2990,6 @@ pub const SPACIOUS_GRID_GAP: f32 = spacing::BASE;
 
 /// Horizontal page margin that breathes gently on wide / 4K viewports while staying
 /// compact on standard and small windows (R1).
-#[allow(dead_code)]
 #[must_use]
 pub fn page_horizontal_margin(viewport_w: Pixels, metrics: Metrics) -> Pixels {
     let base = if viewport_w >= metrics.scale(PAGE_ULTRA_WIDE_MARGIN_BREAKPOINT) {
@@ -5383,6 +5404,7 @@ mod cards {
     }
 
     /// The faint line between two rows of one card.
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn card_divider() -> Div {
         div()
             .flex_none()
@@ -5396,6 +5418,7 @@ mod cards {
     /// Row `i` is `<selector>.row.<i>` and the card `<selector>`.
     /// The room beside a row is the card's padding: a highlight may reach
     /// [`spacing::TIGHT`] into it on either side.
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn card_rows(
         selector: &'static str,
         rows: impl IntoIterator<Item = AnyElement>,
@@ -5427,6 +5450,7 @@ mod cards {
 
     /// A titled group of settings: the heading on the page, its rows in one card under it.
     /// `<selector>` and `<selector>.row.<i>` name the card and its rows.
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn card_section(
         selector: &'static str,
         title: impl Into<SharedString>,
@@ -5449,6 +5473,7 @@ mod cards {
 
     /// One setting in a [`card_rows`]: its name and an optional sentence on the left, its
     /// control on the right. A control that does not fit beside the words moves under them.
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn card_row(
         name: impl Into<SharedString>,
         hint: Option<SharedString>,
@@ -5487,7 +5512,14 @@ mod cards {
                             .child(hint)
                     })),
             )
-            .child(div().flex().flex_col().min_w_0().child(control))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .max_w_full()
+                    .child(control),
+            )
     }
 
     /// One host, key, task or recording as a small card of its own, for lists whose items
@@ -5635,7 +5667,14 @@ mod cards {
                             .child(hint)
                     })),
             )
-            .child(div().flex().flex_col().min_w_0().child(control))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .max_w_full()
+                    .child(control),
+            )
     }
 
     /// The face of a borderless spacious grid tile (`spacious_grid_tile`): soft

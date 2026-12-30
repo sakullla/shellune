@@ -880,6 +880,57 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
         "host editor closed after discarding loop edit"
     );
 
+    // P2 regression: GroupService::{move_hosts, rename_group, delete_group} reject
+    // cross-group jump cycles before persisting to disk.
+    {
+        let scratch = TempDir::new("group-jump-cycle");
+        let service = shellune_storage::GroupService::at(scratch.path());
+        let (book_now, groups_now) = cx.update(|_, app| {
+            let current = view.read(app);
+            (current.book().clone(), current.groups().clone())
+        });
+        scratch
+            .store()
+            .save(&book_now)
+            .expect("save baseline hosts");
+        shellune_storage::GroupStore::at(scratch.path())
+            .save(&groups_now)
+            .expect("save baseline groups");
+        let err = service
+            .move_hosts(&book_now, &groups_now, &[hop_10_id], Some(&prod))
+            .expect_err("moving Prod's default jump host into Prod creates a jump cycle");
+        assert!(
+            matches!(err, shellune_storage::GroupError::JumpCycle(_)),
+            "expected JumpCycle error, got: {err:?}"
+        );
+        let staging = shellune_core::GroupPath::parse("Staging").expect("staging path");
+        let moved = service
+            .move_hosts(&book_now, &groups_now, &[hop_10_id], Some(&staging))
+            .expect("moving hop_10 into unrelated Staging group succeeds");
+        let prod_sub = shellune_core::GroupPath::parse("Prod/Sub").expect("prod sub path");
+        let rename_err = service
+            .rename_group(&moved.hosts, &moved.groups, &staging, &prod_sub)
+            .expect_err("renaming Staging under Prod introduces a cross-group jump cycle");
+        assert!(
+            matches!(rename_err, shellune_storage::GroupError::JumpCycle(_)),
+            "expected JumpCycle on rename_group, got: {rename_err:?}"
+        );
+        let delete_err = service
+            .delete_group(&moved.hosts, &moved.groups, &staging, Some(&prod))
+            .expect_err("deleting Staging into Prod introduces a cross-group jump cycle");
+        assert!(
+            matches!(delete_err, shellune_storage::GroupError::JumpCycle(_)),
+            "expected JumpCycle on delete_group, got: {delete_err:?}"
+        );
+        let (reloaded_hosts, reloaded_tree) = service.load().expect("reload after rejected edits");
+        assert_eq!(
+            reloaded_hosts.host(hop_10_id).and_then(|h| h.group_path()),
+            Some(staging.clone()),
+            "rejected rename/delete leave disk state untouched"
+        );
+        assert!(reloaded_tree.contains(&staging));
+    }
+
     // Sibling consumers: palette jump count & MCP preflight review fingerprint reflect
     // group-inherited settings.
     cx.update(|_, app| {
