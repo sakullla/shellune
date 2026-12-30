@@ -136,22 +136,36 @@ async fn palette_never_runs_or_moves_a_result_while_choosing_an_ime_candidate(
 async fn row_commands_appear_with_the_keyboard_and_answer_their_keys(cx: &mut TestAppContext) {
     let dir = TempDir::new("row-commands");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
-    seed(
-        &dir.store(),
-        vec![stored_host("web", "10.0.3.1", 22, "ops", None)],
-    );
+    let web_host = stored_host("web", "10.0.3.1", 22, "ops", None);
+    let web_id = web_host.id();
+    seed(&dir.store(), vec![web_host]);
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
 
     // R8: Saved layout templates are indexed directly in the Cmd/Ctrl+K command palette.
-    {
+    let (template_tab_ids, template_pane_ids) = {
         use shellune_core::{PaneNode, PaneTarget, WorkspaceSnapshot, WorkspaceTab};
         use shellune_storage::templates::{LayoutTemplate, Templates};
-        let tab = WorkspaceTab::new(
+        let local_tab = WorkspaceTab::new(
             "Ops Split",
             PaneNode::leaf(PaneTarget::local(None), Default::default()),
         )
-        .expect("tab");
-        let snapshot = WorkspaceSnapshot::new(vec![tab], Default::default()).expect("snap");
+        .expect("local tab");
+        // Saved host `web` is SSH; targeting it as RDP exercises protocol-mismatch rejection.
+        let mismatch_tab = WorkspaceTab::new(
+            "Stale Protocol",
+            PaneNode::leaf(PaneTarget::rdp(web_id), Default::default()),
+        )
+        .expect("mismatch tab");
+        let tab_ids = vec![local_tab.id(), mismatch_tab.id()];
+        let pane_ids = [local_tab.root(), mismatch_tab.root()]
+            .into_iter()
+            .filter_map(|node| match node {
+                PaneNode::Leaf { pane } => Some(pane.id()),
+                PaneNode::Split { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        let snapshot = WorkspaceSnapshot::new(vec![local_tab, mismatch_tab], Default::default())
+            .expect("snap");
         Templates::update(
             &dir.path(),
             None,
@@ -161,39 +175,137 @@ async fn row_commands_appear_with_the_keyboard_and_answer_their_keys(cx: &mut Te
             }),
         )
         .expect("persist templates");
-    }
+        (tab_ids, pane_ids)
+    };
     let first = live_remote(cx, &view);
     let second = live_remote_second(cx, &view, first);
     let tabs = |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).open_tabs());
     assert_eq!(tabs(cx), vec![first, second]);
 
-    // R8: Executing ApplyLayoutTemplate from the command palette while live tabs/sessions
-    // exist opens the template in an additional window instead of wiping/orphaning current tabs.
+    // R8: Executing ApplyLayoutTemplate twice from the command palette while live tabs/sessions
+    // exist opens fresh windows with distinct TabId/PaneId values and rejects protocol-mismatched
+    // saved hosts instead of colliding across windows or wiping live tabs.
     let windows_before = cx.update(|_, app| app.windows().len());
-    go(cx, crate::app::actions::OpenPalette);
-    cx.update(|window, app| {
-        view.update(app, |v, cx| {
-            v.set_palette_search("Prod Ops Layout".to_owned(), window, cx);
+    for copy in 1..=2 {
+        go(cx, crate::app::actions::OpenPalette);
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.set_palette_search("Prod Ops Layout".to_owned(), window, cx);
+            });
         });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, app| view.read(app).palette_selected_title())
+                .as_deref(),
+            Some("Prod Ops Layout"),
+            "saved layout template indexed directly in command palette"
+        );
+        press_key(cx, "enter");
+        assert_eq!(
+            tabs(cx),
+            vec![first, second],
+            "ApplyLayoutTemplate must not wipe or orphan live tabs in the current window"
+        );
+        assert_eq!(
+            cx.update(|_, app| app.windows().len()),
+            windows_before + copy,
+            "ApplyLayoutTemplate opens in a new window when tabs/sessions already exist"
+        );
+    }
+    cx.update(|_, app| {
+        use shellune_core::{PaneNode, WorkspaceSnapshot};
+        use std::collections::HashSet;
+
+        fn collect_leaf_ids_and_hosts(
+            node: &PaneNode,
+            panes: &mut Vec<shellune_core::PaneId>,
+            hosts: &mut Vec<shellune_core::HostId>,
+        ) {
+            match node {
+                PaneNode::Leaf { pane } => {
+                    panes.push(pane.id());
+                    if let Some(host) = pane.target().host() {
+                        hosts.push(host);
+                    }
+                }
+                PaneNode::Split { first, second, .. } => {
+                    collect_leaf_ids_and_hosts(first, panes, hosts);
+                    collect_leaf_ids_and_hosts(second, panes, hosts);
+                }
+            }
+        }
+
+        let main_wid = view.read(app).window_id_for_test().expect("main window id");
+        let siblings = crate::app::AppHub::sibling_windows(Some(main_wid), &dir.path(), app);
+        assert_eq!(siblings.len(), 2, "two template windows opened");
+
+        let mut all_windows = vec![
+            view.read(app)
+                .workspace()
+                .capture_window_workspace(None)
+                .expect("capture main window"),
+        ];
+        let mut seen_tabs = HashSet::new();
+        let mut seen_panes = HashSet::new();
+        for (_, _, handle) in siblings {
+            let sibling_view = handle.entity(app).expect("sibling view");
+            let missing = sibling_view.read(app).missing_host_panes_for_test();
+            assert_eq!(
+                missing.len(),
+                1,
+                "protocol-mismatched saved host must be rejected into an unavailable pane"
+            );
+            assert!(
+                !missing.contains(&web_id),
+                "protocol-mismatched saved host must not keep stale host id"
+            );
+            let captured = sibling_view
+                .read(app)
+                .workspace()
+                .capture_window_workspace(None)
+                .expect("capture sibling window");
+            for tab in captured.tabs() {
+                assert!(
+                    !template_tab_ids.contains(&tab.id()),
+                    "instantiated TabId must be freshly minted, not reused from template"
+                );
+                assert!(
+                    seen_tabs.insert(tab.id()),
+                    "TabId must be distinct across template-opened windows"
+                );
+                let mut pane_ids = Vec::new();
+                let mut pane_hosts = Vec::new();
+                collect_leaf_ids_and_hosts(tab.root(), &mut pane_ids, &mut pane_hosts);
+                for pane_id in pane_ids {
+                    assert!(
+                        !template_pane_ids.contains(&pane_id),
+                        "instantiated PaneId must be freshly minted, not reused from template"
+                    );
+                    assert!(
+                        seen_panes.insert(pane_id),
+                        "PaneId must be distinct across template-opened windows"
+                    );
+                }
+                assert!(
+                    !pane_hosts.contains(&web_id),
+                    "protocol-mismatched host must not be restored with stale protocol target"
+                );
+            }
+            all_windows.push(captured);
+        }
+
+        let combined = WorkspaceSnapshot::from_windows(all_windows)
+            .expect("multi-window snapshot must succeed with distinct TabId/PaneId across windows");
+        assert_eq!(combined.windows().len(), 3);
+        let persisted = shellune_storage::WorkspaceStore::at(dir.path())
+            .load()
+            .expect("workspace.json loads");
+        assert_eq!(
+            persisted.windows().len(),
+            3,
+            "checkpoint_layout must persist all 3 windows without duplicate-id failure"
+        );
     });
-    cx.run_until_parked();
-    assert_eq!(
-        cx.update(|_, app| view.read(app).palette_selected_title())
-            .as_deref(),
-        Some("Prod Ops Layout"),
-        "saved layout template indexed directly in command palette"
-    );
-    press_key(cx, "enter");
-    assert_eq!(
-        tabs(cx),
-        vec![first, second],
-        "ApplyLayoutTemplate must not wipe or orphan live tabs in the current window"
-    );
-    assert_eq!(
-        cx.update(|_, app| app.windows().len()),
-        windows_before + 1,
-        "ApplyLayoutTemplate opens in a new window when tabs/sessions already exist"
-    );
 
     // The keyboard's row alone shows its commands, in the place kept for them.
     go(cx, crate::app::keymap::OpenTabsOverview);

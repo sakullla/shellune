@@ -276,6 +276,14 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let title = self.templates_title();
+        let snapshot = match instantiate(&template.layout, &HashMap::new(), &self.book) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                self.toast(Tone::Warning, title, Some(err), cx);
+                return;
+            }
+        };
         let has_existing_sessions = !self.workspace.layout().tabs().is_empty()
             || !self.workspace.tab_anchors().is_empty()
             || !self.attempts.is_empty()
@@ -286,9 +294,7 @@ impl ShelluneView {
                 .iter()
                 .any(|s| !self.is_closed(s.id()));
         if !has_existing_sessions {
-            let restored = template
-                .layout
-                .restore(|id| self.book.contains_connection(id));
+            let restored = snapshot.restore(|id| self.book.contains_connection(id));
             if let Some(restored_window) = restored.windows().first() {
                 self.workspace.install_restored_window(restored_window);
                 self.show_layout_tab(window, cx);
@@ -304,9 +310,7 @@ impl ShelluneView {
         let secrets = self.secrets.clone();
         let online = self.mcp.online;
         let prefs = self.current_preferences();
-        let snapshot = template.layout;
         let origin = cx.entity().downgrade();
-        let title = self.templates_title();
         cx.defer(move |cx| {
             if let Err(err) =
                 open_snapshot_in_new_window(root, secrets, online, prefs, persist, snapshot, cx)
