@@ -378,5 +378,9 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify R7 SFTP syntax-highlighted preview, LF/CRLF preservation, 1 MiB/binary
+        // guards, and Myers inline-edit diff model within the existing test budget.
+        crate::files::preview::verify_preview_and_inline_edit_model();
     }
 }
