@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use shellune_core::{
     ConnectionRecord, GroupPath, HostConfig, NoteScope, SecretString, SerialConfig,
 };
+use uuid::Uuid;
 
 use crate::testing::{MockMcpBackend, MockSession};
 use crate::{
@@ -182,6 +183,33 @@ fn build_fixture_backend() -> Arc<MockMcpBackend> {
         wait_completion_reply: None,
     });
 
+    // A second unauthorized-host session with a canonical UUID id, so tests can
+    // exercise non-canonical UUID spellings against the authorization snapshot.
+    backend.add_session(MockSession {
+        summary: McpSessionSummary {
+            session_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
+            pane_id: "pane-5".to_owned(),
+            tab_id: "tab-3".to_owned(),
+            tab_title: "locked-db".to_owned(),
+            title: "locked-db".to_owned(),
+            protocol: "ssh".to_owned(),
+            host_id: Some(locked_host_id.to_string()),
+            host_name: Some("locked-db".to_owned()),
+            is_live: true,
+            is_active: false,
+            split_pane_count: 1,
+            supports_terminal_io: true,
+            cwd: Some("/srv/locked".to_owned()),
+            is_alternate_screen: false,
+        },
+        scrollback: "locked-uuid-scrollback".to_owned(),
+        blocks: Vec::new(),
+        inserted_texts: Vec::new(),
+        executed_commands: Vec::new(),
+        sftp_files: std::collections::HashMap::new(),
+        wait_completion_reply: None,
+    });
+
     {
         let mut guard = backend.state();
         guard
@@ -208,6 +236,18 @@ fn build_fixture_backend() -> Arc<MockMcpBackend> {
                 1_700_000_100,
             )
             .expect("create note 2");
+        guard
+            .notes
+            .create(
+                "Locked DB Runbook",
+                vec!["locked".to_owned()],
+                NoteScope::Host {
+                    host_id: locked_host_id,
+                },
+                "locked-db-secret-runbook-body",
+                1_700_000_200,
+            )
+            .expect("create locked host note");
     }
 
     backend
@@ -1529,6 +1569,248 @@ fn audit_observer_records_all_ten_tools_outcomes_and_never_leaks_secrets() {
         .await;
         assert_eq!(allowed_read["result"]["isError"], false, "{allowed_read}");
 
+        // list_sessions and shellune://sessions must hide sessions whose saved host
+        // has not authorized MCP/AI use (R6), including secondary session ids.
+        let listed_sessions = call_tool(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "list_sessions",
+            json!({}),
+        )
+        .await;
+        assert_eq!(listed_sessions["result"]["isError"], false);
+        let sessions = listed_sessions["result"]["structuredContent"]["sessions"]
+            .as_array()
+            .expect("sessions array");
+        assert!(
+            sessions
+                .iter()
+                .any(|session| session["session_id"] == "sess-live-1"),
+            "{listed_sessions}"
+        );
+        for hidden in ["sess-locked-4", "7c9e6679-7425-40de-944b-e07fc1f90ae7"] {
+            assert!(
+                sessions
+                    .iter()
+                    .all(|session| session["session_id"] != hidden
+                        && session["host_name"] != "locked-db"),
+                "unauthorized session {hidden} leaked in list_sessions: {listed_sessions}"
+            );
+        }
+        let sessions_resource = rpc(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "resources/read",
+            json!({ "uri": "shellune://sessions" }),
+        )
+        .await;
+        let sessions_text = sessions_resource["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !sessions_text.contains("sess-locked-4")
+                && !sessions_text.contains("7c9e6679-7425-40de-944b-e07fc1f90ae7")
+                && !sessions_text.contains("locked-db"),
+            "unauthorized sessions leaked in shellune://sessions: {sessions_resource}"
+        );
+
+        // Non-canonical UUID spellings (simple, braced, uppercase) must not bypass
+        // the unified authorization check for hosts or sessions (R6).
+        let locked_uuid = Uuid::parse_str(&locked_host_id).expect("locked host uuid");
+        for spelling in [
+            locked_uuid.simple().to_string(),
+            format!("{{{locked_host_id}}}"),
+            locked_host_id.to_uppercase(),
+        ] {
+            let denied_host = call_tool(
+                addr,
+                rotated_token.expose(),
+                &session_id,
+                "connect_host",
+                json!({ "host_id": spelling }),
+            )
+            .await;
+            assert_eq!(
+                denied_host["result"]["structuredContent"]["error"]["code"], "host_not_authorized",
+                "host spelling {spelling}: {denied_host}"
+            );
+        }
+        let locked_session_uuid =
+            Uuid::parse_str("7c9e6679-7425-40de-944b-e07fc1f90ae7").expect("session uuid");
+        for spelling in [
+            locked_session_uuid.simple().to_string(),
+            "{7c9e6679-7425-40de-944b-e07fc1f90ae7}".to_owned(),
+            "7C9E6679-7425-40DE-944B-E07FC1F90AE7".to_owned(),
+        ] {
+            let denied = call_tool(
+                addr,
+                rotated_token.expose(),
+                &session_id,
+                "read_terminal_output",
+                json!({ "session_id": spelling }),
+            )
+            .await;
+            assert_eq!(
+                denied["result"]["structuredContent"]["error"]["code"], "host_not_authorized",
+                "session spelling {spelling}: {denied}"
+            );
+            let denied_uri = rpc(
+                addr,
+                rotated_token.expose(),
+                &session_id,
+                "resources/read",
+                json!({ "uri": format!("shellune://sessions/{spelling}/output") }),
+            )
+            .await;
+            assert_eq!(
+                denied_uri["error"]["data"]["code"], "host_not_authorized",
+                "session uri spelling {spelling}: {denied_uri}"
+            );
+        }
+
+        // Host-scoped notes of an unauthorized host are excluded from searches and
+        // refused through get/update/append, resources and runbook prompts (R6).
+        let locked_note_id = backend
+            .state()
+            .notes
+            .search("Locked DB Runbook", None, None)[0]
+            .id()
+            .to_string();
+        let locked_search = call_tool(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "search_notes",
+            json!({ "query": "Locked DB", "tag": "locked" }),
+        )
+        .await;
+        assert_eq!(locked_search["result"]["isError"], false);
+        let locked_search_text = locked_search["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !locked_search_text.contains("Locked DB Runbook")
+                && !locked_search_text.contains("locked-db-secret-runbook-body")
+                && !locked_search_text.contains(&locked_note_id),
+            "unauthorized host note leaked in search_notes: {locked_search}"
+        );
+
+        let denied_get = call_tool(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "get_note",
+            json!({ "note_id": locked_note_id }),
+        )
+        .await;
+        assert_eq!(
+            denied_get["result"]["structuredContent"]["error"]["code"], "host_not_authorized",
+            "{denied_get}"
+        );
+        let denied_update = call_tool(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "update_note",
+            json!({
+                "note_id": locked_note_id,
+                "title": "Hijacked runbook",
+                "body": "changed by unauthorized host call"
+            }),
+        )
+        .await;
+        assert_eq!(
+            denied_update["result"]["structuredContent"]["error"]["code"], "host_not_authorized",
+            "{denied_update}"
+        );
+        let denied_append = call_tool(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "append_note",
+            json!({ "note_id": locked_note_id, "addition": "changed" }),
+        )
+        .await;
+        assert_eq!(
+            denied_append["result"]["structuredContent"]["error"]["code"], "host_not_authorized",
+            "{denied_append}"
+        );
+        {
+            let guard = backend.state();
+            let locked_note = guard.notes.search("Locked DB Runbook", None, None)[0];
+            assert_eq!(locked_note.title(), "Locked DB Runbook");
+            assert_eq!(locked_note.body(), "locked-db-secret-runbook-body");
+        }
+
+        let notes_resource = rpc(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "resources/read",
+            json!({ "uri": "shellune://notes" }),
+        )
+        .await;
+        let notes_text = notes_resource["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !notes_text.contains("Locked DB Runbook")
+                && !notes_text.contains("locked-db-secret-runbook-body")
+                && !notes_text.contains(&locked_note_id),
+            "unauthorized host note leaked in shellune://notes: {notes_resource}"
+        );
+        let locked_note_resource = rpc(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "resources/read",
+            json!({ "uri": format!("shellune://notes/{locked_note_id}") }),
+        )
+        .await;
+        assert_eq!(
+            locked_note_resource["error"]["data"]["code"], "host_not_authorized",
+            "{locked_note_resource}"
+        );
+        let prompts_list = rpc(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "prompts/list",
+            json!({}),
+        )
+        .await;
+        let prompt_names: Vec<&str> = prompts_list["result"]["prompts"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            !prompt_names.contains(&format!("runbook/{locked_note_id}").as_str()),
+            "unauthorized host runbook prompt leaked: {prompts_list}"
+        );
+        assert!(
+            prompt_names.contains(&format!("runbook/{existing_note_id}").as_str()),
+            "authorized host note prompt should remain listed: {prompts_list}"
+        );
+        let denied_runbook_prompt = rpc(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "prompts/get",
+            json!({ "name": format!("runbook/{locked_note_id}"), "arguments": {} }),
+        )
+        .await;
+        assert_eq!(
+            denied_runbook_prompt["error"]["data"]["code"], "host_not_authorized",
+            "{denied_runbook_prompt}"
+        );
+
         let recorded = events.lock().expect("lock").clone();
         let connect_denial = recorded
             .iter()
@@ -1577,6 +1859,42 @@ fn audit_observer_records_all_ten_tools_outcomes_and_never_leaks_secrets() {
                     .target_summary
                     .as_deref()
                     .is_some_and(|target| target.contains("sess-locked-4"))),
+            "{recorded:?}"
+        );
+        for tool in ["get_note", "update_note", "append_note"] {
+            assert!(
+                recorded.iter().any(|event| event.tool_name == tool
+                    && event.outcome == McpAuditOutcome::Failed
+                    && event.target_summary.as_deref() == Some(locked_note_id.as_str())
+                    && event
+                        .error_summary
+                        .as_deref()
+                        .is_some_and(|summary| summary.contains("not authorized"))),
+                "missing {tool} host authorization audit: {recorded:?}"
+            );
+        }
+        assert!(
+            recorded
+                .iter()
+                .any(|event| event.tool_name == "resources/read"
+                    && event.outcome == McpAuditOutcome::Failed
+                    && event.target_summary.as_deref()
+                        == Some(format!("shellune://notes/{locked_note_id}").as_str())
+                    && event
+                        .error_summary
+                        .as_deref()
+                        .is_some_and(|summary| summary.contains("not authorized"))),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|event| event.tool_name == "prompts/get"
+                && event.outcome == McpAuditOutcome::Failed
+                && event.target_summary.as_deref()
+                    == Some(format!("runbook/{locked_note_id}").as_str())
+                && event
+                    .error_summary
+                    .as_deref()
+                    .is_some_and(|summary| summary.contains("not authorized"))),
             "{recorded:?}"
         );
 

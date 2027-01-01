@@ -1203,23 +1203,34 @@ pub struct McpHostAccess {
     pub session_host_ids: Vec<(String, String)>,
 }
 
+/// Compares two identifiers the way `Uuid::parse_str` accepts them: simple
+/// 32-hex, hyphenated, braced and URN forms all mean the same identifier.
+fn identifier_matches(left: &str, right: &str) -> bool {
+    let left = left.trim();
+    let right = right.trim();
+    if let (Ok(left_uuid), Ok(right_uuid)) =
+        (uuid::Uuid::parse_str(left), uuid::Uuid::parse_str(right))
+    {
+        return left_uuid == right_uuid;
+    }
+    left.eq_ignore_ascii_case(right)
+}
+
 impl McpHostAccess {
     /// Whether `host_id` names a saved host, regardless of authorization.
     #[must_use]
     pub fn host_is_known(&self, host_id: &str) -> bool {
-        let needle = host_id.trim();
         self.known_host_ids
             .iter()
-            .any(|known| known.eq_ignore_ascii_case(needle))
+            .any(|known| identifier_matches(known, host_id))
     }
 
     /// Whether `host_id` is explicitly authorized for MCP/AI use.
     #[must_use]
     pub fn host_is_allowed(&self, host_id: &str) -> bool {
-        let needle = host_id.trim();
         self.allowed_host_ids
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(needle))
+            .any(|allowed| identifier_matches(allowed, host_id))
     }
 
     /// The saved host id bound to `session_id`, when the session belongs to one.
@@ -1227,8 +1238,34 @@ impl McpHostAccess {
     pub fn session_host(&self, session_id: &str) -> Option<&str> {
         self.session_host_ids
             .iter()
-            .find(|(session, _)| session == session_id)
+            .find(|(session, _)| identifier_matches(session, session_id))
             .map(|(_, host)| host.as_str())
+    }
+
+    /// Whether a session summary may be exposed or operated on: sessions with
+    /// no saved host (local shells) stay available; sessions bound to a saved
+    /// host require that host's MCP authorization (R6).
+    #[must_use]
+    pub fn session_is_allowed(&self, session: &McpSessionSummary) -> bool {
+        session
+            .host_id
+            .as_deref()
+            .is_none_or(|host_id| self.host_is_allowed(host_id))
+    }
+
+    /// Returns a host authorization error when a `host:<uuid>` note scope names
+    /// a host that does not allow MCP/AI access (R6).
+    #[must_use]
+    pub fn note_scope_denial(&self, scope: &str) -> Option<McpBackendError> {
+        let host_id = scope.trim().strip_prefix("host:")?;
+        if self.host_is_allowed(host_id) {
+            None
+        } else {
+            Some(McpBackendError::HostNotAuthorized {
+                host_id: host_id.trim().to_owned(),
+                session_id: None,
+            })
+        }
     }
 }
 

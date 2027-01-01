@@ -19,7 +19,8 @@ use gpui::{
 };
 use shellune_core::{SavedWindowBounds, SecretString, WindowWorkspace, WorkspaceSnapshot};
 use shellune_mcp::{
-    ActiveMcpSession, McpAuditEvent, McpBackendError, McpServerHandle, PendingApproval,
+    ActiveMcpSession, McpAuditEvent, McpBackendError, McpHostAccess, McpServerHandle,
+    PendingApproval,
 };
 use shellune_storage::{
     LockPolicy, McpAuditStore, McpSettings, Preferences, SecretStore, VaultContent, WorkspaceStore,
@@ -1124,6 +1125,44 @@ impl AppHub {
         }
 
         match call {
+            McpBackendCall::HostAccess { reply } => {
+                // Aggregate the authorization snapshot across every window sharing
+                // this data root so secondary-window sessions are covered by the
+                // unified MCP tools/resources/prompts guard (R6).
+                let mut combined = McpHostAccess::default();
+                let mut any_window = false;
+                for (_, handle, _) in &windows {
+                    let Ok(snapshot) = handle.read_with(cx, |view, _| view.mcp_host_access())
+                    else {
+                        continue;
+                    };
+                    any_window = true;
+                    for id in snapshot.known_host_ids {
+                        if !combined.known_host_ids.contains(&id) {
+                            combined.known_host_ids.push(id);
+                        }
+                    }
+                    for id in snapshot.allowed_host_ids {
+                        if !combined.allowed_host_ids.contains(&id) {
+                            combined.allowed_host_ids.push(id);
+                        }
+                    }
+                    for (session_id, host_id) in snapshot.session_host_ids {
+                        if !combined
+                            .session_host_ids
+                            .iter()
+                            .any(|(known, _)| known == &session_id)
+                        {
+                            combined.session_host_ids.push((session_id, host_id));
+                        }
+                    }
+                }
+                if any_window {
+                    let _ = reply.send(Ok(combined));
+                } else {
+                    let _ = reply.send(Err(mcp_window_closed_error()));
+                }
+            }
             McpBackendCall::ListSessions { reply } => {
                 let mut combined = Vec::new();
                 let multi = windows.len() > 1;
@@ -1327,6 +1366,17 @@ fn mcp_call_authorization_targets(call: &McpBackendCall) -> (Option<String>, Opt
     }
 }
 
+fn mcp_call_note_target(call: &McpBackendCall) -> Option<String> {
+    match call {
+        McpBackendCall::GetNote { note_id, .. }
+        | McpBackendCall::PreflightAppendNote { note_id, .. }
+        | McpBackendCall::PreflightUpdateNote { note_id, .. }
+        | McpBackendCall::AppendNote { note_id, .. } => Some(note_id.clone()),
+        McpBackendCall::UpdateNote { input, .. } => Some(input.note_id.clone()),
+        _ => None,
+    }
+}
+
 fn authorize_mcp_call(
     windows: &[(
         WindowId,
@@ -1338,6 +1388,7 @@ fn authorize_mcp_call(
     cx: &App,
 ) -> Result<(), McpBackendError> {
     let (session_id, host_id) = mcp_call_authorization_targets(call);
+    let note_id = mcp_call_note_target(call);
     if let Some(session_id) = session_id {
         let owner = find_session_owner(windows, &session_id, cx).unwrap_or(primary);
         if let Ok(Err(error)) =
@@ -1349,6 +1400,12 @@ fn authorize_mcp_call(
     if let Some(host_id) = host_id
         && let Ok(Err(error)) =
             primary.read_with(cx, |view, _| view.mcp_host_authorization(&host_id))
+    {
+        return Err(error);
+    }
+    if let Some(note_id) = note_id
+        && let Ok(Err(error)) =
+            primary.read_with(cx, |view, _| view.mcp_note_authorization(&note_id))
     {
         return Err(error);
     }

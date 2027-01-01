@@ -1715,8 +1715,16 @@ async fn dispatch_tool_call_inner(
                 Ok(a) => a,
                 Err(msg) => return ToolDispatchResult::invalid_params(msg),
             };
+            let access = match backend.host_access().await {
+                Ok(access) => access,
+                Err(error) => return ToolDispatchResult::backend_err(&error, None, false),
+            };
             match backend.list_sessions().await {
                 Ok(sessions) => {
+                    let sessions: Vec<_> = sessions
+                        .into_iter()
+                        .filter(|session| access.session_is_allowed(session))
+                        .collect();
                     ToolDispatchResult::read_ok(tool_ok(json!({ "sessions": sessions })), None)
                 }
                 Err(error) => ToolDispatchResult::backend_err(&error, None, false),
@@ -1855,7 +1863,21 @@ async fn dispatch_tool_call_inner(
                 limit,
             };
             match backend.search_notes(query).await {
-                Ok(response) => ToolDispatchResult::read_ok(tool_ok_serialize(&response), target),
+                Ok(mut response) => {
+                    let access = match backend.host_access().await {
+                        Ok(access) => access,
+                        Err(error) => {
+                            return ToolDispatchResult::backend_err(&error, target, false);
+                        }
+                    };
+                    let before = response.notes.len();
+                    response
+                        .notes
+                        .retain(|note| access.note_scope_denial(&note.scope).is_none());
+                    let removed = before.saturating_sub(response.notes.len());
+                    response.total_matched = response.total_matched.saturating_sub(removed);
+                    ToolDispatchResult::read_ok(tool_ok_serialize(&response), target)
+                }
                 Err(error) => ToolDispatchResult::backend_err(&error, target, false),
             }
         }
@@ -1875,6 +1897,11 @@ async fn dispatch_tool_call_inner(
                     } else {
                         format!("{} ({})", detail.title, detail.id)
                     });
+                    if let Some(denied) =
+                        unauthorized_note_scope(backend, &detail.scope, target.clone()).await
+                    {
+                        return denied;
+                    }
                     ToolDispatchResult::read_ok(tool_ok_serialize(&detail), target)
                 }
                 Err(error) => ToolDispatchResult::backend_err(&error, fallback_target, false),
@@ -2437,6 +2464,11 @@ async fn dispatch_tool_call_inner(
 
             match request.run(backend.create_note(input)).await {
                 Ok(detail) => {
+                    if let Some(denied) =
+                        unauthorized_note_scope(backend, &detail.scope, target.clone()).await
+                    {
+                        return denied;
+                    }
                     ToolDispatchResult::approved_ok(tool_ok_serialize(&detail), target, false)
                 }
                 Err(error) => ToolDispatchResult::backend_err(&error, target, false),
@@ -2534,6 +2566,11 @@ async fn dispatch_tool_call_inner(
 
             match request.run(backend.update_note(input)).await {
                 Ok(detail) => {
+                    if let Some(denied) =
+                        unauthorized_note_scope(backend, &detail.scope, target.clone()).await
+                    {
+                        return denied;
+                    }
                     ToolDispatchResult::approved_ok(tool_ok_serialize(&detail), target, false)
                 }
                 Err(error) => ToolDispatchResult::backend_err(&error, target, false),
@@ -3540,6 +3577,22 @@ fn tool_authorization_targets<'a>(
     (session, host)
 }
 
+/// Returns a refusal when a returned note's `host:<uuid>` scope names a host
+/// that has not authorized MCP/AI use (R6).
+async fn unauthorized_note_scope(
+    backend: &dyn McpBackend,
+    scope: &str,
+    target: Option<String>,
+) -> Option<ToolDispatchResult> {
+    let access = match backend.host_access().await {
+        Ok(access) => access,
+        Err(error) => return Some(ToolDispatchResult::backend_err(&error, target, false)),
+    };
+    access
+        .note_scope_denial(scope)
+        .map(|error| ToolDispatchResult::backend_err(&error, target, false))
+}
+
 /// Returns a refusal when the tool targets an unauthorized host or a session
 /// bound to one (R6). Unknown sessions and host ids pass through so the normal
 /// dispatch returns the existing not-found error.
@@ -3552,7 +3605,12 @@ async fn authorize_tool_target(
     if session_id.is_none() && host_id.is_none() {
         return None;
     }
-    let target = session_id.or(host_id).map(str::to_owned);
+    let canonical = |raw: &str| {
+        Uuid::parse_str(raw.trim())
+            .map(|id| id.to_string())
+            .unwrap_or_else(|_| raw.to_owned())
+    };
+    let target = session_id.or(host_id).map(canonical);
     let access = match backend.host_access().await {
         Ok(access) => access,
         Err(error) => return Some(ToolDispatchResult::backend_err(&error, target, false)),
@@ -3562,8 +3620,8 @@ async fn authorize_tool_target(
         && !access.host_is_allowed(host_id)
     {
         let error = McpBackendError::HostNotAuthorized {
-            host_id: host_id.to_owned(),
-            session_id: Some(session_id.to_owned()),
+            host_id: canonical(host_id),
+            session_id: Some(canonical(session_id)),
         };
         return Some(ToolDispatchResult::backend_err(&error, target, false));
     }
@@ -3571,13 +3629,14 @@ async fn authorize_tool_target(
         && access.host_is_known(host_id)
         && !access.host_is_allowed(host_id)
     {
+        let host_id = canonical(host_id);
         let error = McpBackendError::HostNotAuthorized {
-            host_id: host_id.to_owned(),
+            host_id: host_id.clone(),
             session_id: None,
         };
         return Some(ToolDispatchResult::backend_err(
             &error,
-            Some(host_id.to_owned()),
+            Some(host_id),
             false,
         ));
     }

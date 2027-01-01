@@ -172,6 +172,40 @@ impl MockMcpBackend {
     }
 }
 
+fn mock_identifier_matches(left: &str, right: &str) -> bool {
+    let left = left.trim();
+    let right = right.trim();
+    if let (Ok(left_uuid), Ok(right_uuid)) = (Uuid::parse_str(left), Uuid::parse_str(right)) {
+        return left_uuid == right_uuid;
+    }
+    left.eq_ignore_ascii_case(right)
+}
+
+fn mock_host_allowed(state: &MockBackendState, host_id: &str) -> bool {
+    state
+        .hosts
+        .iter()
+        .any(|host| host.allow_mcp() && mock_identifier_matches(&host.id().to_string(), host_id))
+}
+
+fn mock_note_scope_check(
+    state: &MockBackendState,
+    scope: &shellune_core::NoteScope,
+) -> Result<(), McpBackendError> {
+    let shellune_core::NoteScope::Host { host_id } = scope else {
+        return Ok(());
+    };
+    let host_id = host_id.to_string();
+    if mock_host_allowed(state, &host_id) {
+        Ok(())
+    } else {
+        Err(McpBackendError::HostNotAuthorized {
+            host_id,
+            session_id: None,
+        })
+    }
+}
+
 fn mock_host_for_review(
     state: &MockBackendState,
     host_id: String,
@@ -352,6 +386,12 @@ impl McpBackend for MockMcpBackend {
                 .sessions
                 .values()
                 .map(|session| session.summary.clone())
+                .filter(|summary| {
+                    summary
+                        .host_id
+                        .as_deref()
+                        .is_none_or(|host_id| mock_host_allowed(&guard, host_id))
+                })
                 .collect();
             list.sort_by(|a, b| a.session_id.cmp(&b.session_id));
             Ok(list)
@@ -461,11 +501,16 @@ impl McpBackend for MockMcpBackend {
             if !guard.notes_enabled {
                 return Err(McpBackendError::NotesDisabled);
             }
-            let matched = guard.notes.search(
-                &query.query,
-                query.tag.as_deref(),
-                query.scope_filter.as_ref(),
-            );
+            let matched: Vec<_> = guard
+                .notes
+                .search(
+                    &query.query,
+                    query.tag.as_deref(),
+                    query.scope_filter.as_ref(),
+                )
+                .into_iter()
+                .filter(|note| mock_note_scope_check(&guard, note.scope()).is_ok())
+                .collect();
             let total_matched = matched.len();
             let truncated = total_matched > query.limit;
             let notes = matched
@@ -497,6 +542,7 @@ impl McpBackend for MockMcpBackend {
             let Some(note) = guard.notes.get(id) else {
                 return Err(McpBackendError::NoteNotFound { note_id });
             };
+            mock_note_scope_check(&guard, note.scope())?;
             Ok(McpNoteDetail::from_note(note))
         })
     }
@@ -636,6 +682,7 @@ impl McpBackend for MockMcpBackend {
             let Some(note) = guard.notes.get(NoteId::from_uuid(uuid)) else {
                 return Err(McpBackendError::NoteNotFound { note_id });
             };
+            mock_note_scope_check(&guard, note.scope())?;
             Ok(note.title().to_owned())
         })
     }
@@ -742,6 +789,7 @@ impl McpBackend for MockMcpBackend {
             if !guard.notes_enabled {
                 return Err(McpBackendError::NotesDisabled);
             }
+            mock_note_scope_check(&guard, &input.scope)?;
             let id = guard
                 .notes
                 .create(input.title, input.tags, input.scope, input.body, now_unix())
@@ -784,6 +832,7 @@ impl McpBackend for MockMcpBackend {
                 })?
                 .scope()
                 .clone();
+            mock_note_scope_check(&guard, &existing_scope)?;
             guard
                 .notes
                 .update(
@@ -826,6 +875,9 @@ impl McpBackend for MockMcpBackend {
                 return Err(McpBackendError::NoteNotFound { note_id });
             };
             let id = NoteId::from_uuid(uuid);
+            if let Some(note) = guard.notes.get(id) {
+                mock_note_scope_check(&guard, note.scope())?;
+            }
             let appended_bytes = addition.len();
             guard.notes.append_body(id, &addition, now_unix()).map_err(
                 |problem| match problem {

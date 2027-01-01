@@ -875,26 +875,13 @@ fn refuse_terminal_read(
     }))
 }
 
-/// Refuses a non-tool request that would read a session whose saved host has not
-/// authorized MCP/AI agent use (R6). Records a bounded audit event when refused.
-async fn refuse_unauthorized_session(
-    req_id: &Value,
-    session_id: &str,
+fn audit_access_failure(
     caller: &str,
     audit_name: &str,
     target_summary: &str,
+    message: &str,
     ctx: &DispatchContext,
-) -> Option<Value> {
-    let access = ctx.backend.host_access().await.ok()?;
-    let host_id = access.session_host(session_id)?;
-    if access.host_is_allowed(host_id) {
-        return None;
-    }
-    let error = McpBackendError::HostNotAuthorized {
-        host_id: host_id.to_owned(),
-        session_id: Some(session_id.to_owned()),
-    };
-    let message = error.to_string();
+) {
     if let Some(observer) = ctx.audit_observer.as_deref() {
         let token = ctx
             .active_token
@@ -906,12 +893,24 @@ async fn refuse_unauthorized_session(
             Some(target_summary),
             McpAuditOutcome::Failed,
             0,
-            Some(&message),
+            Some(message),
             false,
             Some(&token),
         ));
     }
-    Some(json!({
+}
+
+fn host_not_authorized_response(
+    req_id: &Value,
+    error: &McpBackendError,
+    caller: &str,
+    audit_name: &str,
+    target_summary: &str,
+    ctx: &DispatchContext,
+) -> Value {
+    let message = error.to_string();
+    audit_access_failure(caller, audit_name, target_summary, &message, ctx);
+    json!({
         "jsonrpc": "2.0",
         "id": req_id.clone(),
         "error": {
@@ -919,7 +918,83 @@ async fn refuse_unauthorized_session(
             "message": message,
             "data": { "code": error.code() }
         }
-    }))
+    })
+}
+
+/// Refuses a non-tool request that would read a session whose saved host has not
+/// authorized MCP/AI agent use (R6). Records a bounded audit event when refused,
+/// and fails closed when the authorization snapshot cannot be read.
+async fn refuse_unauthorized_session(
+    req_id: &Value,
+    session_id: &str,
+    caller: &str,
+    audit_name: &str,
+    target_summary: &str,
+    ctx: &DispatchContext,
+) -> Option<Value> {
+    let access = match ctx.backend.host_access().await {
+        Ok(access) => access,
+        Err(error) => {
+            let message = format!("host authorization check failed: {error}");
+            audit_access_failure(caller, audit_name, target_summary, &message, ctx);
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id.clone(),
+                "error": {
+                    "code": JSONRPC_INTERNAL_ERROR,
+                    "message": message,
+                    "data": { "code": "host_authorization_unavailable" }
+                }
+            }));
+        }
+    };
+    let host_id = access.session_host(session_id)?;
+    if access.host_is_allowed(host_id) {
+        return None;
+    }
+    let error = McpBackendError::HostNotAuthorized {
+        host_id: host_id.to_owned(),
+        session_id: Some(session_id.to_owned()),
+    };
+    Some(host_not_authorized_response(
+        req_id,
+        &error,
+        caller,
+        audit_name,
+        target_summary,
+        ctx,
+    ))
+}
+
+/// Refuses a note whose `host:<uuid>` scope names a host that has not authorized
+/// MCP/AI agent use (R6), failing closed on snapshot errors.
+async fn refuse_unauthorized_note_scope(
+    req_id: &Value,
+    scope: &str,
+    caller: &str,
+    audit_name: &str,
+    target_summary: &str,
+    ctx: &DispatchContext,
+) -> Option<Value> {
+    let access = match ctx.backend.host_access().await {
+        Ok(access) => access,
+        Err(error) => {
+            let message = format!("host authorization check failed: {error}");
+            audit_access_failure(caller, audit_name, target_summary, &message, ctx);
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id.clone(),
+                "error": {
+                    "code": JSONRPC_INTERNAL_ERROR,
+                    "message": message,
+                    "data": { "code": "host_authorization_unavailable" }
+                }
+            }));
+        }
+    };
+    access.note_scope_denial(scope).map(|error| {
+        host_not_authorized_response(req_id, &error, caller, audit_name, target_summary, ctx)
+    })
 }
 
 async fn handle_resource_read(
@@ -929,14 +1004,64 @@ async fn handle_resource_read(
     ctx: &DispatchContext,
 ) -> Value {
     match uri {
-        "shellune://hosts" => match ctx.backend.list_hosts(None, None).await {
-            Ok(hosts) => resource_json_ok(req_id, uri, &json!({ "hosts": hosts })),
-            Err(err) => jsonrpc_error(req_id, JSONRPC_INTERNAL_ERROR, &err.to_string()),
-        },
-        "shellune://sessions" => match ctx.backend.list_sessions().await {
-            Ok(sessions) => resource_json_ok(req_id, uri, &json!({ "sessions": sessions })),
-            Err(err) => jsonrpc_error(req_id, JSONRPC_INTERNAL_ERROR, &err.to_string()),
-        },
+        "shellune://hosts" => {
+            let access = match ctx.backend.host_access().await {
+                Ok(access) => access,
+                Err(err) => {
+                    audit_access_failure(
+                        caller,
+                        "resources/read",
+                        uri,
+                        &format!("host authorization check failed: {err}"),
+                        ctx,
+                    );
+                    return jsonrpc_error(
+                        req_id,
+                        JSONRPC_INTERNAL_ERROR,
+                        &format!("host authorization check failed: {err}"),
+                    );
+                }
+            };
+            match ctx.backend.list_hosts(None, None).await {
+                Ok(hosts) => {
+                    let hosts: Vec<_> = hosts
+                        .into_iter()
+                        .filter(|host| access.host_is_allowed(&host.id))
+                        .collect();
+                    resource_json_ok(req_id, uri, &json!({ "hosts": hosts }))
+                }
+                Err(err) => jsonrpc_error(req_id, JSONRPC_INTERNAL_ERROR, &err.to_string()),
+            }
+        }
+        "shellune://sessions" => {
+            let access = match ctx.backend.host_access().await {
+                Ok(access) => access,
+                Err(err) => {
+                    audit_access_failure(
+                        caller,
+                        "resources/read",
+                        uri,
+                        &format!("host authorization check failed: {err}"),
+                        ctx,
+                    );
+                    return jsonrpc_error(
+                        req_id,
+                        JSONRPC_INTERNAL_ERROR,
+                        &format!("host authorization check failed: {err}"),
+                    );
+                }
+            };
+            match ctx.backend.list_sessions().await {
+                Ok(sessions) => {
+                    let sessions: Vec<_> = sessions
+                        .into_iter()
+                        .filter(|session| access.session_is_allowed(session))
+                        .collect();
+                    resource_json_ok(req_id, uri, &json!({ "sessions": sessions }))
+                }
+                Err(err) => jsonrpc_error(req_id, JSONRPC_INTERNAL_ERROR, &err.to_string()),
+            }
+        }
         "shellune://snippets" => {
             match ctx
                 .backend
@@ -955,6 +1080,23 @@ async fn handle_resource_read(
                     "Runbook notes are disabled in Shellune settings",
                 );
             }
+            let access = match ctx.backend.host_access().await {
+                Ok(access) => access,
+                Err(err) => {
+                    audit_access_failure(
+                        caller,
+                        "resources/read",
+                        uri,
+                        &format!("host authorization check failed: {err}"),
+                        ctx,
+                    );
+                    return jsonrpc_error(
+                        req_id,
+                        JSONRPC_INTERNAL_ERROR,
+                        &format!("host authorization check failed: {err}"),
+                    );
+                }
+            };
             let query = SearchNotesQuery {
                 query: String::new(),
                 tag: None,
@@ -962,7 +1104,14 @@ async fn handle_resource_read(
                 limit: MAX_SEARCH_NOTES_LIMIT,
             };
             match ctx.backend.search_notes(query).await {
-                Ok(resp) => resource_json_ok(req_id, uri, &resp),
+                Ok(mut resp) => {
+                    let before = resp.notes.len();
+                    resp.notes
+                        .retain(|note| access.note_scope_denial(&note.scope).is_none());
+                    let removed = before.saturating_sub(resp.notes.len());
+                    resp.total_matched = resp.total_matched.saturating_sub(removed);
+                    resource_json_ok(req_id, uri, &resp)
+                }
                 Err(err) => jsonrpc_error(req_id, MCP_RESOURCE_NOT_FOUND, &err.to_string()),
             }
         }
@@ -1043,15 +1192,43 @@ async fn handle_resource_read(
                     );
                 }
                 return match ctx.backend.get_note(note_id.to_owned()).await {
-                    Ok(detail) => jsonrpc_result(
-                        req_id,
-                        json!({
-                            "contents": [{
-                                "uri": uri,
-                                "mimeType": "text/markdown",
-                                "text": detail.body
-                            }]
-                        }),
+                    Ok(detail) => {
+                        if let Some(refusal) = refuse_unauthorized_note_scope(
+                            &req_id,
+                            &detail.scope,
+                            caller,
+                            "resources/read",
+                            uri,
+                            ctx,
+                        )
+                        .await
+                        {
+                            return refusal;
+                        }
+                        jsonrpc_result(
+                            req_id,
+                            json!({
+                                "contents": [{
+                                    "uri": uri,
+                                    "mimeType": "text/markdown",
+                                    "text": detail.body
+                                }]
+                            }),
+                        )
+                    }
+                    Err(McpBackendError::HostNotAuthorized {
+                        host_id,
+                        session_id,
+                    }) => host_not_authorized_response(
+                        &req_id,
+                        &McpBackendError::HostNotAuthorized {
+                            host_id,
+                            session_id,
+                        },
+                        caller,
+                        "resources/read",
+                        uri,
+                        ctx,
                     ),
                     Err(err) => jsonrpc_error(req_id, MCP_RESOURCE_NOT_FOUND, &err.to_string()),
                 };
@@ -1112,6 +1289,7 @@ async fn list_prompts(ctx: &DispatchContext) -> Vec<Value> {
     ];
 
     if ctx.backend.is_notes_enabled().await
+        && let Ok(access) = ctx.backend.host_access().await
         && let Ok(search) = ctx
             .backend
             .search_notes(SearchNotesQuery {
@@ -1123,7 +1301,12 @@ async fn list_prompts(ctx: &DispatchContext) -> Vec<Value> {
             .await
     {
         for summary in search.notes {
-            if let Ok(detail) = ctx.backend.get_note(summary.id.clone()).await {
+            if access.note_scope_denial(&summary.scope).is_some() {
+                continue;
+            }
+            if let Ok(detail) = ctx.backend.get_note(summary.id.clone()).await
+                && access.note_scope_denial(&detail.scope).is_none()
+            {
                 let args: Vec<Value> = extract_template_var_specs(&detail.body)
                     .into_iter()
                     .map(|spec| {
@@ -1371,10 +1554,38 @@ async fn handle_prompt_get(
                 }
                 let detail = match ctx.backend.get_note(note_id.to_owned()).await {
                     Ok(note) => note,
+                    Err(McpBackendError::HostNotAuthorized {
+                        host_id,
+                        session_id,
+                    }) => {
+                        return host_not_authorized_response(
+                            &req_id,
+                            &McpBackendError::HostNotAuthorized {
+                                host_id,
+                                session_id,
+                            },
+                            caller,
+                            "prompts/get",
+                            &format!("runbook/{note_id}"),
+                            ctx,
+                        );
+                    }
                     Err(err) => {
                         return jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, &err.to_string());
                     }
                 };
+                if let Some(refusal) = refuse_unauthorized_note_scope(
+                    &req_id,
+                    &detail.scope,
+                    caller,
+                    "prompts/get",
+                    &format!("runbook/{note_id}"),
+                    ctx,
+                )
+                .await
+                {
+                    return refusal;
+                }
                 let specs = extract_template_var_specs(&detail.body);
                 let mut values = HashMap::new();
                 for spec in specs {

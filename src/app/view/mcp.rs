@@ -21,7 +21,9 @@ use shellune_core::monitor::{
     NetworkPortEntry, ProcessEntry, ResourceSampler, ResourceSnapshot, SystemServiceOverview,
     now_unix_ms, parse_container_ports,
 };
-use shellune_core::{HostId, NoteId, SecretString, SessionId, SessionKind, SessionState};
+use shellune_core::{
+    HostId, NoteId, NoteScope, SecretString, SessionId, SessionKind, SessionState,
+};
 use shellune_mcp::{
     APPROVAL_GATED_TOOL_NAMES, ActiveMcpSession, AppendNoteResult, ApprovalOperation,
     ApprovalRiskReason, CreateNoteInput, DEFAULT_BLOCK_MAX_OUTPUT_BYTES,
@@ -3147,6 +3149,34 @@ impl ShelluneView {
         }
     }
 
+    /// Checks a note's scope against host-level MCP authorization (R6).
+    fn mcp_note_scope_authorization(&self, scope: &NoteScope) -> Result<(), McpBackendError> {
+        if let NoteScope::Host { host_id } = scope
+            && !self
+                .book
+                .connection(*host_id)
+                .is_some_and(|record| record.allow_mcp())
+        {
+            return Err(McpBackendError::HostNotAuthorized {
+                host_id: host_id.to_string(),
+                session_id: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks whether a saved note's host scope permits MCP/AI access (R6).
+    /// Unknown or malformed note ids pass through to the normal not-found path.
+    pub(crate) fn mcp_note_authorization(&self, note_id: &str) -> Result<(), McpBackendError> {
+        let Some(id) = parse_note_id(note_id) else {
+            return Ok(());
+        };
+        let Some(note) = self.notes.get(id) else {
+            return Ok(());
+        };
+        self.mcp_note_scope_authorization(note.scope())
+    }
+
     /// Checks whether the saved host that owns `session_id` permits MCP/AI use (R6).
     pub(crate) fn mcp_session_authorization(
         &self,
@@ -3264,6 +3294,14 @@ impl ShelluneView {
                     SessionKind::Vnc { host } => ("vnc", Some(*host)),
                     SessionKind::Telnet { host } => ("telnet", Some(*host)),
                 };
+                if let Some(id) = host_id
+                    && !self
+                        .book
+                        .connection(id)
+                        .is_some_and(|record| record.allow_mcp())
+                {
+                    continue;
+                }
                 let host_name = host_id
                     .and_then(|id| self.book.connection(id))
                     .map(|record| record.name().to_owned());
@@ -3492,11 +3530,17 @@ impl ShelluneView {
                 reason: format!("Runbook notes storage is unreadable: {problem}"),
             });
         }
-        let matched = self.notes.book().search(
-            &query.query,
-            query.tag.as_deref(),
-            query.scope_filter.as_ref(),
-        );
+        let matched: Vec<_> = self
+            .notes
+            .book()
+            .search(
+                &query.query,
+                query.tag.as_deref(),
+                query.scope_filter.as_ref(),
+            )
+            .into_iter()
+            .filter(|note| self.mcp_note_scope_authorization(note.scope()).is_ok())
+            .collect();
         let total_matched = matched.len();
         let truncated = total_matched > query.limit;
         let notes = matched
@@ -3530,6 +3574,7 @@ impl ShelluneView {
                 note_id: note_id.to_owned(),
             });
         };
+        self.mcp_note_scope_authorization(note.scope())?;
         Ok(McpNoteDetail::from_note(note))
     }
 
@@ -3572,6 +3617,7 @@ impl ShelluneView {
                 note_id: note_id.to_owned(),
             });
         };
+        self.mcp_note_scope_authorization(note.scope())?;
         Ok(note.title().to_owned())
     }
 
@@ -3778,6 +3824,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Result<McpNoteDetail, McpBackendError> {
         self.mcp_preflight_notes_enabled()?;
+        self.mcp_note_scope_authorization(&input.scope)?;
         let id = self
             .notes
             .create(input.title, input.tags, input.scope, input.body)
@@ -3816,6 +3863,7 @@ impl ShelluneView {
                 note_id: input.note_id,
             });
         };
+        self.mcp_note_scope_authorization(&existing_scope)?;
         self.notes
             .update(id, input.title, input.tags, existing_scope, input.body)
             .map_err(|error| match error {
@@ -3848,11 +3896,12 @@ impl ShelluneView {
                 note_id: note_id.to_owned(),
             });
         };
-        if self.notes.get(id).is_none() {
+        let Some(existing_scope) = self.notes.get(id).map(|note| note.scope().clone()) else {
             return Err(McpBackendError::NoteNotFound {
                 note_id: note_id.to_owned(),
             });
-        }
+        };
+        self.mcp_note_scope_authorization(&existing_scope)?;
         self.notes
             .append_body(id, addition)
             .map_err(|error| match error {
