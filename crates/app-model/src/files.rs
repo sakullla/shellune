@@ -2796,7 +2796,7 @@ fn apply_local_permissions(paths: &[String], mode: u32, recursive: bool) -> Muta
         } else {
             steps
         };
-        return MutationOutcome::new(action, steps);
+        MutationOutcome::new(action, steps)
     }
     #[cfg(unix)]
     {
