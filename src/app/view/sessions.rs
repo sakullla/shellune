@@ -6,17 +6,20 @@
 //! or from its context menu, and where every closed record is cleared at once.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, MouseButton, Pixels, Point, SharedString, Window, div, px};
+use gpui::{Context, Div, MouseButton, Pixels, Point, SharedString, Stateful, Window, div, px};
 use shellune_core::{HostId, Session, SessionId, SessionKind, SessionState, SplitAxis};
 
-use super::ShelluneView;
 use super::overlays::clamp_menu;
 use super::shell::BarControl;
+use super::{LockedTabClose, ShelluneView};
 use crate::app::components;
 use crate::app::copy::menus_redesign_ux::menus_redesign_ux_for;
+use crate::app::copy::sessions_ux::sessions_ux_for;
 use crate::app::icons::Icon;
+use crate::app::nav::Destination;
 use crate::app::terminal::FontStep;
 use crate::app::theme::{self, palette, spacing};
+use crate::app::workspace::SectionState;
 use shellune_terminal::TerminalCharset;
 
 // The menu pieces are the shared components: a session row's menu is the same object as
@@ -31,6 +34,243 @@ const SESSION_MORE_WIDTH: f32 = 264.0;
 const SESSION_MORE_HEADER_ITEMS: usize = 2;
 
 impl ShelluneView {
+    /// Watches the session management page's search field (R7).
+    pub(super) fn bind_sessions_search(&mut self, cx: &mut Context<Self>) {
+        let search = self.sessions_search.clone();
+        cx.observe(&search, |view, field, cx| {
+            let query = field.read(cx).text().to_owned();
+            if view.sessions_query != query {
+                view.sessions_query = query;
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
+    /// Whether any session in this window can be started again (R7).
+    pub(super) fn has_reconnectable_sessions(&self) -> bool {
+        self.workspace
+            .sessions()
+            .items()
+            .iter()
+            .any(|session| self.may_reconnect_session(session.id()))
+    }
+
+    /// Whether any session in this window is still open, rather than a closed record (R7).
+    pub(super) fn has_open_sessions(&self) -> bool {
+        self.workspace
+            .sessions()
+            .items()
+            .iter()
+            .any(|session| !matches!(session.state(), SessionState::Closed))
+    }
+
+    /// Reconnects every ended session in this window through the single-session path (R7).
+    pub fn reconnect_all_sessions(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<SessionId> = self
+            .workspace
+            .sessions()
+            .items()
+            .iter()
+            .filter(|session| self.may_reconnect_session(session.id()))
+            .map(Session::id)
+            .collect();
+        for id in ids {
+            self.reconnect_session(id, cx);
+        }
+    }
+
+    /// Disconnects every open session in this window, keeping closed records (R7).
+    ///
+    /// Locked tabs and busy sessions are confirmed the way closing one session or tab
+    /// asks; the records stay in the session management page as closed.
+    pub fn disconnect_all_sessions(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<SessionId> = self
+            .workspace
+            .sessions()
+            .items()
+            .iter()
+            .filter(|session| !matches!(session.state(), SessionState::Closed))
+            .map(Session::id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let any_locked = ids.iter().any(|id| {
+            self.workspace
+                .tab_of_session(*id)
+                .and_then(|tab| self.workspace.layout().tab(tab))
+                .is_some_and(|tab| tab.locked())
+        });
+        if any_locked {
+            self.closing_locked = Some(LockedTabClose {
+                tabs: Vec::new(),
+                sessions: ids,
+                close_tabs: false,
+            });
+            cx.notify();
+            return;
+        }
+        self.close_sessions(ids, cx);
+    }
+
+    /// The sessions the session management page shows after its search and filter (R7).
+    fn sessions_visible(&self) -> Vec<&Session> {
+        let locale = self.workspace.locale();
+        let strings = self.strings();
+        let words: Vec<String> = self
+            .sessions_query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.workspace
+            .sessions()
+            .items()
+            .iter()
+            .filter(|session| {
+                if self.sessions_connected_only
+                    && !matches!(session.state(), SessionState::Connected)
+                {
+                    return false;
+                }
+                if words.is_empty() {
+                    return true;
+                }
+                let title = self.tab_label(session.id()).0;
+                let auto = self.tab_auto_title(session.id());
+                let target = self.target_of(session);
+                let kind = theme::session_kind_label(session.kind(), strings.local_shell_fallback);
+                let state = self.session_display_state(session, locale);
+                let haystack = format!("{title} {auto} {target} {kind} {state}").to_lowercase();
+                words.iter().all(|word| haystack.contains(word))
+            })
+            .collect()
+    }
+
+    /// Clears the session management page's search and connected-only filter (R7).
+    fn clear_sessions_filter(&mut self, cx: &mut Context<Self>) {
+        self.sessions_search
+            .update(cx, |field, cx| field.set_text(String::new(), cx));
+        self.sessions_query.clear();
+        self.sessions_connected_only = false;
+        cx.notify();
+    }
+
+    /// The session management page (R7): every session record in this window, with a
+    /// name/host search, a connected-only switch and the existing row actions.
+    pub(super) fn sessions_page(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let strings = self.strings();
+        let words = sessions_ux_for(self.workspace.locale());
+        let state = self.workspace.state(Destination::Sessions);
+        let total = self.workspace.sessions().items().len();
+        let visible = self.sessions_visible();
+        let narrowed = !self.sessions_query.trim().is_empty() || self.sessions_connected_only;
+        let count = narrowed.then(|| {
+            components::page_count(format!("{} / {}", visible.len(), total), metrics)
+                .into_any_element()
+        });
+        let header = components::page_header(strings.nav_sessions, count, None, metrics)
+            .px(self.page_margin());
+        let focused = self
+            .sessions_search
+            .read(cx)
+            .focus_handle()
+            .is_focused(window);
+        let search = div()
+            .flex_1()
+            .min_w(metrics.scale(200.0))
+            .debug_selector(|| "sessions.search".to_owned())
+            .child(components::search_field(
+                self.sessions_search.clone().into_any_element(),
+                None,
+                None,
+                if focused {
+                    components::ControlState::Focused
+                } else {
+                    components::ControlState::Resting
+                },
+                metrics,
+            ));
+        let toggle = components::checkbox(
+            "sessions.connected_only",
+            words.connected_only,
+            self.sessions_connected_only,
+            metrics,
+        )
+        .h(metrics.control_height())
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.sessions_connected_only = !this.sessions_connected_only;
+            cx.notify();
+        }));
+        let toolbar = div()
+            .debug_selector(|| "sessions.toolbar".to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .w_full()
+            .min_w_0()
+            .px(self.page_margin())
+            .child(search)
+            .child(toggle);
+        let body = if matches!(state, SectionState::Loading | SectionState::Failed) || total == 0 {
+            self.section_card(Destination::Sessions, state)
+        } else if visible.is_empty() {
+            let clear =
+                components::compact_button(words.clear_filter, components::Variant::Ghost, metrics)
+                    .id("sessions.clear_filter")
+                    .debug_selector(|| "sessions.clear_filter".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.clear_sessions_filter(cx);
+                    }));
+            div()
+                .debug_selector(|| "sessions.empty".to_owned())
+                .child(components::empty_state(
+                    Icon::Search,
+                    words.no_match,
+                    Some(SharedString::from(words.no_match_body)),
+                    Some(clear.into_any_element()),
+                    metrics,
+                ))
+        } else {
+            let list = div()
+                .debug_selector(|| "sessions.list".to_owned())
+                .flex()
+                .flex_col()
+                .gap(metrics.space(spacing::TIGHT));
+            self.session_rows_from(list, &visible, cx)
+        };
+        let column = components::centered_page_column(self.home_content_max_width(), metrics)
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(toolbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(self.page_margin())
+                    .pb(self.page_margin())
+                    .gap(metrics.space(spacing::SNUG))
+                    .child(body),
+            );
+        div()
+            .id("sessions.scroll")
+            .debug_selector(|| "sessions.page".to_owned())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(column)
+    }
+
     /// Whether the session record is closed: its tab is gone and only the record is
     /// left.
     pub(super) fn is_closed(&self, id: SessionId) -> bool {

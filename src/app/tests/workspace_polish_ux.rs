@@ -1018,4 +1018,94 @@ async fn one_sidebar_switches_pages_and_lists_the_categories_of_each(cx: &mut Te
     click(cx, "launcher.serial");
     settle(cx);
     assert!(cx.debug_bounds("connection.field.device").is_some());
+    press_key(cx, "escape");
+    settle(cx);
+    assert!(cx.debug_bounds("connection.field.device").is_none());
+
+    // R7: the workspace menu's session actions and the session management page.
+    let live = cx
+        .update(|_, app| {
+            view.read(app)
+                .workspace()
+                .sessions()
+                .items()
+                .iter()
+                .find(|session| matches!(session.state(), SessionState::Connected))
+                .map(Session::id)
+        })
+        .expect("the live remote session is still open");
+    click(cx, "header.primary");
+    settle(cx);
+    click(cx, "launcher.more");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("launcher.sessions.reconnect_all.disabled")
+            .is_some(),
+        "a live session alone leaves reconnect all disabled"
+    );
+    assert!(
+        cx.debug_bounds("launcher.sessions.disconnect_all")
+            .is_some(),
+        "an open session enables disconnect all"
+    );
+    click(cx, "launcher.sessions.manage");
+    settle(cx);
+    assert_eq!(destination_of(&view, cx), Destination::Sessions);
+    assert!(cx.debug_bounds("sessions.page").is_some());
+    assert!(cx.debug_bounds("row.0").is_some());
+
+    // The page filters by name and by host/address, and shows a clearable no-match state.
+    type_into(cx, "sessions.search", "web");
+    settle(cx);
+    assert!(cx.debug_bounds("row.0").is_some());
+    clear_field(cx, "sessions.search", 3);
+    type_into(cx, "sessions.search", "10.0.0.5");
+    settle(cx);
+    assert!(cx.debug_bounds("row.0").is_some());
+    clear_field(cx, "sessions.search", 8);
+    type_into(cx, "sessions.search", "no-such-session");
+    settle(cx);
+    assert!(cx.debug_bounds("sessions.empty").is_some());
+    assert!(cx.debug_bounds("row.0").is_none());
+    click(cx, "sessions.clear_filter");
+    settle(cx);
+    assert!(cx.debug_bounds("row.0").is_some());
+
+    // Connected-only hides the ended session until switched off, and reconnect all
+    // runs the single-session reconnect path for it.
+    click(cx, "sessions.connected_only");
+    settle(cx);
+    assert!(cx.debug_bounds("row.0").is_some());
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.simulate_remote_drop_for_test(live, SessionFailure::ConnectionLost, cx);
+        });
+    });
+    settle(cx);
+    assert!(
+        cx.debug_bounds("row.0").is_none(),
+        "connected-only hides a session that is no longer connected"
+    );
+    click(cx, "sessions.connected_only");
+    settle(cx);
+    assert!(cx.debug_bounds("row.0").is_some());
+    click(cx, "header.primary");
+    settle(cx);
+    click(cx, "launcher.more");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("launcher.sessions.reconnect_all").is_some(),
+        "an ended session enables reconnect all"
+    );
+    click(cx, "launcher.sessions.reconnect_all");
+    settle(cx);
+    assert!(
+        cx.update(|_, app| view.read(app).remote_state().is_some()),
+        "reconnect all reused the single-session reconnect form"
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).open_tabs()),
+        vec![live],
+        "reconnect all kept the session's tab"
+    );
 }

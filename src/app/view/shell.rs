@@ -263,7 +263,8 @@ impl ShelluneView {
             | Destination::Notes
             | Destination::Monitor
             | Destination::Batch
-            | Destination::Logs => false,
+            | Destination::Logs
+            | Destination::Sessions => false,
             Destination::LocalShells => !self.shows_terminal(Destination::LocalShells),
             _ => true,
         }

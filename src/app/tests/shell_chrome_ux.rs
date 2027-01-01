@@ -87,4 +87,73 @@ async fn switching_hosts_requires_the_original_ssh_route_even_after_opening_the_
     b.set_address("192.0.2.12").unwrap();
     reload(cx, &b);
     assert!(!is_open(cx));
+
+    // R7: the workspace menu disconnects every session in this window and keeps the
+    // closed records for the session management page.
+    click(cx, "header.primary");
+    click(cx, "launcher.more");
+    assert!(
+        cx.debug_bounds("launcher.sessions.reconnect_all.disabled")
+            .is_some(),
+        "three live sessions leave reconnect all disabled"
+    );
+    assert!(
+        cx.debug_bounds("launcher.sessions.disconnect_all")
+            .is_some()
+    );
+    click(cx, "launcher.sessions.disconnect_all");
+    assert!(
+        cx.update(|_, app| view.read(app).open_sessions().is_empty()),
+        "disconnect all closed every open session"
+    );
+    let records = cx.update(|_, app| {
+        view.read(app)
+            .workspace()
+            .sessions()
+            .items()
+            .iter()
+            .map(|session| (session.id(), session.state().clone()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(records.len(), 3, "closed session records stay in the list");
+    assert!(
+        records
+            .iter()
+            .all(|(_, state)| matches!(state, SessionState::Closed)),
+        "disconnect all marks every record closed: {records:?}"
+    );
+
+    // The session management page searches by host name and address, filters to
+    // connected sessions, and keeps the existing closed-record actions.
+    click(cx, "header.primary");
+    click(cx, "launcher.more");
+    assert!(
+        cx.debug_bounds("launcher.sessions.disconnect_all.disabled")
+            .is_some(),
+        "closed records alone leave disconnect all disabled"
+    );
+    click(cx, "launcher.sessions.manage");
+    assert_eq!(destination_of(&view, cx), Destination::Sessions);
+    assert!(cx.debug_bounds("sessions.page").is_some());
+    assert!(cx.debug_bounds("row.0").is_some());
+    assert!(cx.debug_bounds("row.2").is_some());
+    type_into(cx, "sessions.search", "app");
+    redraw(cx);
+    assert!(cx.debug_bounds("row.0").is_some());
+    clear_field(cx, "sessions.search", 3);
+    type_into(cx, "sessions.search", "127.0.0.1");
+    redraw(cx);
+    assert!(cx.debug_bounds("row.0").is_some());
+    click(cx, "sessions.connected_only");
+    redraw(cx);
+    assert!(cx.debug_bounds("sessions.empty").is_some());
+    assert!(cx.debug_bounds("row.0").is_none());
+    click(cx, "sessions.connected_only");
+    redraw(cx);
+    assert!(cx.debug_bounds("row.0").is_some());
+    right_click(cx, "row.0");
+    assert!(
+        cx.debug_bounds("session.menu.reopen").is_some(),
+        "the existing closed-session menu stays available"
+    );
 }

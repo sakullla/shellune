@@ -1396,6 +1396,9 @@ pub struct ShelluneView {
     /// The ended session a new attempt restarts, when the form was opened by a
     /// reconnect instead of by a host row.
     reconnect: Option<SessionId>,
+    /// Ended sessions whose reconnect form was parked behind another form; bringing
+    /// the form back restores its reconnect intent (R7).
+    waiting_reconnects: std::collections::HashSet<SessionId>,
     /// The credentials fields, created once and reused per attempt.
     remote_fields: RemoteFields,
     /// Focus and scrolling belong to the visible form, independently of the transport.
@@ -2323,6 +2326,12 @@ pub struct ShelluneView {
     remote_opened_from_workspace: bool,
     /// The session row whose menu is open, and where it was opened.
     session_menu: Option<(SessionId, gpui::Point<gpui::Pixels>)>,
+    /// Search field of the session management page (R7).
+    sessions_search: Entity<TextField>,
+    /// The session management page's query, mirrored from `sessions_search` (R7).
+    sessions_query: String,
+    /// Whether the session management page shows only connected sessions (R7).
+    sessions_connected_only: bool,
     /// The head's "more" menu: the session it acts on, and where it was opened (R5).
     ///
     /// The actions that are not worth a button of their own live here, so the head keeps
@@ -4458,6 +4467,14 @@ impl ShelluneView {
             field.set_clearable(true, cx);
             field
         });
+        let sessions_search_placeholder =
+            copy::sessions_ux::sessions_ux_for(workspace.locale()).sessions_search_placeholder;
+        let sessions_search = cx.new(|cx| {
+            let mut field = TextField::new(sessions_search_placeholder, cx);
+            field.set_bare(true, cx);
+            field.set_clearable(true, cx);
+            field
+        });
         let keys_search = cx.new(|cx| {
             let mut field = TextField::new(strings.keys_search_placeholder, cx);
             field.set_leading_icon(Icon::Search, cx);
@@ -4787,6 +4804,9 @@ impl ShelluneView {
             batch_run_hosts_scroll: gpui::UniformListScrollHandle::new(),
             hosts_search,
             group_search,
+            sessions_search,
+            sessions_query: String::new(),
+            sessions_connected_only: false,
             host_fields: None,
             import: ImportPanel::new(),
             import_path: None,
@@ -4867,6 +4887,7 @@ impl ShelluneView {
             reconnect_screens: HashMap::new(),
             showing_connection_form: false,
             reconnect: None,
+            waiting_reconnects: std::collections::HashSet::new(),
             remote_controls: connection::ConnectionControls::new(cx),
             remote_fields: RemoteFields {
                 password,
@@ -5344,6 +5365,7 @@ impl ShelluneView {
         view.bind_cleanup(cx);
         view.bind_shell_path(cx);
         view.bind_host_search(cx);
+        view.bind_sessions_search(cx);
         view.bind_keys_search(cx);
         view.bind_terminal_fields(cx);
         view.bind_tool_policy_fields(cx);
@@ -8154,6 +8176,11 @@ impl ShelluneView {
                 &self.group_search,
                 copy::ux_for(self.workspace.locale()).hosts_group_search_placeholder,
             ),
+            (
+                &self.sessions_search,
+                copy::sessions_ux::sessions_ux_for(self.workspace.locale())
+                    .sessions_search_placeholder,
+            ),
             (&self.keys_search, strings.keys_search_placeholder),
             (
                 &self.terminal_font_picker.search_field,
@@ -10076,6 +10103,7 @@ impl ShelluneView {
         if self.reconnect == Some(id) {
             self.reconnect = None;
         }
+        self.waiting_reconnects.remove(&id);
         if self.closing == Some(id) {
             self.closing = None;
         }
@@ -12434,7 +12462,6 @@ impl ShelluneView {
             Destination::Ai if !self.ai_enabled => return,
             Destination::Notes if !self.notes_enabled => return,
             Destination::Monitor if !self.monitor_can_fill_window() => return,
-            Destination::Sessions => Destination::LocalShells,
             other => other,
         };
         self.dismiss_open_launcher();
@@ -15279,6 +15306,10 @@ impl ShelluneView {
             } else {
                 self.park_session_form(id);
             }
+            if self.reconnect == Some(id) {
+                self.reconnect = None;
+                self.waiting_reconnects.insert(id);
+            }
             return Some(id);
         }
         let Some(panel) = self.remote.take() else {
@@ -15394,6 +15425,17 @@ impl ShelluneView {
             self.remote = self.attempts[index].panel.take();
             self.chain = self.attempts[index].chain.take();
             self.form_session = Some(id);
+        }
+        if self.waiting_reconnects.contains(&id) {
+            if self
+                .workspace
+                .session(id)
+                .is_some_and(|session| session.state().can_reconnect())
+            {
+                self.reconnect = Some(id);
+            } else {
+                self.waiting_reconnects.remove(&id);
+            }
         }
         self.active = Some(id);
         self.stop_inactive_line_senders(cx);
@@ -16494,6 +16536,7 @@ impl ShelluneView {
     /// nothing from the previous attempt reaches the next one.
     fn session_for_form(&mut self, host: &HostConfig) -> Option<SessionId> {
         if let Some(id) = self.reconnect.take() {
+            self.waiting_reconnects.remove(&id);
             if !self.workspace.session_reconnecting(id) {
                 return None;
             }
@@ -20066,9 +20109,14 @@ impl ShelluneView {
     /// behind modal backdrops rather than an open modal's own controls.
     pub(super) fn is_background_surface_focus(&self, handle: &FocusHandle, cx: &gpui::App) -> bool {
         self.session_of_work_focus(handle).is_some()
-            || [&self.hosts_search, &self.group_search, &self.keys_search]
-                .into_iter()
-                .any(|field| field.read(cx).focus_handle() == handle)
+            || [
+                &self.hosts_search,
+                &self.group_search,
+                &self.sessions_search,
+                &self.keys_search,
+            ]
+            .into_iter()
+            .any(|field| field.read(cx).focus_handle() == handle)
             || self
                 .files_filter_fields
                 .values()
@@ -21295,11 +21343,36 @@ impl ShelluneView {
         detail: Option<String>,
         selected: bool,
     ) -> Div {
+        self.menu_item_enabled(icon, accent, label, detail, selected, true)
+    }
+
+    /// [`Self::menu_item`] that can be shown disabled, for an action that cannot run now.
+    fn menu_item_enabled(
+        &self,
+        icon: Icon,
+        accent: bool,
+        label: String,
+        detail: Option<String>,
+        selected: bool,
+        enabled: bool,
+    ) -> Div {
         let metrics = self.metrics();
         // The hover is the menu entry's own, so this richer line answers the pointer
         // the way every other menu entry does.
         let hover = components::menu_item_face(components::ControlState::Hovered);
         let (hover_fill, hover_text) = (hover.fill_color(), hover.text_color());
+        let text = if enabled {
+            palette::TEXT_PRIMARY
+        } else {
+            palette::TEXT_MUTED
+        };
+        let icon_color = if !enabled {
+            palette::TEXT_MUTED
+        } else if accent {
+            palette::ACCENT
+        } else {
+            palette::TEXT_SECONDARY
+        };
         div()
             .flex()
             .flex_none()
@@ -21309,9 +21382,11 @@ impl ShelluneView {
             .px(metrics.space(spacing::TIGHT))
             .rounded(metrics.radius(radius::MEDIUM - 2.0))
             .text_size(metrics.label_size())
-            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover_fill).text_color(hover_text))
+            .text_color(theme::swatch(text))
+            .when(enabled, |row| {
+                row.cursor_pointer()
+                    .hover(move |style| style.bg(hover_fill).text_color(hover_text))
+            })
             .child(
                 div()
                     .flex()
@@ -21328,11 +21403,7 @@ impl ShelluneView {
                     .child(icons::icon(
                         icon,
                         metrics.small_icon_size(),
-                        theme::swatch(if accent {
-                            palette::ACCENT
-                        } else {
-                            palette::TEXT_SECONDARY
-                        }),
+                        theme::swatch(icon_color),
                     )),
             )
             .child(
@@ -21642,7 +21713,86 @@ impl ShelluneView {
                 ),
         );
         if self.launcher_more_open {
+            let session_words = copy::sessions_ux::sessions_ux_for(self.workspace.locale());
+            let can_reconnect_all = self.has_reconnectable_sessions();
+            let can_disconnect_all = self.has_open_sessions();
+            let reconnect_selector: &'static str = if can_reconnect_all {
+                "launcher.sessions.reconnect_all"
+            } else {
+                "launcher.sessions.reconnect_all.disabled"
+            };
+            let disconnect_selector: &'static str = if can_disconnect_all {
+                "launcher.sessions.disconnect_all"
+            } else {
+                "launcher.sessions.disconnect_all.disabled"
+            };
             foot = foot
+                .child(
+                    self.menu_item_enabled(
+                        Icon::Refresh,
+                        false,
+                        session_words.reconnect_all.to_owned(),
+                        None,
+                        false,
+                        can_reconnect_all,
+                    )
+                    .id(reconnect_selector)
+                    .debug_selector(move || reconnect_selector.to_owned())
+                    .tooltip(components::tooltip(if can_reconnect_all {
+                        session_words.reconnect_all_hint
+                    } else {
+                        session_words.reconnect_all_none
+                    }))
+                    .when(can_reconnect_all, |row| {
+                        row.on_click(cx.listener(|this, _event, window, cx| {
+                            this.dismiss_open_launcher();
+                            if this.workspace.destination() == Destination::Sessions {
+                                this.select(Destination::LocalShells, window, cx);
+                            }
+                            this.reconnect_all_sessions(cx);
+                        }))
+                    }),
+                )
+                .child(
+                    self.menu_item_enabled(
+                        Icon::Close,
+                        false,
+                        session_words.disconnect_all.to_owned(),
+                        None,
+                        false,
+                        can_disconnect_all,
+                    )
+                    .id(disconnect_selector)
+                    .debug_selector(move || disconnect_selector.to_owned())
+                    .tooltip(components::tooltip(if can_disconnect_all {
+                        session_words.disconnect_all_hint
+                    } else {
+                        session_words.disconnect_all_none
+                    }))
+                    .when(can_disconnect_all, |row| {
+                        row.on_click(cx.listener(|this, _event, _window, cx| {
+                            this.dismiss_open_launcher();
+                            this.disconnect_all_sessions(cx);
+                        }))
+                    }),
+                )
+                .child(
+                    self.menu_item_enabled(
+                        Icon::Layers,
+                        false,
+                        session_words.manage_sessions.to_owned(),
+                        None,
+                        false,
+                        true,
+                    )
+                    .id("launcher.sessions.manage")
+                    .debug_selector(|| "launcher.sessions.manage".to_owned())
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.dismiss_open_launcher();
+                        this.select(Destination::Sessions, window, cx);
+                    })),
+                )
+                .child(components::menu_divider(metrics))
                 .child(
                     self.menu_item(
                         Icon::FolderOpen,
@@ -22279,6 +22429,21 @@ impl ShelluneView {
                 .overflow_hidden()
                 .bg(theme::swatch(palette::CHROME))
                 .child(self.session_logs_workspace_page(window, cx));
+        }
+        if destination == Destination::Sessions {
+            return div()
+                .id("sessions.frame")
+                .track_focus(self.destination_focus(Destination::Sessions))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme::swatch(palette::CHROME))
+                .child(workspace_page(
+                    self.sessions_page(window, cx),
+                    Some("sessions.sheet"),
+                ));
         }
         if self.shows_terminal(destination) {
             return div()
