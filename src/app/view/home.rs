@@ -1715,10 +1715,9 @@ impl ShelluneView {
         };
         children.insert(insert, from.clone());
         let writer = self.group_writer();
-        let outcome =
-            writer
-                .service
-                .reorder_group_children(&self.groups, parent.as_ref(), &children);
+        let outcome = writer
+            .service
+            .reorder_group_children(&tree, parent.as_ref(), &children);
         self.finish_group_write(writer);
         match outcome {
             Ok(groups) => {

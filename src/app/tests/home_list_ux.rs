@@ -1239,9 +1239,12 @@ async fn selection_bulk_edit_connect_selected_group_actions_and_drag_order_persi
     let b = stored_host("web-b", "192.0.2.2", 22, "deploy", Some("Prod"));
     let c = stored_host("db-c", "192.0.2.3", 22, "postgres", Some("Staging"));
     let d = stored_host("old-d", "192.0.2.4", 22, "ops", Some("Archive"));
+    // A group named only by a host (no groups.json entry) is still drawn in the
+    // sidebar and counts as a sibling when another group is dropped (R1).
+    let e = stored_host("edge-e", "192.0.2.5", 22, "edge", Some("Implicit"));
     seed(
         &dir.store(),
-        vec![a.clone(), b.clone(), c.clone(), d.clone()],
+        vec![a.clone(), b.clone(), c.clone(), d.clone(), e.clone()],
     );
     shellune_storage::GroupStore::at(dir.path())
         .save(
@@ -1270,7 +1273,7 @@ async fn selection_bulk_edit_connect_selected_group_actions_and_drag_order_persi
             .map(|host| host.name().to_owned())
             .collect()
     });
-    assert_eq!(names, ["web-b", "db-c", "web-a", "old-d"]);
+    assert_eq!(names, ["web-b", "db-c", "web-a", "old-d", "edge-e"]);
     let reloaded_names: Vec<String> = dir
         .store()
         .load()
@@ -1301,7 +1304,11 @@ async fn selection_bulk_edit_connect_selected_group_actions_and_drag_order_persi
         .into_iter()
         .map(GroupPath::to_canonical)
         .collect();
-    assert_eq!(group_order, ["Staging", "Archive", "Prod"]);
+    assert_eq!(
+        group_order,
+        ["Staging", "Archive", "Prod", "Implicit"],
+        "dragging stored groups keeps an implicit sibling visible in order"
+    );
     redraw(cx);
 
     // The group menu collapses/expands the branch and opens every host in its own tab.
@@ -1364,4 +1371,7 @@ async fn selection_bulk_edit_connect_selected_group_actions_and_drag_order_persi
         "a host not picked keeps its own user"
     );
     assert!(untouched.tags().is_empty());
+    let implicit = updated.host(e.id()).expect("edge-e stays");
+    assert_eq!(implicit.user(), "edge");
+    assert!(implicit.tags().is_empty());
 }

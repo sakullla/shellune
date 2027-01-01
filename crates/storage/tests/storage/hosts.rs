@@ -930,6 +930,12 @@ fn host_notes_colour_search_and_explicit_order_survive_a_restart() {
     // Multi-keyword AND search, offline pinyin (full and initials) and exact mode.
     assert!(host_matches(&chinese, "bei"));
     assert!(host_matches(&chinese, "beijing"));
+    let only_shi = host("试", "192.0.2.98", 22, "ops", None);
+    assert!(host_matches(&only_shi, "shi"), "试 reads shi");
+    assert!(
+        !host_matches(&only_shi, "ce"),
+        "试 must not be listed under ce"
+    );
     assert!(host_matches(&chinese, "bjcsfwq"));
     assert!(host_matches(&chinese, "bjcsfuwuqi"));
     assert!(host_matches(&chinese, "bei 生产"));
