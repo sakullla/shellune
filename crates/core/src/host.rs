@@ -548,8 +548,11 @@ pub struct HostConfig {
     enter_mode: Option<HostEnterChoice>,
     /// Optional remote directory the SFTP file view starts in for this host (R4).
     ///
-    /// Absent means the last remembered directory or the login directory. Kept with the
-    /// host record so it follows backups and sync; older files stay byte-identical.
+    /// Tried when this host has no last remembered remote directory yet; once a folder
+    /// has been browsed for the host, the remembered folder wins on later opens and
+    /// reconnects. Absent (or when no remembered folder exists) means the login
+    /// directory. Kept with the host record so it follows backups and sync; older files
+    /// stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sftp_remote_dir: Option<String>,
 }
@@ -1527,7 +1530,9 @@ impl HostConfig {
 
     /// Sets or clears the host's SFTP starting directory (R4).
     ///
-    /// A blank value or control characters clear it, so older records stay unchanged.
+    /// It is used when the host has no remembered remote folder yet; a later open returns
+    /// to the last remembered folder. A blank value or control characters clear it, so
+    /// older records stay unchanged.
     pub fn set_sftp_remote_dir(&mut self, dir: Option<&str>) {
         self.sftp_remote_dir = normalize_sftp_remote_dir(dir.map(str::to_owned));
     }

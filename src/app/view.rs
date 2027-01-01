@@ -28562,10 +28562,10 @@ impl ShelluneView {
             && let Some(id) = self.active
         {
             let rows = self.files.rows(id, source);
-            let index = self.files.selected(id, source).and_then(|name| {
-                (0..rows.row_count())
-                    .find(|&index| rows.row(index).is_some_and(|row| row.name() == name))
-            });
+            let index = self
+                .files
+                .selected(id, source)
+                .and_then(|name| rows.row_index_of(name));
             if let Some(index) = index {
                 self.files_select_row(id, source, index, cx);
             }
@@ -29001,10 +29001,7 @@ impl ShelluneView {
         let current = self
             .files
             .selected(id, source)
-            .and_then(|name| {
-                (0..rows.row_count())
-                    .find(|&index| rows.row(index).is_some_and(|row| row.name() == name))
-            })
+            .and_then(|name| rows.row_index_of(name))
             .unwrap_or(0);
         let step = {
             let scroll = self.files_list_scroll(source).0.borrow();
@@ -29037,9 +29034,10 @@ impl ShelluneView {
         if count == 0 {
             return;
         }
-        let current = self.files.selected(id, source).and_then(|name| {
-            (0..count).find(|&index| rows.row(index).is_some_and(|row| row.name() == name))
-        });
+        let current = self
+            .files
+            .selected(id, source)
+            .and_then(|name| rows.row_index_of(name));
         let next = match current {
             Some(index) => {
                 let moved = index as isize + delta;
@@ -29115,9 +29113,10 @@ impl ShelluneView {
         typed.push(letter);
         let rows = self.files.rows(id, source);
         let count = rows.row_count();
-        let current = self.files.selected(id, source).and_then(|name| {
-            (0..count).find(|&index| rows.row(index).is_some_and(|row| row.name() == name))
-        });
+        let current = self
+            .files
+            .selected(id, source)
+            .and_then(|name| rows.row_index_of(name));
         if let Some(index) = crate::app::files::type_ahead_index(count, current, &typed, |index| {
             rows.row(index).map_or("", |row| row.name())
         }) {
@@ -29516,6 +29515,12 @@ impl ShelluneView {
             .iter()
             .map(|entry| entry.name().to_owned())
             .collect()
+    }
+
+    /// The entry one column's keyboard row is on, for a test.
+    #[cfg(test)]
+    pub fn files_selected_for_test(&self, id: SessionId, source: FileSource) -> Option<String> {
+        self.files.selected(id, source).map(str::to_owned)
     }
 
     /// Whether the SFTP file browser is open for `id`, for a test.

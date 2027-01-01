@@ -35,7 +35,7 @@ fn the_file_view_checks_names_drops_foreign_answers_and_ends_with_its_session(
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = remote_view_with_host(cx, |host| {
-        host.set_sftp_remote_dir(Some("/srv/missing"));
+        host.set_sftp_remote_dir(Some("/srv/missing/"));
     });
     let id = live_remote(cx, &view);
     // The host's SFTP start folder is tried first; an unreadable one falls back to the
@@ -53,7 +53,7 @@ fn the_file_view_checks_names_drops_foreign_answers_and_ends_with_its_session(
         Some(shellune_core::BrowseRequest::List { request, path }) => {
             assert_eq!(
                 path, "/srv/missing",
-                "the host's start folder was asked for"
+                "the host's start folder is normalized before it is asked for"
             );
             *request
         }

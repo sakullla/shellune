@@ -467,12 +467,10 @@ impl ShelluneView {
         if !self.files.sort_by(id, source, key) {
             return;
         }
-        let selected = self.files.selected(id, source).and_then(|name| {
-            self.files
-                .rows(id, source)
-                .iter()
-                .position(|row| row.name() == name)
-        });
+        let selected = self
+            .files
+            .selected(id, source)
+            .and_then(|name| self.files.rows(id, source).row_index_of(name));
         if let Some(index) = selected {
             self.files_select_row(id, source, index, cx);
         } else {

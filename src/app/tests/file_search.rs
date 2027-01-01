@@ -1151,9 +1151,30 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
     }
     assert!(cx.debug_bounds("files.sort.permissions").is_some());
     let rows_at = |cx: &mut VisualTestContext| column_rows(cx, &view, id, FileSource::Remote);
+    click(cx, "files.row.2");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .files_selected_for_test(id, FileSource::Remote)),
+        Some("m.txt".to_owned()),
+        "the row chosen before sorting is the one the keyboard is on"
+    );
     click(cx, "files.sort.owner");
     redraw(cx);
     assert_eq!(rows_at(cx), ["docs", "a.txt", "z.txt", "m.txt"]);
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .files_selected_for_test(id, FileSource::Remote)),
+        Some("m.txt".to_owned()),
+        "sorting keeps the same entry selected, not the one at its old entry index"
+    );
+    assert_inside_bounds(
+        bounds_of(cx, "files.row.3"),
+        bounds_of(cx, "files.list"),
+        "the sorted selected row",
+    );
     click(cx, "files.sort.owner");
     redraw(cx);
     assert_eq!(rows_at(cx), ["docs", "z.txt", "a.txt", "m.txt"]);
@@ -1322,6 +1343,60 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
         pick(cx, "files.more", "files.menu.columns.permissions");
     }
     redraw(cx);
+
+    // A search hit reveals the matching entry: the selected row stays the match (not the
+    // synthetic parent or the row before it) and is scrolled into view (R4).
+    click(cx, "files.row.0");
+    press_key(cx, "ctrl-shift-f");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.search.panel").is_some());
+    cx.simulate_input("notes");
+    cx.run_until_parked();
+    press_key(cx, "enter");
+    redraw(cx);
+    let search = match remote.requests().last() {
+        Some(BrowseRequest::List { request, path }) => {
+            assert_eq!(path, "/home/deploy");
+            *request
+        }
+        other => panic!("the search reads its root, got {other:?}"),
+    };
+    remote.reply(
+        search,
+        "/home/deploy",
+        &[("docs", folder), ("notes.txt", File)],
+    );
+    pump_files(cx, &view);
+    redraw(cx);
+    assert!(cx.debug_bounds("files.search.hit.0").is_some());
+    click(cx, "files.search.hit.0");
+    redraw(cx);
+    let reveal = match remote.requests().last() {
+        Some(BrowseRequest::List { request, path }) => {
+            assert_eq!(path, "/home/deploy");
+            *request
+        }
+        other => panic!("the hit reveals its folder, got {other:?}"),
+    };
+    remote.reply(
+        reveal,
+        "/home/deploy",
+        &[("docs", folder), ("notes.txt", File)],
+    );
+    pump_files(cx, &view);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .files_selected_for_test(id, FileSource::Remote)),
+        Some("notes.txt".to_owned()),
+        "revealing a hit selects that entry, not the parent row"
+    );
+    assert_inside_bounds(
+        bounds_of(cx, "files.row.1"),
+        bounds_of(cx, "files.list"),
+        "the revealed hit row",
+    );
 
     // Narrowing the dock folds commands into the menu instead of cutting them off.
     cx.simulate_resize(size(px(1280.0), px(800.0)));

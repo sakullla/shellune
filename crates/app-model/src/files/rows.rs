@@ -195,6 +195,13 @@ impl<'a> FileRows<'a> {
             .get(entry_index)
             .map(|&row| FileRow::Entry(&self.entries[row]))
     }
+
+    /// The drawn row index (including the synthetic parent, when present) of the entry
+    /// called `name`. View code passes this index to its scroll and selection helpers.
+    #[must_use]
+    pub fn row_index_of(&self, name: &str) -> Option<usize> {
+        (0..self.row_count()).find(|&index| self.row(index).is_some_and(|row| row.name() == name))
+    }
 }
 
 impl Index<usize> for FileRows<'_> {

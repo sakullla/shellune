@@ -1227,7 +1227,9 @@ impl FileViews {
                 .or_else(|| files.remote_start.clone())
             {
                 // The remembered or configured start folder is tried before the login
-                // directory; an unreadable one falls back with a notice below.
+                // directory; an unreadable one falls back with a notice below. The
+                // browser normalizes the path, so the pending value is normalized too.
+                let path = normalize_path(&path);
                 files.remote_fallback = Some(path.clone());
                 files.remote_browser.begin_list(path)
             } else {
@@ -1239,6 +1241,7 @@ impl FileViews {
                 .clone()
                 .or_else(|| files.remembered_local.clone())
             {
+                let path = normalize_path(&path);
                 files.local_fallback = Some(path.clone());
                 files.local_browser.begin_list(path)
             } else {
@@ -1279,6 +1282,7 @@ impl FileViews {
             .clone()
             .or_else(|| files.remembered_local.clone())
         {
+            let local_path = normalize_path(&local_path);
             files.local_fallback = Some(local_path.clone());
             files.local_browser.begin_list(local_path)
         } else {
@@ -1430,7 +1434,9 @@ impl FileViews {
         };
         let request = browser.begin_list(target);
         let sent = deliver(files, source, request);
-        if !sent {
+        if sent {
+            self.stop_following(session, source);
+        } else {
             files.history_mut(source).cancel_pending();
         }
         sent
@@ -2068,8 +2074,12 @@ fn pump_side(files: &mut SessionFiles, source: FileSource) -> PumpedSide {
             }
             Some(Err(Some(path))) => {
                 files.history_mut(source).observe_failure(&path);
-                let pending = files.fallback_mut(source).take();
-                if pending.as_deref() == Some(path.as_str()) {
+                let pending_matches = files
+                    .fallback_mut(source)
+                    .as_deref()
+                    .is_some_and(|pending| normalize_path(pending) == path);
+                if pending_matches {
+                    *files.fallback_mut(source) = None;
                     *files.notice_slot_mut(source) = Some(path);
                     let request = side_mut(files, source).map(|browser| browser.begin_home());
                     if let Some(request) = request {
@@ -4159,7 +4169,7 @@ mod tests {
         host_views.configure_host(
             second,
             Some("host-one".to_owned()),
-            Some("/start".to_owned()),
+            Some("/start/".to_owned()),
         );
         assert!(host_views.open(second));
         let request = match remote.requests().last() {
@@ -4183,7 +4193,8 @@ mod tests {
         host_views.pump();
         assert_eq!(
             host_views.directory_notice(second, FileSource::Remote),
-            Some("/start")
+            Some("/start"),
+            "a start folder written with a trailing slash still falls back with a notice"
         );
         let request = match remote.requests().last() {
             Some(BrowseRequest::Home { request }) => *request,
@@ -4226,6 +4237,92 @@ mod tests {
         assert_eq!(
             next_views.browser(third).and_then(FileBrowser::path),
             Some("/home/ops")
+        );
+
+        // Back and forward are hand navigation: on the remote column they stop shell
+        // following, while the local column leaves following alone (R4).
+        let follow_session = SessionId::new();
+        let follow_remote = FakeChannel::accepting();
+        let follow_local = FakeChannel::accepting();
+        let mut follow_views = FileViews::new();
+        follow_views.attach(
+            follow_session,
+            "web",
+            "deploy@10.0.0.7:22",
+            Box::new(follow_remote.clone()),
+        );
+        follow_views.attach_local_for_test(follow_session, Box::new(follow_local.clone()));
+        follow_remote.reply(1, "/home/deploy", &[("docs", FileKind::Directory)]);
+        follow_local.reply(1, "/work", &[("project", FileKind::Directory)]);
+        assert!(follow_views.open(follow_session));
+        follow_views.pump();
+        assert!(follow_views.follows(follow_session));
+        assert!(follow_views.list_at(follow_session, FileSource::Local, "/work/sub"));
+        let request = match follow_local.requests().last() {
+            Some(BrowseRequest::List { request, path, .. }) => {
+                assert_eq!(path, "/work/sub");
+                *request
+            }
+            other => panic!("a local listing was asked for, got {other:?}"),
+        };
+        follow_local.reply(request, "/work/sub", &[]);
+        follow_views.pump();
+        assert!(follow_views.back_in(follow_session, FileSource::Local));
+        let request = match follow_local.requests().last() {
+            Some(BrowseRequest::List { request, path, .. }) => {
+                assert_eq!(path, "/work");
+                *request
+            }
+            other => panic!("local back asked for /work, got {other:?}"),
+        };
+        follow_local.reply(request, "/work", &[("project", FileKind::Directory)]);
+        follow_views.pump();
+        assert!(
+            follow_views.follows(follow_session),
+            "local history navigation leaves remote following on"
+        );
+        follow_views.note_terminal_directory(follow_session, "/var/log", true);
+        let request = match follow_remote.requests().last() {
+            Some(BrowseRequest::List { request, path, .. }) => {
+                assert_eq!(path, "/var/log");
+                *request
+            }
+            other => panic!("following asked for /var/log, got {other:?}"),
+        };
+        follow_remote.reply(request, "/var/log", &[("syslog", FileKind::File)]);
+        follow_views.pump();
+        assert!(follow_views.follows(follow_session));
+        assert!(follow_views.back_in(follow_session, FileSource::Remote));
+        let request = match follow_remote.requests().last() {
+            Some(BrowseRequest::List { request, path, .. }) => {
+                assert_eq!(path, "/home/deploy");
+                *request
+            }
+            other => panic!("remote back asked for /home/deploy, got {other:?}"),
+        };
+        follow_remote.reply(request, "/home/deploy", &[("docs", FileKind::Directory)]);
+        follow_views.pump();
+        assert!(
+            !follow_views.follows(follow_session),
+            "remote back is hand navigation and stops following"
+        );
+        follow_views.note_terminal_directory(follow_session, "/home/deploy", true);
+        follow_views.set_follow(follow_session, true);
+        assert!(follow_views.follows(follow_session));
+        assert!(follow_views.can_forward_in(follow_session, FileSource::Remote));
+        assert!(follow_views.forward_in(follow_session, FileSource::Remote));
+        let request = match follow_remote.requests().last() {
+            Some(BrowseRequest::List { request, path, .. }) => {
+                assert_eq!(path, "/var/log");
+                *request
+            }
+            other => panic!("remote forward asked for /var/log, got {other:?}"),
+        };
+        follow_remote.reply(request, "/var/log", &[("syslog", FileKind::File)]);
+        follow_views.pump();
+        assert!(
+            !follow_views.follows(follow_session),
+            "remote forward is hand navigation and stops following"
         );
     }
 }

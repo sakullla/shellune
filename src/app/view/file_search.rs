@@ -182,7 +182,7 @@ impl ShelluneView {
                 let index = self
                     .files
                     .selected(session, FileSource::Remote)
-                    .and_then(|selected| rows.iter().position(|row| row.name() == selected));
+                    .and_then(|selected| rows.row_index_of(selected));
                 if let Some(index) = index {
                     self.files_select_row(session, FileSource::Remote, index, cx);
                 }
