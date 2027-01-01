@@ -22330,6 +22330,7 @@ impl ShelluneView {
         let destination = self.workspace.destination();
         match destination {
             Destination::Settings
+            | Destination::Sessions
             | Destination::Monitor
             | Destination::Batch
             | Destination::Logs => false,

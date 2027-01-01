@@ -1054,6 +1054,28 @@ async fn one_sidebar_switches_pages_and_lists_the_categories_of_each(cx: &mut Te
     assert!(cx.debug_bounds("sessions.page").is_some());
     assert!(cx.debug_bounds("row.0").is_some());
 
+    // The sessions page owns its keys: typing, arrows, Enter and Delete never reach
+    // the hidden hosts search or list (R7).
+    let tabs_before = cx.update(|_, app| view.read(app).open_tabs());
+    cx.simulate_keystrokes("x");
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).hosts_state().search().to_owned()),
+        "",
+        "typing on the sessions page never changes the hidden hosts search"
+    );
+    press_key(cx, "delete");
+    press_key(cx, "down");
+    press_key(cx, "enter");
+    settle(cx);
+    assert!(cx.debug_bounds("hosts.confirm").is_none());
+    assert_eq!(destination_of(&view, cx), Destination::Sessions);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).open_tabs()),
+        tabs_before,
+        "keys on the sessions page never open or switch hosts"
+    );
+
     // The page filters by name and by host/address, and shows a clearable no-match state.
     type_into(cx, "sessions.search", "web");
     settle(cx);

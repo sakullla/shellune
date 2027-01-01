@@ -278,6 +278,7 @@ impl ShelluneView {
         !matches!(
             destination,
             Destination::Settings
+                | Destination::Sessions
                 | Destination::Ai
                 | Destination::Notes
                 | Destination::Monitor
