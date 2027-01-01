@@ -3994,6 +3994,8 @@ mod tests {
                     .any(|step| step.path().ends_with("/missing"))
             );
         }
+        #[cfg(not(unix))]
+        let _ = partial;
 
         // Column visibility and widths persist together, and a legacy file still loads.
         let columns_root = TempDir::new();
