@@ -187,6 +187,7 @@ pub use security::{
 pub use snippet_io::{
     SnippetExportFormat, SnippetImportReport, export_snippets_json, export_snippets_text,
     export_snippets_to_path, import_snippets, import_snippets_from_path,
+    import_snippets_from_path_with, import_snippets_with,
 };
 pub use snippets::{FILE_NAME as SNIPPETS_FILE_NAME, SnippetStore};
 pub use ssh_config::{

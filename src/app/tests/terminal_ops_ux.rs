@@ -151,6 +151,14 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
     sbook
         .set_shortcut(sid, Some("alt-k"))
         .expect("terminal shortcut");
+    let long_body = (1..=12)
+        .map(|line| format!("echo long line {line}"))
+        .chain(std::iter::once(format!("echo {}", "x".repeat(180))))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let long_id = sbook
+        .create("Long Preview", long_body.clone())
+        .expect("create long preview snippet");
     SnippetStore::at(&dir.path)
         .save(&sbook)
         .expect("save snippets");
@@ -344,11 +352,43 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
         tip.contains("echo one\necho two\necho three"),
         "hover preview shows the whole multi-line command: {tip:?}"
     );
+    let long_tip = vcx
+        .update(|_, app| view.read(app).snippet_row_tooltip_for_test(long_id))
+        .expect("the long snippet has a tooltip");
+    assert!(long_tip.contains("echo long line 12"), "{long_tip:?}");
+    assert!(long_tip.contains(&"x".repeat(180)), "{long_tip:?}");
     assert!(vcx.debug_bounds("snippet.shortcut.0").is_some());
-    click(vcx, "snippet.row.1");
-    click(vcx, "snippet.edit.1");
+    let list_width = bounds_of(vcx, "snippets.list").size.width;
+    vcx.simulate_mouse_move(point(px(1.0), px(1.0)), None, Modifiers::default());
+    vcx.run_until_parked();
+    hover(vcx, "snippet.row.1");
+    vcx.background_executor
+        .advance_clock(std::time::Duration::from_millis(700));
+    vcx.run_until_parked();
+    redraw(vcx);
+    redraw(vcx);
+    let preview = bounds_of(vcx, "snippet.preview.tooltip");
+    assert!(
+        preview.size.height > px(170.0),
+        "the real hover preview keeps all 13 lines instead of clamping at 8: {preview:?}"
+    );
+    assert_eq!(
+        bounds_of(vcx, "snippets.list").size.width,
+        list_width,
+        "the floating preview does not widen the list"
+    );
+    vcx.simulate_mouse_move(point(px(1.0), px(1.0)), None, Modifiers::default());
+    vcx.run_until_parked();
+    redraw(vcx);
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("snippet.preview.tooltip").is_none(),
+        "the preview disappears when the pointer leaves the row"
+    );
+    click(vcx, "snippet.row.2");
+    click(vcx, "snippet.edit.2");
     assert!(vcx.debug_bounds("snippet.editor").is_some());
-    type_into(vcx, "snippet.editor.shortcut", "alt-shift-f");
+    type_into(vcx, "snippet.editor.shortcut", "Alt+Shift+F");
     click(vcx, "snippet.editor.save");
     vcx.run_until_parked();
     redraw(vcx);
@@ -358,7 +398,7 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
         "a built-in shortcut collision is refused with a message"
     );
     clear_field(vcx, "snippet.editor.shortcut", 11);
-    type_into(vcx, "snippet.editor.shortcut", "alt-k");
+    type_into(vcx, "snippet.editor.shortcut", "Alt+K");
     click(vcx, "snippet.editor.save");
     vcx.run_until_parked();
     redraw(vcx);
@@ -367,12 +407,12 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
         "another snippet's shortcut is refused"
     );
     clear_field(vcx, "snippet.editor.shortcut", 5);
-    type_into(vcx, "snippet.editor.shortcut", "alt-j");
+    type_into(vcx, "snippet.editor.shortcut", "Alt+J");
     click(vcx, "snippet.editor.save");
     vcx.run_until_parked();
     assert!(
         vcx.debug_bounds("snippet.editor").is_none(),
-        "a free shortcut saves"
+        "a free shortcut typed as Alt+J saves"
     );
     let stored = SnippetStore::at(&dir.path).load().expect("saved snippets");
     assert!(
@@ -463,6 +503,37 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
         library
             .iter()
             .any(|snippet| snippet.body() == "brand new command")
+    );
+
+    // T4/R3: an imported shortcut that clashes with a built-in action is refused
+    // instead of entering the library and shadowing that action.
+    let conflict_path = dir.path.join("snippets-conflict.json");
+    let mut conflict_book = SnippetBook::new();
+    let conflict_id = conflict_book
+        .create("conflict", "echo conflict")
+        .expect("conflict snippet");
+    conflict_book
+        .set_shortcut(conflict_id, Some("alt-shift-f"))
+        .expect("built-in combination");
+    shellune_storage::export_snippets_to_path(
+        &conflict_book,
+        &conflict_path,
+        shellune_storage::SnippetExportFormat::Json,
+    )
+    .expect("write conflict export");
+    let report = vcx
+        .update(|_, app| {
+            view.update(app, |view, cx| {
+                view.import_snippets_from_path(&conflict_path, cx)
+            })
+        })
+        .expect("import reports refused records");
+    assert_eq!(report.imported, 0);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    let library = vcx.update(|_, app| view.read(app).snippets().snippets().to_vec());
+    assert!(
+        !library.iter().any(|snippet| snippet.name() == "conflict"),
+        "the conflicting shortcut record is not saved"
     );
 }
 

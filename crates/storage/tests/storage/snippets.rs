@@ -3,7 +3,7 @@
 use shellune_core::{GroupPath, SnippetBook, SnippetSendMode};
 use shellune_storage::{
     SnippetExportFormat, export_snippets_json, export_snippets_text, export_snippets_to_path,
-    import_snippets, import_snippets_from_path,
+    import_snippets, import_snippets_from_path, import_snippets_with,
 };
 
 #[test]
@@ -64,6 +64,46 @@ fn snippet_export_round_trips_metadata_and_import_skips_duplicate_commands() {
             .any(|snippet| snippet.body() == "ls -la")
     );
 
+    // A shell command that begins with `[` or `{` is text, not a broken JSON document.
+    let shell_text = "[ -f /tmp/x ] && rm /tmp/x\n{ echo a; echo b; }\n";
+    let (from_shell, report) =
+        import_snippets(&SnippetBook::new(), shell_text).expect("bracket/brace text import");
+    assert_eq!(report.imported, 2);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(
+        from_shell
+            .snippets()
+            .iter()
+            .any(|snippet| snippet.body() == "[ -f /tmp/x ] && rm /tmp/x")
+    );
+    assert!(
+        from_shell
+            .snippets()
+            .iter()
+            .any(|snippet| snippet.body() == "{ echo a; echo b; }")
+    );
+
+    // A shortcut validator can refuse one record while importing the rest.
+    let (checked, report) = import_snippets_with(&SnippetBook::new(), &json, |shortcut| {
+        (shortcut == "alt-d").then(|| "reserved".to_owned())
+    })
+    .expect("validated import");
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("reserved"), "{:?}", report.errors);
+    assert!(
+        !checked
+            .snippets()
+            .iter()
+            .any(|snippet| snippet.name() == "deploy")
+    );
+    assert!(
+        checked
+            .snippets()
+            .iter()
+            .any(|snippet| snippet.name() == "disk")
+    );
+
     let root = std::env::temp_dir().join(format!(
         "shellune-snippets-io-{}-{}",
         std::process::id(),
@@ -88,7 +128,7 @@ fn snippet_export_round_trips_metadata_and_import_skips_duplicate_commands() {
         std::fs::read_to_string(&text_path).expect("saved text"),
         "echo one\necho two\ndf -h\n"
     );
-    assert!(import_snippets(&book, "{ not json").is_err());
+    assert!(import_snippets(&book, r#"{"version": 1, "snippets": [{"bad": true}]}"#).is_err());
     assert_eq!(book.len(), 2, "a refused import changes nothing");
     let _ = std::fs::remove_dir_all(root);
 }

@@ -819,6 +819,9 @@ impl ShelluneView {
         let Some(canonical) = crate::app::keymap::canonical(&event.keystroke.unparse()) else {
             return false;
         };
+        if self.keymap.snippet_shortcut_conflict(&canonical).is_some() {
+            return false;
+        }
         let Some(id) = self
             .snippets
             .snippet_with_shortcut(&canonical)
@@ -884,7 +887,17 @@ impl ShelluneView {
     ) -> Result<shellune_storage::SnippetImportReport, String> {
         let locale = self.workspace.locale();
         let labels = copy::snippet_vars_for(locale);
-        let report = match self.snippets.import_snippets_from_path(path) {
+        let keymap = self.keymap.clone();
+        let report = match self
+            .snippets
+            .import_snippets_from_path(path, move |shortcut| {
+                keymap.snippet_shortcut_conflict(shortcut).map(|action| {
+                    copy::fill(
+                        labels.shortcut_builtin_conflict,
+                        &[("name", action.name(locale))],
+                    )
+                })
+            }) {
             Ok(report) => report,
             Err(error) => {
                 let text = error.text(locale);

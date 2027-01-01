@@ -8,7 +8,10 @@
 //! Importing never replaces the existing library: it merges into a copy, skips any
 //! command whose normalised body is already present (in the library or earlier in
 //! the same file), and reports how many records were imported, skipped or refused.
-//! A JSON document that cannot be read is refused before anything is changed.
+//! Content whose trimmed start parses as JSON is read as JSON; anything else,
+//! including shell commands that begin with `[` or `{`, is read one command per
+//! line. A valid JSON document of the wrong shape is refused before anything is
+//! changed.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -99,9 +102,23 @@ pub fn import_snippets_from_path(
     book: &SnippetBook,
     path: &Path,
 ) -> Result<(SnippetBook, SnippetImportReport), String> {
+    import_snippets_from_path_with(book, path, |_| None)
+}
+
+/// Reads a JSON or text file and merges its commands, letting `shortcut_problem`
+/// refuse an imported shortcut (for example one already bound by a built-in action).
+///
+/// # Errors
+///
+/// Returns an I/O, parse, or unsupported-version error before changing anything.
+pub fn import_snippets_from_path_with(
+    book: &SnippetBook,
+    path: &Path,
+    shortcut_problem: impl FnMut(&str) -> Option<String>,
+) -> Result<(SnippetBook, SnippetImportReport), String> {
     let content =
         std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    import_snippets(book, &content)
+    import_snippets_with(book, &content, shortcut_problem)
 }
 
 /// Merges the commands in `content` (JSON or one command per line) into a copy of
@@ -116,6 +133,19 @@ pub fn import_snippets(
     book: &SnippetBook,
     content: &str,
 ) -> Result<(SnippetBook, SnippetImportReport), String> {
+    import_snippets_with(book, content, |_| None)
+}
+
+/// Merges `content` and lets `shortcut_problem` refuse an imported shortcut.
+///
+/// # Errors
+///
+/// Same as [`import_snippets`].
+pub fn import_snippets_with(
+    book: &SnippetBook,
+    content: &str,
+    mut shortcut_problem: impl FnMut(&str) -> Option<String>,
+) -> Result<(SnippetBook, SnippetImportReport), String> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let trimmed = content.trim_start();
     let mut next = book.clone();
@@ -125,7 +155,9 @@ pub fn import_snippets(
         .iter()
         .map(|snippet| normalize_command(snippet.body()))
         .collect();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+    let begins_like_json = trimmed.starts_with('{') || trimmed.starts_with('[');
+    let is_json = begins_like_json && serde_json::from_str::<serde_json::Value>(trimmed).is_ok();
+    if is_json {
         let document = if trimmed.starts_with('{') {
             serde_json::from_str::<SnippetBook>(trimmed)
         } else {
@@ -139,7 +171,13 @@ pub fn import_snippets(
         .map_err(|error| format!("invalid snippet JSON: {error}"))?;
         document.validate()?;
         for snippet in document.snippets() {
-            import_record(&mut next, &mut seen, snippet, &mut report);
+            import_record(
+                &mut next,
+                &mut seen,
+                snippet,
+                &mut report,
+                &mut shortcut_problem,
+            );
         }
     } else {
         for raw_line in content.lines() {
@@ -171,6 +209,7 @@ fn import_record(
     seen: &mut HashSet<String>,
     source: &shellune_core::Snippet,
     report: &mut SnippetImportReport,
+    shortcut_problem: &mut dyn FnMut(&str) -> Option<String>,
 ) {
     let normalized = normalize_command(source.body());
     if seen.contains(&normalized) {
@@ -191,6 +230,13 @@ fn import_record(
     if let Err(problem) = applied {
         next.remove(id);
         report.errors.push(format!("{}: {problem}", source.name()));
+        return;
+    }
+    if let Some(shortcut) = source.shortcut()
+        && let Some(reason) = shortcut_problem(shortcut)
+    {
+        next.remove(id);
+        report.errors.push(format!("{}: {reason}", source.name()));
         return;
     }
     seen.insert(normalized);

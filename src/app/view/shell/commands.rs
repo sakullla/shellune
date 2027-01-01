@@ -558,7 +558,7 @@ impl ShelluneView {
             .cursor_pointer()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
-            .tooltip(components::tooltip(tip))
+            .tooltip(components::multiline_tooltip(tip))
             .child(
                 div()
                     .flex()

@@ -1099,12 +1099,20 @@ pub fn is_bindable(keystroke: &str) -> bool {
 /// Normalises a shortcut typed for a saved command (T4/R3), using the same
 /// keystroke parser and bindability rules as the keymap.
 ///
-/// Only F1–F12 and Alt combinations are accepted so assigning a snippet shortcut
-/// cannot take a plain key away from the terminal program.
+/// People type either `Alt+K` or `alt-k`; both mean the same combination here.
+/// The input is lowercased and `+` separators become `-` before GPUI parses it, so
+/// `Alt+K` is not mistaken for a plain key named `alt+k` and `Alt-K` does not pick
+/// up an unintended Shift. Only F1–F12 and Alt combinations are accepted so
+/// assigning a snippet shortcut cannot take a plain key away from the terminal
+/// program.
 #[must_use]
 pub fn normalize_snippet_shortcut(keystroke: &str) -> Option<String> {
-    let parsed = Keystroke::parse(keystroke).ok()?;
-    let normalized = canonical(keystroke)?;
+    let candidate = keystroke.trim().replace('+', "-").to_ascii_lowercase();
+    if candidate.is_empty() || candidate.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let parsed = Keystroke::parse(&candidate).ok()?;
+    let normalized = canonical(&candidate)?;
     if !is_bindable(&normalized) {
         return None;
     }

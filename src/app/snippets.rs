@@ -482,6 +482,9 @@ impl SnippetLibrary {
 
     /// Reads a JSON or text file and merges its commands into the library (T4/R3).
     ///
+    /// `shortcut_problem` refuses an imported shortcut that would collide with a
+    /// built-in action; the refused record is skipped and reported in the result.
+    ///
     /// # Errors
     ///
     /// Returns [`SnippetSaveError::Format`] for an unreadable or invalid file, or
@@ -489,9 +492,11 @@ impl SnippetLibrary {
     pub fn import_snippets_from_path(
         &mut self,
         path: &Path,
+        shortcut_problem: impl FnMut(&str) -> Option<String>,
     ) -> Result<SnippetImportReport, SnippetSaveError> {
-        let (next, report) = shellune_storage::import_snippets_from_path(self.book(), path)
-            .map_err(SnippetSaveError::Format)?;
+        let (next, report) =
+            shellune_storage::import_snippets_from_path_with(self.book(), path, shortcut_problem)
+                .map_err(SnippetSaveError::Format)?;
         if report.imported > 0 {
             self.commit(next)?;
         }

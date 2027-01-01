@@ -2251,6 +2251,68 @@ pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) 
     move |_window, cx| cx.new(|_cx| Tooltip { text: text.clone() }).into()
 }
 
+/// The widest a saved command's full preview tooltip grows before wrapping.
+const FULL_TOOLTIP_WIDTH: f32 = 560.0;
+
+/// A saved command's full preview, including every line of its body (T4/R3).
+///
+/// It floats over the list rather than sizing it, and unlike the short hint
+/// tooltip it has no line clamp so a multi-line command is shown whole.
+pub struct FullTooltip {
+    text: SharedString,
+}
+
+impl Render for FullTooltip {
+    fn render(&mut self, window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let metrics = theme::metrics();
+        let size = metrics.caption_size();
+        let cap = metrics
+            .scale(FULL_TOOLTIP_WIDTH)
+            .min((window.viewport_size().width - metrics.space(spacing::LOOSE) * 2.0).max(size));
+        let style = window.text_style();
+        let mut width = size;
+        for line in self.text.lines().filter(|line| !line.is_empty()) {
+            if line.len() > 512 {
+                width = cap;
+                break;
+            }
+            let run = style.to_run(line.len());
+            let measured = window
+                .text_system()
+                .layout_line(line, size, &[run], None)
+                .width;
+            width = width.max(measured.ceil() + px(HAIRLINE_WIDTH));
+            if width >= cap {
+                break;
+            }
+        }
+        popover_surface()
+            .debug_selector(|| "snippet.preview.tooltip".to_owned())
+            .max_w(cap)
+            .px(metrics.space(spacing::SNUG))
+            .py(metrics.space(spacing::NARROW))
+            .rounded(metrics.radius_medium())
+            .text_size(size)
+            .line_height(size * 1.5)
+            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+            .child(
+                div()
+                    .w(width.min(cap))
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(self.text.clone()),
+            )
+    }
+}
+
+/// Builds the tooltip callback for a saved command's complete multi-line preview.
+pub fn multiline_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |_window, cx| cx.new(|_cx| FullTooltip { text: text.clone() }).into()
+}
+
 /// A card: a block of content resting on a page's ground at a low elevation.
 ///
 /// It is the one container a page groups its content in - a settings section, a resource,

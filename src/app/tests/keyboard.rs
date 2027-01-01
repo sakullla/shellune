@@ -44,12 +44,15 @@ fn the_tab_and_palette_shortcuts_reach_past_a_terminal() {
     // T4/R3: snippet shortcuts share the keymap's normalisation and conflict rules.
     for platform in [Platform::Windows, Platform::MacOs, Platform::Linux] {
         let map = Keymap::defaults(platform);
+        for typed in ["alt-k", "Alt+K", "alt+k", "Alt-K"] {
+            assert_eq!(
+                crate::app::keymap::normalize_snippet_shortcut(typed),
+                Some("alt-k".to_owned()),
+                "{typed} is the same Alt+K shortcut"
+            );
+        }
         assert_eq!(
-            crate::app::keymap::normalize_snippet_shortcut("alt-k"),
-            Some("alt-k".to_owned())
-        );
-        assert_eq!(
-            crate::app::keymap::normalize_snippet_shortcut("f5"),
+            crate::app::keymap::normalize_snippet_shortcut("F5"),
             Some("f5".to_owned())
         );
         assert_eq!(
