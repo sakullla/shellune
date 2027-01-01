@@ -92,6 +92,16 @@ locale_table! {
         sftp_inline_unsaved_title: "Unsaved changes", "有未保存的修改";
         sftp_inline_unsaved_body: "Discard your edits to {name}?", "放弃对 {name} 的修改？";
         sftp_inline_find_placeholder: "Find in file…", "在文件中查找…";
+        sftp_inline_replace_placeholder: "Replace with…", "替换为……";
+        sftp_inline_replace: "Replace", "替换";
+        sftp_inline_replace_all: "Replace all", "全部替换";
+        sftp_inline_goto_placeholder: "Go to line…", "跳转到行……";
+        sftp_inline_goto: "Go", "跳转";
+        sftp_inline_find_case: "Match case", "区分大小写";
+        sftp_inline_find_whole: "Whole word", "整词匹配";
+        sftp_inline_find_regex: "Regular expression", "正则表达式";
+        sftp_inline_find_next: "Next match", "下一个匹配";
+        sftp_inline_find_prev: "Previous match", "上一个匹配";
         sftp_inline_undo: "Undo", "撤销";
         sftp_inline_redo: "Redo", "重做";
         sftp_inline_conflict_title: "Remote file changed", "远端文件已变更";

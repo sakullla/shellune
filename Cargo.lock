@@ -6543,6 +6543,7 @@ dependencies = [
  "image",
  "indexmap",
  "raw-window-handle",
+ "regex",
  "serde_json",
  "shellune-ai",
  "shellune-app-model",

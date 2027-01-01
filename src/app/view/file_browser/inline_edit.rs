@@ -7,7 +7,7 @@
 //! `mtime`/size conflict interception.
 
 use super::*;
-use crate::app::text_area::TextArea;
+use crate::app::text_area::{FindOptions, TextArea};
 use crate::app::text_field::TextField;
 
 /// Maximum height of the inline editor text area and diff body, in logical pixels before zoom.
@@ -16,6 +16,8 @@ const INLINE_EDITOR_HEIGHT: f32 = 240.0;
 const DIFF_GUTTER_WIDTH: f32 = 34.0;
 /// Width of the in-file find input inside the inline editor bar, in logical pixels before zoom.
 const INLINE_FIND_WIDTH: f32 = 200.0;
+/// Width of the go-to-line input inside the inline editor bar, in logical pixels before zoom.
+const INLINE_GOTO_WIDTH: f32 = 96.0;
 /// Human-readable 1 MiB limit string shown in oversized inline-edit notices.
 const INLINE_LIMIT_LABEL: &str = "1 MiB";
 
@@ -35,15 +37,26 @@ pub(in crate::app::view) enum InlineUnsavedAction {
     OpenOtherPreview { name: String, is_local: bool },
 }
 
+/// Which inline-editor find option a toggle changes (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineFindOption {
+    CaseSensitive,
+    WholeWord,
+    Regex,
+}
+
 /// Per-file state for an active SFTP built-in inline editing session (R7).
 #[derive(Clone, Debug)]
 pub(in crate::app::view) struct InlineEditState {
     pub(in crate::app::view) doc: files::preview::InlineEditDocument,
     pub(in crate::app::view) editor: Entity<TextArea>,
     pub(in crate::app::view) find_field: Entity<TextField>,
+    pub(in crate::app::view) replace_field: Entity<TextField>,
+    pub(in crate::app::view) goto_field: Entity<TextField>,
     pub(in crate::app::view) find_open: bool,
     pub(in crate::app::view) find_matches: usize,
     pub(in crate::app::view) find_active: Option<usize>,
+    pub(in crate::app::view) find_options: FindOptions,
     pub(in crate::app::view) tab: InlineEditTab,
     pub(in crate::app::view) unsaved_confirm: Option<InlineUnsavedAction>,
     pub(in crate::app::view) conflict_diff: Option<files::preview::InlineEditDiff>,
@@ -226,6 +239,10 @@ impl ShelluneView {
         let rp_obs = remote_path.to_owned();
         cx.observe(&editor, move |view, area, cx| {
             let text = area.read(cx).text().to_owned();
+            let (find_count, find_active) = {
+                let area = area.read(cx);
+                (area.find_match_count(), area.active_find_index())
+            };
             if let Some(edit) = view.active_remote_edits.iter_mut().find(|e| {
                 e.session == id && e.remote_path == rp_obs && e.mode == RemoteEditMode::InlineEdit
             }) && let Some(inline) = edit.inline_edit.as_mut()
@@ -233,18 +250,8 @@ impl ShelluneView {
                 edit.dirty = inline.doc.is_dirty(&text);
                 edit.unchanged_save_skipped = false;
                 if inline.find_open {
-                    let q = inline.find_field.read(cx).text().to_owned();
-                    let count = if q.is_empty() {
-                        0
-                    } else {
-                        area.read(cx).find_matches(&q).len()
-                    };
-                    inline.find_matches = count;
-                    if count == 0 {
-                        inline.find_active = None;
-                    } else if let Some(active) = inline.find_active {
-                        inline.find_active = Some(active % count);
-                    }
+                    inline.find_matches = find_count;
+                    inline.find_active = find_active;
                 }
             }
             cx.notify();
@@ -257,6 +264,21 @@ impl ShelluneView {
             field.set_leading_icon(Icon::Search, cx);
             field.set_clearable(true, cx);
             field
+        });
+        let view_for_find_submit = cx.entity().downgrade();
+        let rp_find_submit = remote_path.to_owned();
+        find_field.update(cx, |field, cx| {
+            field.on_submit(move |_text, _window, app| {
+                let view = view_for_find_submit.clone();
+                let rp = rp_find_submit.clone();
+                app.defer(move |app| {
+                    let _ = view.update(app, |this, cx| {
+                        this.files_inline_step_find(id, &rp, true, cx);
+                    });
+                });
+                false
+            });
+            cx.notify();
         });
         let rp_find = remote_path.to_owned();
         cx.observe(&find_field, move |view, field, cx| {
@@ -295,6 +317,35 @@ impl ShelluneView {
         })
         .detach();
 
+        let replace_placeholder = minimal.sftp_inline_replace_placeholder;
+        let replace_field = cx.new(|cx| {
+            let mut field = TextField::new(replace_placeholder, cx);
+            field.set_clearable(true, cx);
+            field
+        });
+        let goto_placeholder = minimal.sftp_inline_goto_placeholder;
+        let goto_field = cx.new(|cx| {
+            let mut field = TextField::new(goto_placeholder, cx);
+            field.set_clearable(true, cx);
+            field
+        });
+        let view_for_goto_submit = cx.entity().downgrade();
+        let rp_goto_submit = remote_path.to_owned();
+        goto_field.update(cx, |field, cx| {
+            field.on_submit(move |text, _window, app| {
+                let view = view_for_goto_submit.clone();
+                let rp = rp_goto_submit.clone();
+                let text = text.to_owned();
+                app.defer(move |app| {
+                    let _ = view.update(app, |this, cx| {
+                        this.files_inline_goto_line(id, &rp, &text, cx);
+                    });
+                });
+                false
+            });
+            cx.notify();
+        });
+
         let baseline_sha = doc.original_sha256;
         let focus = editor.read(cx).focus_handle().clone();
         if let Some(edit) = self
@@ -312,9 +363,12 @@ impl ShelluneView {
                 doc,
                 editor,
                 find_field,
+                replace_field,
+                goto_field,
                 find_open: false,
                 find_matches: 0,
                 find_active: None,
+                find_options: FindOptions::default(),
                 tab: InlineEditTab::Edit,
                 unsaved_confirm: None,
                 conflict_diff: None,
@@ -1095,8 +1149,9 @@ impl ShelluneView {
             return bar;
         }
 
-        // In-file find bar (Edit tab)
+        // In-file find/replace/go-to-line bar (Edit tab)
         if inline.tab == InlineEditTab::Edit && inline.find_open {
+            let minimal = copy::minimal_ux::minimal_ux_for(self.workspace.locale());
             let match_status = if inline.find_matches == 0 {
                 "0/0".to_owned()
             } else {
@@ -1106,15 +1161,204 @@ impl ShelluneView {
                     inline.find_matches
                 )
             };
+            let find_options = inline.find_options;
             let rp_prev = remote_path.clone();
             let rp_next = remote_path.clone();
             let rp_close_find = remote_path.clone();
+            let rp_case = remote_path.clone();
+            let rp_whole = remote_path.clone();
+            let rp_regex = remote_path.clone();
+            let rp_goto = remote_path.clone();
+            let rp_replace = remote_path.clone();
+            let rp_replace_all = remote_path.clone();
+            let find_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.space(spacing::HAIRLINE))
+                .debug_selector(|| "files.inline.find.row".to_owned())
+                .child(
+                    div()
+                        .w(metrics.scale(INLINE_FIND_WIDTH))
+                        .child(inline.find_field.clone()),
+                )
+                .child(
+                    div()
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "files.inline.find.count".to_owned())
+                        .child(SharedString::from(match_status)),
+                )
+                .child(
+                    components::icon_only_button(Icon::ChevronUp, metrics)
+                        .id("files.inline.find.prev")
+                        .debug_selector(|| "files.inline.find.prev".to_owned())
+                        .tooltip(components::tooltip(minimal.sftp_inline_find_prev))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.files_inline_step_find(id, &rp_prev, false, cx);
+                        })),
+                )
+                .child(
+                    components::icon_only_button(Icon::ChevronDown, metrics)
+                        .id("files.inline.find.next")
+                        .debug_selector(|| "files.inline.find.next".to_owned())
+                        .tooltip(components::tooltip(minimal.sftp_inline_find_next))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.files_inline_step_find(id, &rp_next, true, cx);
+                        })),
+                )
+                .child(
+                    components::marked_choice(
+                        components::compact_button("Aa", Variant::Ghost, metrics),
+                        find_options.case_sensitive,
+                        metrics,
+                    )
+                    .id("files.inline.find.case")
+                    .debug_selector(|| "files.inline.find.case".to_owned())
+                    .tooltip(components::tooltip(minimal.sftp_inline_find_case))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.files_inline_toggle_find_option(
+                            id,
+                            &rp_case,
+                            InlineFindOption::CaseSensitive,
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    components::marked_choice(
+                        components::compact_button("W", Variant::Ghost, metrics),
+                        find_options.whole_word,
+                        metrics,
+                    )
+                    .id("files.inline.find.word")
+                    .debug_selector(|| "files.inline.find.word".to_owned())
+                    .tooltip(components::tooltip(minimal.sftp_inline_find_whole))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.files_inline_toggle_find_option(
+                            id,
+                            &rp_whole,
+                            InlineFindOption::WholeWord,
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    components::marked_choice(
+                        components::compact_button(".*", Variant::Ghost, metrics),
+                        find_options.regex,
+                        metrics,
+                    )
+                    .id("files.inline.find.regex")
+                    .debug_selector(|| "files.inline.find.regex".to_owned())
+                    .tooltip(components::tooltip(minimal.sftp_inline_find_regex))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.files_inline_toggle_find_option(
+                            id,
+                            &rp_regex,
+                            InlineFindOption::Regex,
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    div()
+                        .w(metrics.scale(INLINE_GOTO_WIDTH))
+                        .debug_selector(|| "files.inline.goto.row".to_owned())
+                        .child(inline.goto_field.clone()),
+                )
+                .child(
+                    components::compact_button(minimal.sftp_inline_goto, Variant::Ghost, metrics)
+                        .id("files.inline.goto")
+                        .debug_selector(|| "files.inline.goto".to_owned())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let line = view
+                                .active_remote_edits
+                                .iter()
+                                .find(|e| {
+                                    e.session == id
+                                        && e.remote_path == rp_goto
+                                        && e.mode == RemoteEditMode::InlineEdit
+                                })
+                                .and_then(|e| e.inline_edit.as_ref())
+                                .map(|inline| inline.goto_field.read(cx).text().to_owned())
+                                .unwrap_or_default();
+                            view.files_inline_goto_line(id, &rp_goto, &line, cx);
+                        })),
+                )
+                .child(
+                    components::icon_only_button(Icon::Close, metrics)
+                        .id("files.inline.find.close")
+                        .debug_selector(|| "files.inline.find.close".to_owned())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(edit) = view.active_remote_edits.iter_mut().find(|e| {
+                                e.session == id
+                                    && e.remote_path == rp_close_find
+                                    && e.mode == RemoteEditMode::InlineEdit
+                            }) && let Some(inline) = edit.inline_edit.as_mut()
+                            {
+                                inline.find_open = false;
+                                inline.find_matches = 0;
+                                inline.find_active = None;
+                                let editor = inline.editor.clone();
+                                editor.update(cx, |a, cx| a.clear_find(cx));
+                                cx.notify();
+                            }
+                        })),
+                );
+            let replace_row = div()
+                .flex()
+                .items_center()
+                .gap(metrics.space(spacing::HAIRLINE))
+                .debug_selector(|| "files.inline.replace.row".to_owned())
+                .child(
+                    div()
+                        .w(metrics.scale(INLINE_FIND_WIDTH))
+                        .child(inline.replace_field.clone()),
+                )
+                .child(
+                    components::compact_button(
+                        minimal.sftp_inline_replace,
+                        Variant::Ghost,
+                        metrics,
+                    )
+                    .id("files.inline.replace")
+                    .debug_selector(|| "files.inline.replace".to_owned())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.files_inline_replace(id, &rp_replace, false, cx);
+                    })),
+                )
+                .child(
+                    components::compact_button(
+                        minimal.sftp_inline_replace_all,
+                        Variant::Ghost,
+                        metrics,
+                    )
+                    .id("files.inline.replace_all")
+                    .debug_selector(|| "files.inline.replace_all".to_owned())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.files_inline_replace(id, &rp_replace_all, true, cx);
+                    })),
+                );
             bar = bar.child(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap(metrics.space(spacing::HAIRLINE))
                     .debug_selector(|| "files.inline.find.bar".to_owned())
+                    .capture_key_down(cx.listener({
+                        let rp = remote_path.clone();
+                        move |view, event: &KeyDownEvent, _window, cx| {
+                            if event.keystroke.key == "f3" {
+                                cx.stop_propagation();
+                                view.files_inline_step_find(
+                                    id,
+                                    &rp,
+                                    !event.keystroke.modifiers.shift,
+                                    cx,
+                                );
+                            }
+                        }
+                    }))
                     .on_key_down(cx.listener({
                         let rp = remote_path.clone();
                         move |view, event: &KeyDownEvent, window, cx| {
@@ -1138,59 +1382,14 @@ impl ShelluneView {
                                 view.files_inline_step_find(
                                     id,
                                     &rp,
-                                    event.keystroke.modifiers.shift,
+                                    !event.keystroke.modifiers.shift,
                                     cx,
                                 );
                             }
                         }
                     }))
-                    .child(
-                        div()
-                            .w(metrics.scale(INLINE_FIND_WIDTH))
-                            .child(inline.find_field.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(|| "files.inline.find.count".to_owned())
-                            .child(SharedString::from(match_status)),
-                    )
-                    .child(
-                        components::icon_only_button(Icon::ChevronUp, metrics)
-                            .id("files.inline.find.prev")
-                            .debug_selector(|| "files.inline.find.prev".to_owned())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.files_inline_step_find(id, &rp_prev, true, cx);
-                            })),
-                    )
-                    .child(
-                        components::icon_only_button(Icon::ChevronDown, metrics)
-                            .id("files.inline.find.next")
-                            .debug_selector(|| "files.inline.find.next".to_owned())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.files_inline_step_find(id, &rp_next, false, cx);
-                            })),
-                    )
-                    .child(
-                        components::icon_only_button(Icon::Close, metrics)
-                            .id("files.inline.find.close")
-                            .debug_selector(|| "files.inline.find.close".to_owned())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if let Some(edit) = view.active_remote_edits.iter_mut().find(|e| {
-                                    e.session == id
-                                        && e.remote_path == rp_close_find
-                                        && e.mode == RemoteEditMode::InlineEdit
-                                }) && let Some(inline) = edit.inline_edit.as_mut()
-                                {
-                                    inline.find_open = false;
-                                    inline.find_matches = 0;
-                                    inline.find_active = None;
-                                    let editor = inline.editor.clone();
-                                    editor.update(cx, |a, cx| a.clear_find(cx));
-                                    cx.notify();
-                                }
-                            })),
-                    ),
+                    .child(find_row)
+                    .child(replace_row),
             );
         }
 
@@ -1365,7 +1564,7 @@ impl ShelluneView {
         &mut self,
         id: SessionId,
         remote_path: &str,
-        backwards: bool,
+        forward: bool,
         cx: &mut Context<Self>,
     ) {
         let state = self
@@ -1385,7 +1584,7 @@ impl ShelluneView {
             return;
         };
         let (count, active) = editor.update(cx, |area, cx| {
-            let active = area.find_next(&query, backwards, cx).map(|(idx, _)| idx);
+            let active = area.find_next(&query, forward, cx).map(|(idx, _)| idx);
             let count = if query.is_empty() {
                 0
             } else {
@@ -1400,6 +1599,137 @@ impl ShelluneView {
             inline.find_matches = count;
             inline.find_active = active;
         }
+        cx.notify();
+    }
+
+    fn files_inline_toggle_find_option(
+        &mut self,
+        id: SessionId,
+        remote_path: &str,
+        option: InlineFindOption,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor, next_options)) = self
+            .active_remote_edits
+            .iter()
+            .find(|e| {
+                e.session == id
+                    && e.remote_path == remote_path
+                    && e.mode == RemoteEditMode::InlineEdit
+            })
+            .and_then(|e| {
+                e.inline_edit.as_ref().map(|inline| {
+                    let mut options = inline.find_options;
+                    match option {
+                        InlineFindOption::CaseSensitive => {
+                            options.case_sensitive = !options.case_sensitive;
+                        }
+                        InlineFindOption::WholeWord => {
+                            options.whole_word = !options.whole_word;
+                        }
+                        InlineFindOption::Regex => options.regex = !options.regex,
+                    }
+                    (inline.editor.clone(), options)
+                })
+            })
+        else {
+            return;
+        };
+        let (count, active) = editor.update(cx, |area, cx| {
+            let count = area.set_find_options(next_options, cx);
+            let active = if count == 0 {
+                None
+            } else {
+                area.select_find_match(area.active_find_index().unwrap_or(0), cx)
+                    .map(|(index, _)| index)
+            };
+            (count, active)
+        });
+        if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+            e.session == id && e.remote_path == remote_path && e.mode == RemoteEditMode::InlineEdit
+        }) && let Some(inline) = edit.inline_edit.as_mut()
+        {
+            inline.find_options = next_options;
+            inline.find_matches = count;
+            inline.find_active = active;
+        }
+        cx.notify();
+    }
+
+    fn files_inline_replace(
+        &mut self,
+        id: SessionId,
+        remote_path: &str,
+        all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor, replacement)) = self
+            .active_remote_edits
+            .iter()
+            .find(|e| {
+                e.session == id
+                    && e.remote_path == remote_path
+                    && e.mode == RemoteEditMode::InlineEdit
+            })
+            .and_then(|e| {
+                e.inline_edit.as_ref().map(|inline| {
+                    (
+                        inline.editor.clone(),
+                        inline.replace_field.read(cx).text().to_owned(),
+                    )
+                })
+            })
+        else {
+            return;
+        };
+        let (count, active) = editor.update(cx, |area, cx| {
+            if all {
+                let _ = area.replace_all_matches(&replacement, cx);
+            } else {
+                let _ = area.replace_next(&replacement, true, cx);
+            }
+            (area.find_match_count(), area.active_find_index())
+        });
+        let text = editor.read(cx).text().to_owned();
+        if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+            e.session == id && e.remote_path == remote_path && e.mode == RemoteEditMode::InlineEdit
+        }) && let Some(inline) = edit.inline_edit.as_mut()
+        {
+            edit.dirty = inline.doc.is_dirty(&text);
+            edit.unchanged_save_skipped = false;
+            inline.find_matches = count;
+            inline.find_active = active;
+        }
+        cx.notify();
+    }
+
+    fn files_inline_goto_line(
+        &mut self,
+        id: SessionId,
+        remote_path: &str,
+        line_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(line) = line_text.trim().parse::<usize>() else {
+            return;
+        };
+        let Some(editor) = self
+            .active_remote_edits
+            .iter()
+            .find(|e| {
+                e.session == id
+                    && e.remote_path == remote_path
+                    && e.mode == RemoteEditMode::InlineEdit
+            })
+            .and_then(|e| e.inline_edit.as_ref().map(|inline| inline.editor.clone()))
+        else {
+            return;
+        };
+        editor.update(cx, |area, cx| {
+            let _ = area.goto_line(line, cx);
+        });
+        let focus = editor.read(cx).focus_handle().clone();
+        self.field_focus_pending = Some(focus);
         cx.notify();
     }
 
@@ -1418,6 +1748,26 @@ impl ShelluneView {
         self.active_remote_edit_for(id)
             .filter(|e| e.mode == RemoteEditMode::InlineEdit)
             .and_then(|e| e.inline_edit.as_ref().map(|i| i.find_field.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn files_inline_replace_field_for_test(
+        &self,
+        id: SessionId,
+    ) -> Option<Entity<TextField>> {
+        self.active_remote_edit_for(id)
+            .filter(|e| e.mode == RemoteEditMode::InlineEdit)
+            .and_then(|e| e.inline_edit.as_ref().map(|i| i.replace_field.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn files_inline_goto_field_for_test(
+        &self,
+        id: SessionId,
+    ) -> Option<Entity<TextField>> {
+        self.active_remote_edit_for(id)
+            .filter(|e| e.mode == RemoteEditMode::InlineEdit)
+            .and_then(|e| e.inline_edit.as_ref().map(|i| i.goto_field.clone()))
     }
 
     #[cfg(test)]

@@ -46,7 +46,7 @@ use crate::app::notes::{
     parse_tags_input, unique_export_filename, visible_nav_groups,
 };
 use crate::app::terminal::{SnippetOffer, TerminalPane, monospace_family};
-use crate::app::text_area::{MarkdownFormat, TextArea};
+use crate::app::text_area::{FindOptions, MarkdownFormat, TextArea};
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Elevated, Elevation, Tone, palette, radius, spacing};
 
@@ -3426,6 +3426,39 @@ impl ShelluneView {
         self.notes_panel.find_field = Some(field);
     }
 
+    /// Ensures the in-note replace [`TextField`] exists and mirrors its text (R5).
+    fn ensure_notes_replace_field(&mut self, cx: &mut Context<Self>) {
+        if self.notes_panel.replace_field.is_some() {
+            return;
+        }
+        let placeholder = copy::notes_for(self.workspace.locale()).find_replace_placeholder;
+        let view_for_submit = cx.entity().downgrade();
+        let field = cx.new(|cx| {
+            let mut field = TextField::new(placeholder, cx);
+            field.set_clearable(true, cx);
+            field.on_submit(move |_text, _window, app| {
+                let view = view_for_submit.clone();
+                app.defer(move |app| {
+                    let _ = view.update(app, |this, cx| this.notes_replace_step(false, cx));
+                });
+                false
+            });
+            field
+        });
+        cx.observe(&field, |this, field, cx| {
+            if this.notes_panel.replace_field.as_ref() != Some(&field) {
+                return;
+            }
+            let next = field.read(cx).text();
+            if this.notes_panel.replace_query != next {
+                this.notes_panel.replace_query = next.to_owned();
+                cx.notify();
+            }
+        })
+        .detach();
+        self.notes_panel.replace_field = Some(field);
+    }
+
     /// Keep source selection independent of rendered text. Markdown syntax, link
     /// targets and a duplicate leading H1 can change the number of matches.
     fn notes_sync_find(&mut self, cx: &mut Context<Self>) {
@@ -3454,6 +3487,7 @@ impl ShelluneView {
         }
         self.notes_panel.outline_open = false;
         self.ensure_notes_find_field(cx);
+        self.ensure_notes_replace_field(cx);
         self.notes_panel.find_open = true;
         self.notes_panel.find_focus_pending = true;
         self.notes_sync_find(cx);
@@ -3511,6 +3545,41 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Replaces the current or every match of the in-note find query in the open
+    /// editor's body. The existing body observer schedules auto-save and keeps the
+    /// unsaved-close guard in step (R5).
+    fn notes_replace_step(&mut self, all: bool, cx: &mut Context<Self>) {
+        let query = self.notes_panel.find_query.clone();
+        if query.is_empty() {
+            return;
+        }
+        let Some(editor) = self.notes_panel.editor.as_ref() else {
+            return;
+        };
+        let body = editor.body.clone();
+        let replacement = self
+            .notes_panel
+            .replace_field
+            .as_ref()
+            .map(|field| field.read(cx).text().to_owned())
+            .unwrap_or_else(|| self.notes_panel.replace_query.clone());
+        let active_index = self.notes_panel.find_active_index;
+        let active = body.update(cx, |area, cx| {
+            area.set_find_options(FindOptions::default(), cx);
+            let _ = area.set_find_query(Some(query.as_str()), cx);
+            if all {
+                let _ = area.replace_all_matches(&replacement, cx);
+            } else {
+                let _ = area.select_find_match(active_index, cx);
+                let _ = area.replace_next(&replacement, true, cx);
+            }
+            area.active_find_index()
+        });
+        self.notes_panel.find_active_index = active.unwrap_or(0);
+        self.notes_sync_find(cx);
+        cx.notify();
+    }
+
     fn notes_markdown_find(
         &self,
         options: MarkdownOptions,
@@ -3554,9 +3623,7 @@ impl ShelluneView {
         };
         let mut bar = div()
             .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
             .gap(metrics.scale(spacing::HAIRLINE))
             .w_full()
             .min_w_0()
@@ -3571,8 +3638,22 @@ impl ShelluneView {
                     this.notes_find_step(false, cx);
                 }
             }));
+        let nav_state = if total_matches > 0 {
+            ControlState::Resting
+        } else {
+            ControlState::Disabled
+        };
+        let mut find_row = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .w_full()
+            .min_w_0()
+            .debug_selector(|| "notes.find_row".to_owned());
         if let Some(field) = self.notes_panel.find_field.as_ref() {
-            bar = bar.child(
+            find_row = find_row.child(
                 div()
                     .flex_1()
                     .min_w(metrics.scale(FIND_INPUT_MIN_WIDTH))
@@ -3581,7 +3662,7 @@ impl ShelluneView {
             );
         }
         if !status_text.is_empty() {
-            bar = bar.child(
+            find_row = find_row.child(
                 div()
                     .flex_none()
                     .px(metrics.scale(spacing::HAIRLINE))
@@ -3595,42 +3676,82 @@ impl ShelluneView {
                     .child(SharedString::from(status_text)),
             );
         }
-        let nav_state = if total_matches > 0 {
-            ControlState::Resting
-        } else {
-            ControlState::Disabled
-        };
-        bar.child(
-            components::icon_only_button_with_state(Icon::ChevronUp, nav_state, metrics)
-                .id("notes.find.prev")
-                .debug_selector(|| "notes.find.prev".to_owned())
-                .tooltip(components::tooltip(strings.find_prev))
-                .when(total_matches > 0, |btn| {
-                    btn.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.notes_find_step(false, cx);
-                    }))
-                }),
-        )
-        .child(
-            components::icon_only_button_with_state(Icon::ChevronDown, nav_state, metrics)
-                .id("notes.find.next")
-                .debug_selector(|| "notes.find.next".to_owned())
-                .tooltip(components::tooltip(strings.find_next))
-                .when(total_matches > 0, |btn| {
-                    btn.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.notes_find_step(true, cx);
-                    }))
-                }),
-        )
-        .child(
-            components::icon_only_button(Icon::Close, metrics)
-                .id("notes.find.close")
-                .debug_selector(|| "notes.find.close".to_owned())
-                .tooltip(components::tooltip(strings.find_close))
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.notes_close_find(cx);
-                })),
-        )
+        find_row = find_row
+            .child(
+                components::icon_only_button_with_state(Icon::ChevronUp, nav_state, metrics)
+                    .id("notes.find.prev")
+                    .debug_selector(|| "notes.find.prev".to_owned())
+                    .tooltip(components::tooltip(strings.find_prev))
+                    .when(total_matches > 0, |btn| {
+                        btn.on_click(cx.listener(|this, _event, _window, cx| {
+                            this.notes_find_step(false, cx);
+                        }))
+                    }),
+            )
+            .child(
+                components::icon_only_button_with_state(Icon::ChevronDown, nav_state, metrics)
+                    .id("notes.find.next")
+                    .debug_selector(|| "notes.find.next".to_owned())
+                    .tooltip(components::tooltip(strings.find_next))
+                    .when(total_matches > 0, |btn| {
+                        btn.on_click(cx.listener(|this, _event, _window, cx| {
+                            this.notes_find_step(true, cx);
+                        }))
+                    }),
+            )
+            .child(
+                components::icon_only_button(Icon::Close, metrics)
+                    .id("notes.find.close")
+                    .debug_selector(|| "notes.find.close".to_owned())
+                    .tooltip(components::tooltip(strings.find_close))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.notes_close_find(cx);
+                    })),
+            );
+        bar = bar.child(find_row);
+        if self.notes_panel.editor.is_some() {
+            let mut replace_row = div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.scale(spacing::HAIRLINE))
+                .w_full()
+                .min_w_0()
+                .debug_selector(|| "notes.replace_row".to_owned());
+            if let Some(field) = self.notes_panel.replace_field.as_ref() {
+                replace_row = replace_row.child(
+                    div()
+                        .flex_1()
+                        .min_w(metrics.scale(FIND_INPUT_MIN_WIDTH))
+                        .debug_selector(|| "notes.replace.input".to_owned())
+                        .child(field.clone()),
+                );
+            }
+            replace_row = replace_row
+                .child(
+                    components::compact_button(strings.find_replace, Variant::Ghost, metrics)
+                        .id("notes.find.replace")
+                        .debug_selector(|| "notes.find.replace".to_owned())
+                        .when(has_query, |btn| {
+                            btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                this.notes_replace_step(false, cx);
+                            }))
+                        }),
+                )
+                .child(
+                    components::compact_button(strings.find_replace_all, Variant::Ghost, metrics)
+                        .id("notes.find.replace_all")
+                        .debug_selector(|| "notes.find.replace_all".to_owned())
+                        .when(has_query, |btn| {
+                            btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                this.notes_replace_step(true, cx);
+                            }))
+                        }),
+                );
+            bar = bar.child(replace_row);
+        }
+        bar
     }
 
     /// Inserts a built-in or custom note template into the active note editor (R5).
@@ -9653,6 +9774,18 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn notes_find_open_for_test(&self) -> bool {
         self.notes_panel.find_open
+    }
+
+    /// The in-note find input field, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_find_field_for_test(&self) -> Option<gpui::Entity<TextField>> {
+        self.notes_panel.find_field.clone()
+    }
+
+    /// The in-note replace input field, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_replace_field_for_test(&self) -> Option<gpui::Entity<TextField>> {
+        self.notes_panel.replace_field.clone()
     }
 
     /// Whether the notes list has the keyboard, for a test.

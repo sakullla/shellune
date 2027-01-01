@@ -429,4 +429,78 @@ async fn a_note_changed_or_deleted_on_disk_is_handled_safely_by_its_editor(
         4,
         "three left and the one added back"
     );
+
+    // R5: in-note replace (one/all) updates the body while auto-save and the
+    // unsaved-close guard keep working.
+    if !panel_drawn(vcx, &view) {
+        open_notes(vcx);
+    }
+    if vcx.debug_bounds("notes.detail.edit").is_none() {
+        click(vcx, "notes.row.0");
+    }
+    click(vcx, "notes.detail.edit");
+    redraw(vcx);
+    let replace_id = vcx
+        .update(|_window, app| view.read(app).notes_side_detail_for_test())
+        .expect("a note open in the editor");
+    let before_replace = editor_body(vcx, &view);
+    type_body(vcx, &view, "foo foo\nFoo");
+    click(vcx, "notes.editor.find");
+    redraw(vcx);
+    assert!(finding(vcx, &view), "the find bar opens in the editor");
+    assert!(
+        drawn(vcx, "notes.find_bar") && drawn(vcx, "notes.replace_row"),
+        "the editor find bar shows the replace row"
+    );
+    let find_field = vcx
+        .update(|_window, app| view.read(app).notes_find_field_for_test())
+        .expect("notes find field");
+    let replace_field = vcx
+        .update(|_window, app| view.read(app).notes_replace_field_for_test())
+        .expect("notes replace field");
+    vcx.update(|_window, app| {
+        find_field.update(app, |field, cx| field.set_text("foo", cx));
+        replace_field.update(app, |field, cx| field.set_text("bar", cx));
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "notes.find.replace");
+    redraw(vcx);
+    assert_eq!(editor_body(vcx, &view), "bar foo\nFoo");
+    assert_eq!(
+        editor_saved(vcx, &view),
+        Some(false),
+        "a replacement leaves the draft dirty"
+    );
+    assert_eq!(
+        stored_body(&dir, replace_id).as_deref(),
+        Some(before_replace.as_str()),
+        "replacement has not bypassed auto-save debounce"
+    );
+    click(vcx, "notes.editor.cancel");
+    redraw(vcx);
+    assert!(
+        drawn(vcx, "notes.discard_confirm_bar"),
+        "replacing still protects an unsaved close"
+    );
+    click(vcx, "notes.discard.keep");
+    redraw(vcx);
+    assert_eq!(editor_body(vcx, &view), "bar foo\nFoo");
+    click(vcx, "notes.find.replace_all");
+    redraw(vcx);
+    assert_eq!(
+        editor_body(vcx, &view),
+        "bar bar\nbar",
+        "replace-all updates every match in the note body"
+    );
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert_eq!(
+        stored_body(&dir, replace_id).as_deref(),
+        Some("bar bar\nbar"),
+        "auto-save still persists the replaced note body"
+    );
+    assert_eq!(editor_saved(vcx, &view), Some(true));
 }

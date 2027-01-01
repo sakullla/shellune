@@ -9589,6 +9589,12 @@ notes_strings! {
     find_next: "Next match", "下一个匹配";
     /// In-note find close button
     find_close: "Close find", "关闭查找";
+    /// In-note replace input placeholder
+    find_replace_placeholder: "Replace with…", "替换为……";
+    /// In-note replace current match button
+    find_replace: "Replace", "替换";
+    /// In-note replace all matches button
+    find_replace_all: "Replace all", "全部替换";
     /// Formatting toolbar: H1 heading
     fmt_h1: "H1", "一级标题";
     /// Formatting toolbar tooltip: H1 heading

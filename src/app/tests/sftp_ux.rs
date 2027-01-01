@@ -411,6 +411,162 @@ async fn r3_external_edit_auto_upload_noop_skip_pause_manual_and_conflict_paths(
         "in-file find scrolls TextArea (and its integrated gutter) to reveal off-screen match"
     );
 
+    // R5: find options, F3 stepping, replace one/all, regex captures and go-to-line.
+    let replace_field = vcx
+        .update(|_w, app| view.read(app).files_inline_replace_field_for_test(id))
+        .expect("inline replace field");
+    let goto_field = vcx
+        .update(|_w, app| view.read(app).files_inline_goto_field_for_test(id))
+        .expect("inline goto field");
+    let set_find = |vcx: &mut VisualTestContext, text: &str| {
+        vcx.update(|_w, app| {
+            find_field.update(app, |field, cx| field.set_text(text, cx));
+        });
+        vcx.run_until_parked();
+    };
+    let inline_count =
+        |vcx: &mut VisualTestContext| vcx.update(|_w, app| editor.read(app).find_match_count());
+    set_find(vcx, "LINE");
+    assert_eq!(
+        inline_count(vcx),
+        30,
+        "case-insensitive find counts each line"
+    );
+    click(vcx, "files.inline.find.case");
+    assert!(
+        vcx.update(|_w, app| editor.read(app).find_options().case_sensitive),
+        "case toggle updates the editor matcher"
+    );
+    assert_eq!(inline_count(vcx), 0, "case-sensitive find rejects LINE");
+    click(vcx, "files.inline.find.case");
+    set_find(vcx, "ine");
+    assert_eq!(inline_count(vcx), 30, "plain find matches inside words");
+    click(vcx, "files.inline.find.word");
+    assert_eq!(inline_count(vcx), 0, "whole-word find skips inside words");
+    click(vcx, "files.inline.find.word");
+    set_find(vcx, "line");
+    vcx.update(|window, app| {
+        let focus = find_field.read(app).focus_handle().clone();
+        window.focus(&focus);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).active_find_index()),
+        Some(0)
+    );
+    press_key(vcx, "f3");
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).active_find_index()),
+        Some(1),
+        "F3 jumps to the next match"
+    );
+    press_key(vcx, "shift-f3");
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).active_find_index()),
+        Some(0),
+        "Shift+F3 jumps back"
+    );
+    vcx.update(|window, app| {
+        let focus = editor.read(app).focus_handle().clone();
+        window.focus(&focus);
+    });
+    vcx.run_until_parked();
+    press_key(vcx, "f3");
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).active_find_index()),
+        Some(1),
+        "F3 works with the editor focused too"
+    );
+
+    set_find(vcx, "listen\\s+(\\d+)");
+    click(vcx, "files.inline.find.regex");
+    assert_eq!(inline_count(vcx), 1, "regex find matches listen 443");
+    vcx.update(|_w, app| {
+        replace_field.update(app, |field, cx| field.set_text("bind $1", cx));
+    });
+    click(vcx, "files.inline.replace_all");
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).text().to_owned()),
+        lf_edited.replace("listen 443;", "bind 443;"),
+        "regex replace-all expands the capture group"
+    );
+    click(vcx, "files.inline.find.regex");
+    vcx.update(|_w, app| {
+        editor.update(app, |area, cx| area.replace_all(&lf_edited, cx));
+    });
+    vcx.run_until_parked();
+
+    set_find(vcx, "line");
+    click(vcx, "files.inline.find.word");
+    vcx.update(|_w, app| {
+        replace_field.update(app, |field, cx| field.set_text("row", cx));
+    });
+    click(vcx, "files.inline.replace");
+    assert!(
+        vcx.update(|_w, app| editor.read(app).text().contains("# row 1\n"))
+            && !vcx.update(|_w, app| editor.read(app).text().contains("# line 1\n")),
+        "replace replaces the active whole-word match only"
+    );
+    assert_eq!(
+        inline_count(vcx),
+        29,
+        "replace leaves the remaining matches"
+    );
+    click(vcx, "files.inline.replace_all");
+    let replaced_all = vcx.update(|_w, app| editor.read(app).text().to_owned());
+    assert!(
+        replaced_all.contains("# row 30") && !replaced_all.contains("# line "),
+        "replace-all replaces every whole-word match"
+    );
+    assert_eq!(inline_count(vcx), 0);
+    click(vcx, "files.inline.find.word");
+    vcx.update(|_w, app| {
+        editor.update(app, |area, cx| area.replace_all(&lf_edited, cx));
+        replace_field.update(app, |field, cx| field.set_text("primary", cx));
+    });
+    vcx.run_until_parked();
+
+    set_find(vcx, "main");
+    click(vcx, "files.inline.replace");
+    assert!(
+        vcx.update(|_w, app| editor.read(app).text().contains("# primary")),
+        "plain replace applies the literal replacement"
+    );
+    vcx.update(|_w, app| {
+        editor.update(app, |area, cx| area.replace_all(&lf_edited, cx));
+        replace_field.update(app, |field, cx| field.set_text("primary", cx));
+    });
+    vcx.run_until_parked();
+    set_find(vcx, "main");
+    click(vcx, "files.inline.replace_all");
+    assert!(
+        vcx.update(|_w, app| editor.read(app).text().contains("# primary")),
+        "plain replace-all applies the literal replacement"
+    );
+    vcx.update(|_w, app| {
+        editor.update(app, |area, cx| area.replace_all(&lf_edited, cx));
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_w, app| {
+        goto_field.update(app, |field, cx| field.set_text("32", cx));
+    });
+    click(vcx, "files.inline.goto");
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).caret_line()),
+        32,
+        "go-to-line places the caret on line 32"
+    );
+    vcx.update(|_w, app| {
+        goto_field.update(app, |field, cx| field.set_text("999", cx));
+    });
+    click(vcx, "files.inline.goto");
+    assert_eq!(
+        vcx.update(|_w, app| editor.read(app).caret_line()),
+        32,
+        "an out-of-range line leaves the caret in place"
+    );
+
     // Review diff tab renders diff summary & hunks.
     click(vcx, "files.inline.tab.diff");
     assert!(vcx.debug_bounds("files.inline.diff").is_some());

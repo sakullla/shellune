@@ -143,6 +143,148 @@ pub struct TextArea {
     find_query: Option<String>,
     /// Optional 0-based index of the active find match highlighted more strongly.
     find_active: Option<usize>,
+    /// Matching options (case, whole word, regular expression) for the current find query (R5).
+    find_options: FindOptions,
+}
+
+/// Matching options for the editor's find and replace bar (R5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FindOptions {
+    /// Match letter case exactly.
+    pub case_sensitive: bool,
+    /// Only match whole words.
+    pub whole_word: bool,
+    /// Treat the query as a regular expression (capture groups expand in replacements).
+    pub regex: bool,
+}
+
+fn word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn matches_whole_word(text: &str, range: &Range<usize>) -> bool {
+    let before = text[..range.start].chars().next_back();
+    let after = text[range.end..].chars().next();
+    !before.is_some_and(word_char) && !after.is_some_and(word_char)
+}
+
+fn literal_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+    if text.is_empty() || query.is_empty() {
+        return Vec::new();
+    }
+    if case_sensitive {
+        text.match_indices(query)
+            .map(|(start, matched)| start..start + matched.len())
+            .collect()
+    } else {
+        crate::app::markdown::find_matches_in_text(text, query)
+    }
+}
+
+fn compile_find_regex(query: &str, case_sensitive: bool) -> Option<regex::Regex> {
+    regex::RegexBuilder::new(query)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .ok()
+}
+
+/// All non-overlapping UTF-8-safe byte ranges matching `query` under `options` (R5).
+pub(crate) fn find_ranges(text: &str, query: &str, options: FindOptions) -> Vec<Range<usize>> {
+    if text.is_empty() || query.is_empty() {
+        return Vec::new();
+    }
+    if options.regex {
+        let Some(regex) = compile_find_regex(query, options.case_sensitive) else {
+            return Vec::new();
+        };
+        return regex
+            .find_iter(text)
+            .map(|matched| matched.start()..matched.end())
+            .filter(|range| {
+                !range.is_empty() && (!options.whole_word || matches_whole_word(text, range))
+            })
+            .collect();
+    }
+    literal_matches(text, query, options.case_sensitive)
+        .into_iter()
+        .filter(|range| !options.whole_word || matches_whole_word(text, range))
+        .collect()
+}
+
+fn replacement_matches(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    options: FindOptions,
+) -> Vec<(Range<usize>, String)> {
+    if text.is_empty() || query.is_empty() {
+        return Vec::new();
+    }
+    if options.regex {
+        let Some(regex) = compile_find_regex(query, options.case_sensitive) else {
+            return Vec::new();
+        };
+        return regex
+            .captures_iter(text)
+            .filter_map(|captures| {
+                let matched = captures.get(0)?;
+                let range = matched.start()..matched.end();
+                if range.is_empty() || (options.whole_word && !matches_whole_word(text, &range)) {
+                    return None;
+                }
+                let mut expanded = String::new();
+                captures.expand(replacement, &mut expanded);
+                Some((range, expanded))
+            })
+            .collect();
+    }
+    literal_matches(text, query, options.case_sensitive)
+        .into_iter()
+        .filter(|range| !options.whole_word || matches_whole_word(text, range))
+        .map(|range| (range, replacement.to_owned()))
+        .collect()
+}
+
+/// Replaces every match of `query` in `text`, returning the new text and count (R5).
+pub(crate) fn replace_all_in_text(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    options: FindOptions,
+) -> (String, usize) {
+    let matches = replacement_matches(text, query, replacement, options);
+    if matches.is_empty() {
+        return (text.to_owned(), 0);
+    }
+    let count = matches.len();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (range, replacement) in &matches {
+        out.push_str(&text[cursor..range.start]);
+        out.push_str(replacement);
+        cursor = range.end;
+    }
+    out.push_str(&text[cursor..]);
+    (out, count)
+}
+
+fn replace_one_match_in_text(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    options: FindOptions,
+    index: usize,
+) -> Option<(String, Range<usize>)> {
+    let matches = replacement_matches(text, query, replacement, options);
+    if matches.is_empty() {
+        return None;
+    }
+    let (range, replacement) = &matches[index % matches.len()];
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..range.start]);
+    out.push_str(replacement);
+    out.push_str(&text[range.end..]);
+    Some((out, range.start..range.start + replacement.len()))
 }
 
 /// One drawn frame of the text: each logical line, shaped and wrapped.
@@ -247,6 +389,7 @@ impl TextArea {
             layout: Rc::new(RefCell::new(None)),
             find_query: None,
             find_active: None,
+            find_options: FindOptions::default(),
         }
     }
 
@@ -475,11 +618,45 @@ impl TextArea {
         &self.scroll
     }
 
-    /// Finds all case-insensitive UTF-8-safe byte ranges matching `query` in this editor (R5).
+    /// Finds all UTF-8-safe byte ranges matching `query` with the current find options (R5).
     #[allow(dead_code)]
     #[must_use]
     pub fn find_matches(&self, query: &str) -> Vec<Range<usize>> {
-        crate::app::markdown::find_matches_in_text(self.model.text(), query)
+        find_ranges(self.model.text(), query, self.find_options)
+    }
+
+    /// The matching options currently used by the find/replace bar (R5).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn find_options(&self) -> FindOptions {
+        self.find_options
+    }
+
+    /// Updates the matching options and returns the new match count (R5).
+    pub fn set_find_options(&mut self, options: FindOptions, cx: &mut Context<Self>) -> usize {
+        self.find_options = options;
+        let count = self.find_match_count();
+        if count == 0 {
+            self.find_active = None;
+        } else if let Some(active) = self.find_active {
+            self.find_active = Some(active % count);
+        }
+        cx.notify();
+        count
+    }
+
+    /// The number of matches for the current query under the current options (R5).
+    #[must_use]
+    pub fn find_match_count(&self) -> usize {
+        self.find_query
+            .as_deref()
+            .map_or(0, |query| self.find_matches(query).len())
+    }
+
+    /// The active 0-based match index, if any (R5).
+    #[must_use]
+    pub fn active_find_index(&self) -> Option<usize> {
+        self.find_active
     }
 
     /// Updates the highlighted in-text find query and returns the total number of matches (R5).
@@ -523,6 +700,146 @@ impl TextArea {
         self.reveal = true;
         cx.notify();
         Some((chosen, matches.len()))
+    }
+
+    /// Replaces the active or next match of the current query and advances to the
+    /// following match, returning whether anything was replaced (R5).
+    pub fn replace_next(
+        &mut self,
+        replacement: &str,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(query) = self.find_query.clone() else {
+            return false;
+        };
+        let text = self.model.text().to_owned();
+        let matches = find_ranges(&text, &query, self.find_options);
+        if matches.is_empty() {
+            self.find_active = None;
+            cx.notify();
+            return false;
+        }
+        let selection = self.model.selection();
+        let target = matches
+            .iter()
+            .position(|range| *range == selection)
+            .unwrap_or_else(|| {
+                if forward {
+                    matches
+                        .iter()
+                        .position(|range| range.start >= selection.end)
+                        .unwrap_or(0)
+                } else {
+                    matches
+                        .iter()
+                        .rposition(|range| range.end <= selection.start)
+                        .unwrap_or(matches.len() - 1)
+                }
+            });
+        let Some((new_text, replaced)) =
+            replace_one_match_in_text(&text, &query, replacement, self.find_options, target)
+        else {
+            return false;
+        };
+        self.marked = None;
+        self.model.select_all();
+        self.model.insert(&new_text);
+        let remaining = find_ranges(self.model.text(), &query, self.find_options);
+        if remaining.is_empty() {
+            self.model
+                .move_to(replaced.end.min(self.model.text().len()));
+            self.find_active = None;
+        } else {
+            let next = if forward {
+                remaining
+                    .iter()
+                    .position(|range| range.start >= replaced.end)
+                    .unwrap_or(0)
+            } else {
+                remaining
+                    .iter()
+                    .rposition(|range| range.end <= replaced.start)
+                    .unwrap_or(remaining.len() - 1)
+            };
+            let range = remaining[next].clone();
+            self.model.move_to(range.start);
+            self.model.select_to(range.end);
+            self.find_active = Some(next);
+        }
+        self.invalid = false;
+        self.goal_x = None;
+        self.reveal = true;
+        cx.notify();
+        true
+    }
+
+    /// Replaces every match of the current query and returns how many were replaced (R5).
+    pub fn replace_all_matches(&mut self, replacement: &str, cx: &mut Context<Self>) -> usize {
+        let Some(query) = self.find_query.clone() else {
+            return 0;
+        };
+        let (new_text, count) =
+            replace_all_in_text(self.model.text(), &query, replacement, self.find_options);
+        if count == 0 {
+            self.find_active = None;
+            cx.notify();
+            return 0;
+        }
+        self.marked = None;
+        self.model.select_all();
+        self.model.insert(&new_text);
+        self.find_active = (self.find_match_count() > 0).then_some(0);
+        self.invalid = false;
+        self.goal_x = None;
+        self.reveal = true;
+        cx.notify();
+        count
+    }
+
+    /// Number of logical lines in the editor, at least one (R5).
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.model
+            .text()
+            .bytes()
+            .filter(|&byte| byte == b'\n')
+            .count()
+            + 1
+    }
+
+    /// 1-based logical line of the caret (R5).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn caret_line(&self) -> usize {
+        let caret = self.model.caret().min(self.model.text().len());
+        self.model.text()[..caret]
+            .bytes()
+            .filter(|&byte| byte == b'\n')
+            .count()
+            + 1
+    }
+
+    /// Moves the caret to the start of 1-based `line`, revealing it (R5).
+    pub fn goto_line(&mut self, line: usize, cx: &mut Context<Self>) -> bool {
+        let total = self.line_count();
+        if line == 0 || line > total {
+            return false;
+        }
+        let text = self.model.text();
+        let offset = if line == 1 {
+            0
+        } else {
+            text.match_indices('\n')
+                .nth(line - 2)
+                .map_or(text.len(), |(index, _)| index + 1)
+        };
+        self.model.move_to(offset);
+        self.marked = None;
+        self.goal_x = None;
+        self.reveal = true;
+        cx.notify();
+        true
     }
 
     /// Finds and selects the next (or previous) match of `query` relative to the current
@@ -733,6 +1050,16 @@ impl TextArea {
         match event.keystroke.key.as_str() {
             // A modified Enter and Escape belong to the dialog around the area.
             "enter" if command || modifiers.control || modifiers.platform => return,
+            "f3" if !command
+                && !modifiers.control
+                && !modifiers.alt
+                && !modifiers.platform
+                && self.find_query.is_some() =>
+            {
+                if let Some(query) = self.find_query.clone() {
+                    self.find_next(&query, !shift, cx);
+                }
+            }
             "escape" if self.menu.is_some() => self.close_menu(cx),
             "escape" if self.model.selection().is_empty() => return,
             "escape" => {
@@ -2128,5 +2455,44 @@ mod tests {
         apply_markdown_format_to_model(&mut tpl, MarkdownFormat::TemplateVar);
         assert_eq!(tpl.text(), "{{var}}");
         assert_eq!(tpl.selected_text(), Some("var"));
+
+        // R5: find/replace supports case, whole-word, regex and replace-all.
+        let text = "cat concat cat_cat\nCat";
+        let case_insensitive = FindOptions::default();
+        assert_eq!(find_ranges(text, "cat", case_insensitive).len(), 5);
+        let whole = FindOptions {
+            whole_word: true,
+            ..FindOptions::default()
+        };
+        assert_eq!(find_ranges(text, "cat", whole).len(), 2);
+        let exact = FindOptions {
+            case_sensitive: true,
+            whole_word: true,
+            regex: false,
+        };
+        assert_eq!(find_ranges(text, "cat", exact).len(), 1);
+        let (replaced, count) = replace_all_in_text(text, "cat", "dog", whole);
+        assert_eq!(count, 2);
+        assert_eq!(replaced, "dog concat cat_cat\ndog");
+
+        let (plain, count) = replace_all_in_text("Cat cat", "cat", "dog", case_insensitive);
+        assert_eq!((plain.as_str(), count), ("dog dog", 2));
+        let regex = FindOptions {
+            case_sensitive: true,
+            whole_word: false,
+            regex: true,
+        };
+        let (regex_all, count) = replace_all_in_text("id=10 id=20", r"id=(\d+)", "key:$1", regex);
+        assert_eq!((regex_all.as_str(), count), ("key:10 key:20", 2));
+        let (single, range) =
+            replace_one_match_in_text("id=10 id=20", r"id=(\d+)", "key:$1", regex, 1)
+                .expect("second regex match replaces");
+        assert_eq!(single, "id=10 key:20");
+        assert_eq!(&single[range], "key:20");
+        assert_eq!(
+            replace_all_in_text("id=10", "(", "x", regex).1,
+            0,
+            "invalid regex matches nothing"
+        );
     }
 }

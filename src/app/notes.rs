@@ -1223,6 +1223,10 @@ pub struct NotesPanelState {
     pub find_field: Option<Entity<TextField>>,
     /// Mirror of the current in-note find query.
     pub find_query: String,
+    /// In-note replace input field for note editors (R5).
+    pub replace_field: Option<Entity<TextField>>,
+    /// Mirror of the current in-note replace text.
+    pub replace_query: String,
     /// Zero-based active match index for in-note find navigation.
     pub find_active_index: usize,
     /// Focuses `find_field` on the next frame after opening the in-note find bar.
@@ -1278,6 +1282,8 @@ impl Default for NotesPanelState {
             find_open: false,
             find_field: None,
             find_query: String::new(),
+            replace_field: None,
+            replace_query: String::new(),
             find_active_index: 0,
             find_focus_pending: false,
             find_scroll_pending: Cell::new(false),
@@ -1432,6 +1438,8 @@ impl NotesPanelState {
         self.find_open = false;
         self.find_field = None;
         self.find_query.clear();
+        self.replace_field = None;
+        self.replace_query.clear();
         self.find_active_index = 0;
         self.find_focus_pending = false;
         self.find_scroll_pending.set(false);
