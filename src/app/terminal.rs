@@ -3377,6 +3377,14 @@ fn single_line_query(text: &str) -> String {
     text.lines().collect::<Vec<_>>().join(" ")
 }
 
+/// `Some(shift)` when `event` is a plain Tab press, for a control's focus ring (R2).
+fn composer_tab_shift(event: &KeyDownEvent) -> Option<bool> {
+    let keystroke = &event.keystroke;
+    let modifiers = &keystroke.modifiers;
+    (keystroke.key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform)
+        .then_some(modifiers.shift)
+}
+
 /// Decodes a `file://` URL or single-line local absolute path, if `text` looks like one.
 fn parse_single_local_file_path(text: &str) -> Option<std::path::PathBuf> {
     let trimmed = text.trim();
@@ -3773,6 +3781,10 @@ struct LineSender {
 struct CommandComposer {
     area: gpui::Entity<crate::app::text_area::TextArea>,
     delay: gpui::Entity<crate::app::text_field::TextField>,
+    /// Focus handles of the three buttons in the composer's Tab ring.
+    send_focus: gpui::FocusHandle,
+    save_focus: gpui::FocusHandle,
+    close_focus: gpui::FocusHandle,
     /// Current-host commands, newest first, for ↑/↓ recall.
     history: Vec<String>,
     /// Which history entry is showing; `None` while the draft is showing.
@@ -6224,6 +6236,33 @@ impl TerminalPane {
         self.composer
             .as_ref()
             .is_some_and(|composer| composer.history_at.is_some())
+    }
+
+    /// The composer's interval field text, for tests (R2).
+    #[cfg(test)]
+    #[must_use]
+    pub fn composer_delay_text_for_test(&self, cx: &gpui::App) -> Option<String> {
+        self.composer
+            .as_ref()
+            .map(|composer| composer.delay.read(cx).text().to_owned())
+    }
+
+    /// Which composer stop holds the keyboard, for tests (R2).
+    #[cfg(test)]
+    #[must_use]
+    pub fn composer_focus_for_test(
+        &self,
+        window: &gpui::Window,
+        cx: &gpui::App,
+    ) -> Option<&'static str> {
+        match self.composer_focus_index(window, cx)? {
+            0 => Some("editor"),
+            1 => Some("delay"),
+            2 => Some("send"),
+            3 => Some("save"),
+            4 => Some("close"),
+            _ => None,
+        }
     }
 
     /// The session process this pane shows.
@@ -9447,18 +9486,103 @@ impl TerminalPane {
             field.set_text(DEFAULT_COMPOSER_DELAY_MS.to_string(), cx);
             field
         });
+        // Keyboard users reach every control: Tab walks the editor, the delay
+        // field and the three buttons, wrapping at both ends (R2).
+        let area_focus = area.read(cx).focus_handle().clone();
+        let delay_focus = delay.read(cx).focus_handle().clone();
+        let send_focus = cx.focus_handle().tab_stop(true);
+        let save_focus = cx.focus_handle().tab_stop(true);
+        let close_focus = cx.focus_handle().tab_stop(true);
+        let ring = [
+            area_focus,
+            delay_focus,
+            send_focus.clone(),
+            save_focus.clone(),
+            close_focus.clone(),
+        ];
+        {
+            let ring = ring.clone();
+            area.update(cx, |area, _cx| {
+                area.set_tab_stop(true);
+                area.on_tab(move |shift, window, _app| {
+                    let next = if shift { ring.len() - 1 } else { 1 };
+                    window.focus(&ring[next]);
+                    true
+                });
+            });
+        }
+        {
+            let ring = ring.clone();
+            delay.update(cx, |field, _cx| {
+                field.set_tab_stop(true);
+                field.on_tab(move |shift, window, _app| {
+                    let next = if shift { 0 } else { 2 };
+                    window.focus(&ring[next]);
+                    true
+                });
+            });
+        }
         let watch = cx.observe(&area, |_pane, _area, cx| cx.notify());
         self.composer = Some(CommandComposer {
             area: area.clone(),
             delay,
+            send_focus,
+            save_focus,
+            close_focus,
             history: Vec::new(),
             history_at: None,
             draft: String::new(),
             _watch: watch,
         });
         cx.emit(PaneRequest::CommandComposerHistory);
-        window.focus(area.read(cx).focus_handle());
+        window.focus(&ring[0]);
         cx.notify();
+    }
+
+    /// Moves the composer's keyboard ring from the control at `index` by one stop (R2).
+    fn step_composer_focus(
+        &mut self,
+        index: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(composer) = self.composer.as_ref() else {
+            return;
+        };
+        let ring = [
+            composer.area.read(cx).focus_handle().clone(),
+            composer.delay.read(cx).focus_handle().clone(),
+            composer.send_focus.clone(),
+            composer.save_focus.clone(),
+            composer.close_focus.clone(),
+        ];
+        let next = if shift {
+            (index + ring.len() - 1) % ring.len()
+        } else {
+            (index + 1) % ring.len()
+        };
+        window.focus(&ring[next]);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Which stop of the composer's keyboard ring holds the keyboard, if any (R2).
+    fn composer_focus_index(&self, window: &Window, cx: &gpui::App) -> Option<usize> {
+        let composer = self.composer.as_ref()?;
+        if composer.area.read(cx).focus_handle().is_focused(window) {
+            Some(0)
+        } else if composer.delay.read(cx).focus_handle().is_focused(window) {
+            Some(1)
+        } else if composer.send_focus.is_focused(window) {
+            Some(2)
+        } else if composer.save_focus.is_focused(window) {
+            Some(3)
+        } else if composer.close_focus.is_focused(window) {
+            Some(4)
+        } else {
+            None
+        }
     }
 
     fn close_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -9695,6 +9819,7 @@ impl TerminalPane {
                 this.composer_send(cx);
             }));
         }
+        let send = components::tab_button(send).track_focus(&composer.send_focus);
         let save_state = if has_snippet {
             components::ControlState::Resting
         } else {
@@ -9713,6 +9838,15 @@ impl TerminalPane {
                 this.composer_save_snippet(cx);
             }));
         }
+        let save = components::tab_button(save).track_focus(&composer.save_focus);
+        let close = components::icon_only_button(Icon::Close, metrics)
+            .id("terminal.composer.close")
+            .debug_selector(|| "terminal.composer.close".to_owned())
+            .tooltip(components::tooltip(SharedString::from(ops.composer_close)))
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.close_composer(window, cx);
+            }));
+        let close = components::tab_button(close).track_focus(&composer.close_focus);
         let header = div()
             .flex()
             .flex_wrap()
@@ -9743,58 +9877,11 @@ impl TerminalPane {
             )
             .child(send)
             .child(save)
-            .child(
-                components::icon_only_button(Icon::Close, metrics)
-                    .id("terminal.composer.close")
-                    .debug_selector(|| "terminal.composer.close".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(ops.composer_close)))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.close_composer(window, cx);
-                    })),
-            );
+            .child(close);
         let editor = div()
             .min_w_0()
             .w_full()
             .debug_selector(|| "terminal.composer.editor".to_owned())
-            .key_context(crate::app::TERMINAL_KEY_CONTEXT)
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let keystroke = &event.keystroke;
-                let modifiers = &keystroke.modifiers;
-                if this
-                    .composer
-                    .as_ref()
-                    .is_some_and(|composer| composer.area.read(cx).is_composing())
-                {
-                    return;
-                }
-                let plain =
-                    !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift;
-                if plain && matches!(keystroke.key.as_str(), "up" | "down") {
-                    this.step_composer_history(keystroke.key == "up", cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if plain && keystroke.key == "escape" {
-                    let browsing = this
-                        .composer
-                        .as_ref()
-                        .is_some_and(|composer| composer.history_at.is_some());
-                    if browsing {
-                        this.restore_composer_draft(cx);
-                    } else {
-                        this.close_composer(window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                if keystroke.key == "enter"
-                    && (modifiers.platform || modifiers.control)
-                    && !event.is_held
-                {
-                    this.composer_send(cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(area);
         Some(
             div()
@@ -9809,6 +9896,60 @@ impl TerminalPane {
                 .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
                 .text_size(metrics.caption_size())
                 .debug_selector(|| "terminal.composer".to_owned())
+                // No terminal key context sits on this composer: its text
+                // controls keep their own Copy/Paste/navigation shortcuts, and
+                // the chord that opened the composer does not hijack them (R2).
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let keystroke = &event.keystroke;
+                    let modifiers = &keystroke.modifiers;
+                    let Some((composing, editor_focused, browsing)) =
+                        this.composer.as_ref().map(|composer| {
+                            let area = composer.area.read(cx);
+                            (
+                                area.is_composing() || composer.delay.read(cx).is_composing(),
+                                area.focus_handle().is_focused(window),
+                                composer.history_at.is_some(),
+                            )
+                        })
+                    else {
+                        return;
+                    };
+                    if composing {
+                        return;
+                    }
+                    if let Some(shift) = composer_tab_shift(event) {
+                        if let Some(index) = this.composer_focus_index(window, cx) {
+                            this.step_composer_focus(index, shift, window, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let plain = !modifiers.control
+                        && !modifiers.alt
+                        && !modifiers.platform
+                        && !modifiers.shift;
+                    if plain && editor_focused && matches!(keystroke.key.as_str(), "up" | "down") {
+                        this.step_composer_history(keystroke.key == "up", cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if plain && keystroke.key == "escape" {
+                        if browsing {
+                            this.restore_composer_draft(cx);
+                        } else {
+                            this.close_composer(window, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if keystroke.key == "enter"
+                        && (modifiers.platform || modifiers.control)
+                        && !event.is_held
+                    {
+                        this.composer_send(cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(header)
                 .child(editor)
                 .child(
@@ -12757,10 +12898,13 @@ impl TerminalPane {
             wrap: self.search_options.wrap,
             history: self.search_history.len(),
             note: self.search_note(),
-            blocks: self
-                .core
-                .search_block_ids(&self.search_query, self.block_filter, self.search_options)
-                .map_or(0, |ids| ids.len()),
+            blocks: if self.search_options.in_selection {
+                0
+            } else {
+                self.core
+                    .search_block_ids(&self.search_query, self.block_filter, self.search_options)
+                    .map_or(0, |ids| ids.len())
+            },
         }
     }
 
@@ -16121,9 +16265,14 @@ impl TerminalPane {
                 || cached.filter != self.block_filter
                 || cached.options != self.search_options
         });
-        let result =
+        // Command blocks have no grid selection to search inside: with
+        // only-in-selection on they return nothing, matching the scrollback (R2).
+        let result = if self.search_options.in_selection {
+            Ok(Vec::new())
+        } else {
             self.core
-                .search_block_ids(&self.search_query, self.block_filter, self.search_options);
+                .search_block_ids(&self.search_query, self.block_filter, self.search_options)
+        };
         let rows = result.map(|ids| {
             std::sync::Arc::new(
                 ids.iter()

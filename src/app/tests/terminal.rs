@@ -143,6 +143,9 @@ fn a_terminal_draws_what_its_shell_wrote_and_sends_what_is_typed(cx: &mut TestAp
     // R2: the command composer is closed by default and claims no height; the
     // tools menu opens it, the editor holds the keyboard, and closing gives it
     // back to the grid.
+    cx.update(|_window, app| {
+        crate::app::apply_keymap(app, &Keymap::defaults(Platform::current()));
+    });
     assert!(!cx.update(|_, app| pane.read(app).composer_open()));
     assert!(cx.debug_bounds("terminal.composer").is_none());
     let full_viewport = bounds_of(cx, "terminal.viewport").size.height;
@@ -162,6 +165,49 @@ fn a_terminal_draws_what_its_shell_wrote_and_sends_what_is_typed(cx: &mut TestAp
         bounds_of(cx, "terminal.viewport").size.height < full_viewport,
         "the open composer takes room above the grid"
     );
+
+    // R2: Tab and Shift+Tab walk editor → delay → send → save → close and wrap;
+    // the delay field is editable by keyboard and Enter closes from the button.
+    let focus = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| pane.read(app).composer_focus_for_test(window, app))
+    };
+    assert_eq!(focus(cx), Some("editor"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focus(cx), Some("delay"));
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("250");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).composer_delay_text_for_test(app)),
+        Some("250".to_owned()),
+        "the keyboard changes the line interval"
+    );
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focus(cx), Some("send"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focus(cx), Some("save"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focus(cx), Some("close"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focus(cx), Some("editor"), "Tab wraps back to the editor");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focus(cx), Some("close"), "Shift+Tab wraps backward");
+    cx.run_until_parked();
+    redraw(cx);
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_, app| pane.read(app).composer_open()),
+        "Enter on the focused close button closes the composer"
+    );
+    cx.dispatch_action(crate::app::keymap::TerminalCommandComposer);
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.update(|_, app| pane.read(app).composer_open()));
+    assert_eq!(focus(cx), Some("editor"));
 
     // The multiline editor has the keyboard: typing and Enter edit the draft
     // instead of reaching the shell.
@@ -210,6 +256,65 @@ fn a_terminal_draws_what_its_shell_wrote_and_sends_what_is_typed(cx: &mut TestAp
     );
     assert!(!cx.update(|_, app| pane.read(app).composer_browsing_history_for_test()));
 
+    // R2: with the composer holding focus, Cmd/Ctrl+V and Cmd/Ctrl+C belong to
+    // its editor, not the terminal behind it; Cmd+↓ moves the caret to the end.
+    let before_edit_keys = cx.update(|_, app| pane.read(app).sent().len());
+    cx.write_to_clipboard(ClipboardItem::new_string("PASTED".to_owned()));
+    cx.simulate_keystrokes("secondary-v");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).composer_text_for_test(app)),
+        Some("echo one\necho twoPASTED".to_owned()),
+        "paste goes into the composer"
+    );
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).sent()[before_edit_keys..].to_vec()),
+        Vec::<u8>::new(),
+        "paste never reaches the shell"
+    );
+    cx.update(|_, app| {
+        pane.update(app, |pane, cx| {
+            pane.select_row_for_test(0, 0, 3);
+            cx.notify();
+        });
+    });
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_keystrokes("secondary-c");
+    cx.run_until_parked();
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert_eq!(
+        copied, "echo one\necho twoPASTED",
+        "copy takes the composer selection, not the terminal selection"
+    );
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).sent()[before_edit_keys..].to_vec()),
+        Vec::<u8>::new(),
+        "copy never reaches the shell"
+    );
+    cx.update(|_, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_composer_text_for_test("abc", cx);
+            cx.notify();
+        });
+    });
+    if Platform::current() == crate::app::nav::Platform::MacOs {
+        cx.simulate_keystrokes("secondary-left");
+        cx.simulate_keystrokes("secondary-down");
+    } else {
+        cx.simulate_keystrokes("home");
+        cx.simulate_keystrokes("end");
+    }
+    cx.simulate_input("d");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).composer_text_for_test(app)),
+        Some("abcd".to_owned()),
+        "editor navigation keys reach the composer"
+    );
+
     // Sending walks the lines with the interval, shows progress and can be
     // stopped midway; the third line never reaches the shell.
     cx.update(|_, app| {
@@ -220,7 +325,15 @@ fn a_terminal_draws_what_its_shell_wrote_and_sends_what_is_typed(cx: &mut TestAp
     });
     cx.run_until_parked();
     let before_send = cx.update(|_, app| pane.read(app).sent().len());
-    click(cx, "terminal.composer.send");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focus(cx), Some("delay"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focus(cx), Some("send"));
+    redraw(cx);
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
     cx.run_until_parked();
     redraw(cx);
     let sent_after_first = cx.update(|_, app| {
@@ -395,6 +508,27 @@ async fn integration_markers_become_blocks_and_the_alternate_screen_stays_classi
     assert_eq!(bounds_of(cx, "terminal.blocks.hide").left(), hide);
     click(cx, "terminal.blocks.filter.all");
     assert!(cx.debug_bounds("terminal.blocks.condition").is_none());
+
+    // R2: only-in-selection search cannot report command blocks outside a
+    // selection, so its block list is empty like the scrollback's.
+    click(cx, "terminal.search");
+    cx.simulate_input("false");
+    cx.run_until_parked();
+    assert_eq!(search_state_of(&pane, cx).blocks, 1);
+    click(cx, "terminal.search.selection");
+    cx.run_until_parked();
+    let selection_search = search_state_of(&pane, cx);
+    assert!(selection_search.in_selection);
+    assert_eq!(
+        selection_search.blocks, 0,
+        "command blocks do not leak matches outside the selection"
+    );
+    click(cx, "terminal.search.selection");
+    cx.run_until_parked();
+    assert_eq!(search_state_of(&pane, cx).blocks, 1);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!search_state_of(&pane, cx).open);
 
     let primary = cx.update(|_window, app| pane.read(app).visible_text());
     cx.update(|_window, app| {

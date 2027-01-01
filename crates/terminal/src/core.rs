@@ -3625,6 +3625,10 @@ impl TerminalCore {
         filter: BlockFilter,
         options: SearchOptions,
     ) -> Result<Vec<CommandBlockId>, SearchFailure> {
+        if options.in_selection {
+            // A grid selection has no counterpart among command blocks (R2).
+            return Ok(Vec::new());
+        }
         self.sync_running_output();
         self.blocks.search_ids(query, filter, options)
     }
@@ -3679,6 +3683,10 @@ impl TerminalCore {
         filter: BlockFilter,
         options: SearchOptions,
     ) -> Result<Vec<CommandBlock>, SearchFailure> {
+        if options.in_selection {
+            // A grid selection has no counterpart among command blocks (R2).
+            return Ok(Vec::new());
+        }
         self.sync_running_output();
         self.blocks.search(query, filter, options)
     }
@@ -5589,6 +5597,20 @@ mod tests {
                 .expect("a literal query compiles")
                 .is_empty(),
             "without a selection, selection-only search matches nothing"
+        );
+        assert!(
+            terminal
+                .search_blocks(
+                    "hello",
+                    BlockFilter::ExitedZero,
+                    SearchOptions {
+                        in_selection: true,
+                        ..SearchOptions::literal()
+                    },
+                )
+                .expect("a literal query compiles")
+                .is_empty(),
+            "command blocks have no grid selection to search inside"
         );
 
         assert_eq!(
