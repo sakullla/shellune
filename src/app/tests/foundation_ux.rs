@@ -572,7 +572,8 @@ fn exercise_tab_and_window_preferences(cx: &mut TestAppContext) {
         });
     }
 
-    // Quitting without answering Ask must leave the full multi-window file untouched.
+    // Quitting during the Ask startup splash, with the window registered and its
+    // splash layout seeded into the hub, must leave the full multi-window file untouched.
     {
         let tab = |name: &str| {
             WorkspaceTab::new(
@@ -589,7 +590,7 @@ fn exercise_tab_and_window_preferences(cx: &mut TestAppContext) {
             WindowWorkspace::new(vec![tab("Second")], Default::default()).expect("window 2"),
         ])
         .expect("multi-window snapshot");
-        let dir = TempDir::new("t9-restore-ask-quit");
+        let dir = TempDir::new("t9-restore-ask-splash-quit");
         seed_restore_workspace(&dir, &snapshot);
         let prefs = Preferences {
             restore_windows: Some("ask".to_owned()),
@@ -598,25 +599,40 @@ fn exercise_tab_and_window_preferences(cx: &mut TestAppContext) {
         PreferencesStore::at(dir.path())
             .save(&prefs)
             .expect("prefs");
-        use crate::app::view::{BRAND_ENTRANCE, PAGE_ENTRANCE};
         let store = HostStore::at(dir.path());
         let (view, vcx) = cx.add_window_view(move |_window, cx| {
             ShelluneView::launching_for_test(cx, Workspace::new(), store)
         });
         vcx.simulate_resize(design_window());
-        vcx.run_until_parked();
-        vcx.executor().advance_clock(BRAND_ENTRANCE + PAGE_ENTRANCE);
-        vcx.run_until_parked();
-        vcx.run_until_parked();
-        assert!(vcx.debug_bounds("startup.restore.question").is_some());
+        let slot = vcx.update(|window, app| {
+            let handle = window
+                .window_handle()
+                .downcast::<ShelluneView>()
+                .expect("shell window");
+            let data_root = view.read(app).data_root_for_test();
+            crate::app::AppHub::register_window(handle, data_root, None, app)
+        });
+        vcx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.attach_window_registration(
+                    window.window_handle().window_id(),
+                    slot,
+                    window,
+                    cx,
+                );
+            });
+        });
+        assert!(
+            vcx.update(|_, app| view.read(app).starting()),
+            "the window is still on its startup splash"
+        );
         let path = dir.path().join(WORKSPACE_FILE_NAME);
         let before = std::fs::read(&path).expect("saved workspace");
-        let _ = view;
         cx.update(crate::app::AppHub::begin_app_quit);
         assert_eq!(
             std::fs::read(&path).expect("saved workspace"),
             before,
-            "unanswered Ask keeps every saved window"
+            "quitting on the Ask splash keeps every saved window"
         );
         close_test_windows(cx);
     }

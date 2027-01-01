@@ -30552,7 +30552,9 @@ impl ShelluneView {
     /// Whether persistence must keep the saved workspace untouched while the Ask choice
     /// or the reopening of its other windows is still pending (R7).
     pub(crate) fn restore_persistence_blocked(&self) -> bool {
-        self.pending_restore_windows.is_some() || self.restore_windows_materializing
+        self.pending_restore_windows.is_some()
+            || self.restore_windows_materializing
+            || (self.startup == startup::Startup::Splash && self.restore_windows_action() == "ask")
     }
 
     /// Captures a tab that is being closed so it can be reopened (R7).
