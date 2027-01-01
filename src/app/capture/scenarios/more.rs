@@ -165,6 +165,14 @@ const MORE: &[Scenario] = &[
         Ok(())
     }),
     host_form(
+        "host-advanced-general",
+        "对话框 · 新建主机 · 高级 · 通用（备注与颜色）",
+        |view, _, cx| {
+            view.capture_host_page("general", cx);
+            Ok(())
+        },
+    ),
+    host_form(
         "host-advanced-security",
         "对话框 · 新建主机 · 高级 · 安全",
         |view, _, cx| {
@@ -172,6 +180,27 @@ const MORE: &[Scenario] = &[
             Ok(())
         },
     ),
+    Scenario {
+        id: "hosts-bulk-edit",
+        title: "主机 · 批量编辑所选",
+        category: Category::Overlay,
+        fixture: "the same five thousand hosts with 250 of the current result selected and the \
+                  bulk-edit dialog open",
+        evidence: "shows the fields a bulk edit may change, each left unchanged by default; \
+                   nothing was saved and no host was changed",
+        start: || page(Destination::Hosts),
+        prepare: seed_scaled_hosts,
+        install: |view, window, cx| {
+            show_selection(view, window, cx)?;
+            view.capture_host_bulk_edit(window, cx);
+            Ok(())
+        },
+        ready: |view, _| {
+            view.capture_host_bulk_edit_open()
+                .then_some(())
+                .ok_or_else(|| "the bulk-edit dialog is not open".to_owned())
+        },
+    },
     host_form(
         "host-advanced-automation",
         "对话框 · 新建主机 · 高级 · 自动化",

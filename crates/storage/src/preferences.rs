@@ -173,6 +173,11 @@ pub struct Preferences {
     /// Local to this computer: excluded from `SharedPreferences` and `PlatformData`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hosts_view_mode: Option<String>,
+    /// Whether host search requires whole-word literal matches instead of the default
+    /// fuzzy substring and pinyin matching (R1). Absent means off. Local to this computer:
+    /// excluded from `SharedPreferences` and `PlatformData`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_search_exact: Option<bool>,
     /// Interface density mode: `"auto"` (default), `"compact"`, `"regular"`, or
     /// `"comfortable"` (R1). Stored in `PlatformData` beside `text_size`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -704,6 +709,12 @@ impl Preferences {
             Some("grid") => "grid",
             _ => "list",
         }
+    }
+
+    /// Whether host search is in exact literal mode (defaults to `false`, R1).
+    #[must_use]
+    pub fn host_search_exact(&self) -> bool {
+        self.host_search_exact.unwrap_or(false)
     }
 
     /// Effective unified left workbench sidebar mode (defaults to `"expanded"`,

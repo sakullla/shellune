@@ -4,7 +4,7 @@
 //! never starts a connection. Rows hold stable identifiers and only the visible
 //! records need to be rendered, even for a book with thousands of hosts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use shellune_core::{
     AuthMethodKind, AutoReconnectConfig, ConnectionDefaults, ConnectionRecord,
@@ -18,7 +18,8 @@ use shellune_core::{
 };
 use shellune_storage::{
     DEFAULT_CONFIG_TEXT, Duplicate, HostBook, HostEdit, ImportCandidate, ImportClient,
-    ImportOutcome, ImportPlan, ImportPreview, ImportReview, ImportedHost, ReviewRow, host_matches,
+    ImportOutcome, ImportPlan, ImportPreview, ImportReview, ImportedHost, ReviewRow,
+    host_matches_with,
 };
 
 use crate::copy::{Strings, UxStrings};
@@ -123,6 +124,8 @@ pub enum HostField {
     Group,
     /// Optional comma-separated host tags (R6).
     Tags,
+    /// Optional free-form multi-line host notes (R1).
+    Notes,
     /// The optional private key path a connection may use.
     ///
     /// The editor only ever holds a path: Shellune never reads the key file, so there
@@ -147,13 +150,14 @@ pub enum HostField {
 
 impl HostField {
     /// Every field, in form order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Name,
         Self::Address,
         Self::Port,
         Self::User,
         Self::Group,
         Self::Tags,
+        Self::Notes,
         Self::IdentityFile,
         Self::Secret,
         Self::StartupCommand,
@@ -175,6 +179,7 @@ impl HostField {
                 crate::copy::terminal_ops_ux::terminal_ops_ux_for(crate::copy::Locale::current())
                     .host_tags_label
             }
+            Self::Notes => crate::copy::ux().host_field_notes,
             Self::IdentityFile => strings.host_field_identity,
             Self::Secret => strings.auth_password,
             Self::StartupCommand => strings.host_startup_label,
@@ -194,6 +199,7 @@ impl HostField {
             Self::User => "hosts.field.user",
             Self::Group => "hosts.field.group",
             Self::Tags => "hosts.field.tags",
+            Self::Notes => "hosts.field.notes",
             Self::IdentityFile => "hosts.field.identity",
             Self::Secret => "hosts.field.secret",
             Self::StartupCommand => "hosts.field.startup",
@@ -975,6 +981,10 @@ pub struct HostDraft {
     user: String,
     group: String,
     tags: String,
+    /// Free-form multi-line notes (R1).
+    notes: String,
+    /// Accent colour chosen for the host (R1), or none.
+    color: Option<TabAccent>,
     identity: String,
     /// How the host signs in.
     auth: AuthMethodKind,
@@ -1052,6 +1062,8 @@ impl HostDraft {
             user: String::new(),
             group: String::new(),
             tags: String::new(),
+            notes: String::new(),
+            color: None,
             identity: String::new(),
             // A new host signs in the way most servers expect without being told: the
             // agent, the usual keys, then a password if one is typed.
@@ -1097,6 +1109,8 @@ impl HostDraft {
                 .or_else(|| host.group().map(str::to_owned))
                 .unwrap_or_default(),
             tags: host.tags().join(", "),
+            notes: host.notes().unwrap_or_default().to_owned(),
+            color: host.color(),
             identity: host.identity_file().unwrap_or_default().to_owned(),
             // A host saved before the choice existed signs in with its key when it has
             // one, and with a password otherwise, which is what its form offered.
@@ -1156,6 +1170,19 @@ impl HostDraft {
     pub fn set_inherit_auth(&mut self, inherit: bool) -> bool {
         let changed = self.inherit_auth != inherit;
         self.inherit_auth = inherit;
+        changed
+    }
+
+    /// The host's accent colour in this form (R1).
+    #[must_use]
+    pub fn color(&self) -> Option<TabAccent> {
+        self.color
+    }
+
+    /// Chooses or clears the host's accent colour (R1).
+    pub fn set_color(&mut self, color: Option<TabAccent>) -> bool {
+        let changed = self.color != color;
+        self.color = color;
         changed
     }
 
@@ -1488,6 +1515,7 @@ impl HostDraft {
             HostField::User => &self.user,
             HostField::Group => &self.group,
             HostField::Tags => &self.tags,
+            HostField::Notes => &self.notes,
             HostField::IdentityFile => &self.identity,
             HostField::Secret => &self.secret,
             HostField::StartupCommand => &self.startup,
@@ -1527,6 +1555,7 @@ impl HostDraft {
             HostField::User => &mut self.user,
             HostField::Group => &mut self.group,
             HostField::Tags => &mut self.tags,
+            HostField::Notes => &mut self.notes,
             HostField::IdentityFile => &mut self.identity,
             HostField::Secret => &mut self.secret,
             HostField::StartupCommand => &mut self.startup,
@@ -1615,6 +1644,14 @@ impl HostDraft {
         if let Err(err) = shellune_core::normalize_host_tags(parse_host_tags_input(&self.tags)) {
             return Some((Ok(HostField::Tags), localized_host_error(&err)));
         }
+        {
+            let mut probe = existing.cloned().unwrap_or_else(|| {
+                HostConfig::new("probe", "probe", 22, "probe").expect("valid probe")
+            });
+            if let Err(err) = probe.set_notes(Some(self.notes.clone())) {
+                return Some((Ok(HostField::Notes), localized_host_error(&err)));
+            }
+        }
         // A proxy and a ProxyCommand are two ways out of this machine; the form keeps
         // only one (R5).
         if self.proxy_command_conflicts() {
@@ -1683,6 +1720,7 @@ impl HostDraft {
                         .map_err(|error| localized_host_error(&error))?;
                 }
                 self.apply_tags(&mut host)?;
+                self.apply_notes_color(&mut host)?;
                 // A blank field clears the path instead of storing an empty string, and
                 // the value is only ever the path to the key.
                 host.set_identity_file(self.identity_for_method());
@@ -1714,6 +1752,7 @@ impl HostDraft {
                     host
                 };
                 self.apply_tags(&mut host)?;
+                self.apply_notes_color(&mut host)?;
                 host.set_identity_file(self.identity_for_method());
                 self.apply_sign_in(&mut host);
                 self.apply_route(&mut host)?;
@@ -1763,6 +1802,14 @@ impl HostDraft {
     fn apply_tags(&self, host: &mut HostConfig) -> Result<(), String> {
         host.set_tags(parse_host_tags_input(&self.tags))
             .map_err(|error| localized_host_error(&error))
+    }
+
+    /// Writes the notes and chosen colour, keeping older records byte-identical (R1).
+    fn apply_notes_color(&self, host: &mut HostConfig) -> Result<(), String> {
+        host.set_notes(Some(self.notes.clone()))
+            .map_err(|error| localized_host_error(&error))?;
+        host.set_color(self.color);
+        Ok(())
     }
 
     /// The jump hosts, in dial order.
@@ -1889,6 +1936,205 @@ impl HostDraft {
         }
         host.set_remember_secret(self.keeps_secret());
         host.set_startup_command(Some(self.startup.clone()));
+    }
+}
+
+/// The text and choices of the bulk-edit dialog for a host selection (R1).
+///
+/// Every field is optional: an empty text or an unset choice leaves that field of
+/// each selected host untouched, so one dialog can change only what the user filled
+/// in. Validation reuses the host form's own rules before anything is saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostBulkEditDraft {
+    /// New login user; empty leaves each host's user unchanged.
+    pub user: String,
+    /// New sign-in method; `None` leaves each host's method unchanged.
+    pub auth: Option<AuthMethodKind>,
+    /// New key file path; empty leaves each host's path unchanged.
+    pub identity_file: String,
+    /// New comma-separated tags; empty leaves each host's tags unchanged.
+    pub tags: String,
+    /// New keepalive interval in seconds, where `0` switches keepalive off; empty leaves it unchanged.
+    pub keepalive_interval: String,
+    /// New unanswered-probe limit; empty leaves it unchanged.
+    pub keepalive_misses: String,
+    /// New X11 mode; `None` leaves each host's mode unchanged.
+    pub x11: Option<X11Forwarding>,
+}
+
+/// A validated bulk edit applied to selected SSH hosts (R1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostBulkEdit {
+    user: Option<String>,
+    auth: Option<AuthMethodKind>,
+    identity_file: Option<String>,
+    tags: Option<Vec<String>>,
+    keepalive_interval: Option<u32>,
+    keepalive_misses: Option<u32>,
+    x11: Option<X11Forwarding>,
+}
+
+impl HostBulkEditDraft {
+    /// Validates the typed values into one bulk edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a localized sentence when a field is malformed or when nothing would
+    /// change; no host is modified.
+    pub fn build(&self) -> Result<HostBulkEdit, String> {
+        let locale = crate::copy::Locale::current();
+        let user = self.user.trim().to_owned();
+        let user = if user.is_empty() {
+            None
+        } else {
+            if user.chars().any(char::is_whitespace) {
+                return Err(match locale {
+                    crate::copy::Locale::English => {
+                        "User name cannot contain whitespace.".to_owned()
+                    }
+                    crate::copy::Locale::Chinese => "用户名不能包含空白字符。".to_owned(),
+                });
+            }
+            Some(user)
+        };
+        let identity_file = self.identity_file.trim().to_owned();
+        let identity_file = (!identity_file.is_empty()).then_some(identity_file);
+        let tags = if self.tags.trim().is_empty() {
+            None
+        } else {
+            Some(
+                shellune_core::normalize_host_tags(parse_host_tags_input(&self.tags))
+                    .map_err(|error| localized_host_error(&error))?,
+            )
+        };
+        let keepalive_interval = if self.keepalive_interval.trim().is_empty() {
+            None
+        } else {
+            Some(
+                parse_connection_number(
+                    ConnectionField::KeepaliveInterval,
+                    &self.keepalive_interval,
+                )
+                .map_err(|problem| connection_problem_text(&problem, locale))?,
+            )
+        };
+        let keepalive_misses = if self.keepalive_misses.trim().is_empty() {
+            None
+        } else {
+            Some(
+                parse_connection_number(ConnectionField::KeepaliveMisses, &self.keepalive_misses)
+                    .map_err(|problem| connection_problem_text(&problem, locale))?,
+            )
+        };
+        let edit = HostBulkEdit {
+            user,
+            auth: self.auth,
+            identity_file,
+            tags,
+            keepalive_interval,
+            keepalive_misses,
+            x11: self.x11,
+        };
+        if edit.is_empty() {
+            return Err(match locale {
+                crate::copy::Locale::English => "Choose at least one field to change.".to_owned(),
+                crate::copy::Locale::Chinese => "请至少选择一项要修改的字段。".to_owned(),
+            });
+        }
+        Ok(edit)
+    }
+}
+
+impl HostBulkEdit {
+    /// Whether the edit would change nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.user.is_none()
+            && self.auth.is_none()
+            && self.identity_file.is_none()
+            && self.tags.is_none()
+            && self.keepalive_interval.is_none()
+            && self.keepalive_misses.is_none()
+            && self.x11.is_none()
+    }
+
+    /// Applies only the fields this edit names to one host.
+    ///
+    /// # Errors
+    ///
+    /// Returns a localized refusal when the host cannot store the value (for example a
+    /// user name of whitespace or an out-of-range keepalive).
+    pub fn apply_to(&self, host: &HostConfig) -> Result<HostConfig, String> {
+        let mut next = host.clone();
+        if let Some(user) = &self.user {
+            next.set_user(user.clone())
+                .map_err(|error| localized_host_error(&error))?;
+        }
+        if let Some(auth) = self.auth {
+            next.set_auth(Some(auth));
+            if auth.needs_key_path() {
+                if let Some(path) = &self.identity_file {
+                    next.set_identity_file(Some(path.clone()));
+                }
+            } else {
+                next.set_identity_file(None::<String>);
+            }
+        } else if let Some(path) = &self.identity_file {
+            next.set_identity_file(Some(path.clone()));
+        }
+        if let Some(tags) = &self.tags {
+            next.set_tags(tags.clone())
+                .map_err(|error| localized_host_error(&error))?;
+        }
+        if self.keepalive_interval.is_some() || self.keepalive_misses.is_some() {
+            let existing = next.connection();
+            let interval = self
+                .keepalive_interval
+                .or_else(|| existing.and_then(|connection| connection.keepalive_interval_secs()));
+            let misses = self
+                .keepalive_misses
+                .or_else(|| existing.and_then(|connection| connection.keepalive_max_misses()));
+            let timeout = existing.and_then(|connection| connection.connect_timeout_secs());
+            let connection = HostConnection::new(interval, misses, timeout).map_err(|error| {
+                connection_problem_text(
+                    &ConnectionInputError::Refused(error),
+                    crate::copy::Locale::current(),
+                )
+            })?;
+            next.set_connection(Some(connection));
+        }
+        if let Some(x11) = self.x11 {
+            next.set_x11(x11);
+        }
+        Ok(next)
+    }
+
+    /// Applies the edit to every saved SSH host in `ids` on a copy of the book.
+    ///
+    /// Non-SSH records in `ids` are left untouched. Returns the new book and how many
+    /// SSH hosts were changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a localized refusal when any host cannot store the values; the caller
+    /// keeps the old book.
+    pub fn apply_to_book(
+        &self,
+        book: &HostBook,
+        ids: &[HostId],
+    ) -> Result<(HostBook, usize), String> {
+        let mut next = book.clone();
+        let mut changed = 0usize;
+        for id in ids {
+            let Some(host) = book.host(*id) else {
+                continue;
+            };
+            let updated = self.apply_to(host)?;
+            next.update(updated, *id)
+                .map_err(|error| error.to_string())?;
+            changed += 1;
+        }
+        Ok((next, changed))
     }
 }
 
@@ -2297,6 +2543,14 @@ fn localized_host_error(error: &shellune_core::HostValidationError) -> String {
                 crate::copy::Locale::Chinese => format!("每台主机最多 {max} 个标签。"),
             }
         }
+        shellune_core::HostValidationError::NotesTooLong { max } => {
+            match crate::copy::Locale::current() {
+                crate::copy::Locale::English => {
+                    format!("Host notes are limited to {max} characters.")
+                }
+                crate::copy::Locale::Chinese => format!("主机备注最多 {max} 个字符。"),
+            }
+        }
     }
 }
 
@@ -2377,6 +2631,8 @@ pub struct HostsPanel {
     /// Whether the home sidebar currently shows the vault workbench instead of the host list.
     vault: bool,
     search: String,
+    /// Whether the search requires whole-word literal matches (R1).
+    search_exact: bool,
     /// Independent sidebar group locator query (R9): never alters host search or filters.
     group_query: String,
     draft: Option<HostDraft>,
@@ -2481,6 +2737,17 @@ impl HostsPanel {
     /// Sets the search phrase, which every view applies.
     pub fn set_search(&mut self, phrase: impl Into<String>) {
         self.search = phrase.into();
+    }
+
+    /// Whether the search is in exact literal word mode (R1).
+    #[must_use]
+    pub fn search_exact(&self) -> bool {
+        self.search_exact
+    }
+
+    /// Switches host search between fuzzy/pinyin and exact literal word matching (R1).
+    pub fn set_search_exact(&mut self, exact: bool) {
+        self.search_exact = exact;
     }
 
     /// The independent sidebar group locator query (R9).
@@ -3037,15 +3304,19 @@ impl HostsPanel {
             (inc, direct, dups)
         } else {
             let inc: BTreeSet<GroupPath> = all_paths
-                .into_iter()
-                .filter(|path| !narrow_search || counts.get(path).copied().unwrap_or(0) > 0)
+                .iter()
+                .filter(|path| !narrow_search || counts.get(*path).copied().unwrap_or(0) > 0)
+                .cloned()
                 .collect();
             (inc, BTreeSet::new(), BTreeSet::new())
         };
 
         let mut children_map: std::collections::HashMap<Option<GroupPath>, Vec<GroupPath>> =
             std::collections::HashMap::new();
-        for path in &included {
+        // Keep the saved tree order (R1): dragging groups reorders their siblings, and
+        // the sidebar and group picker draw them in that persisted order rather than
+        // re-sorting alphabetically.
+        for path in all_paths.iter().filter(|path| included.contains(*path)) {
             children_map
                 .entry(path.parent())
                 .or_default()
@@ -3092,10 +3363,22 @@ impl HostsPanel {
     /// name, the address, the user and the group, or what the host would dial, so a
     /// typed `user@host` finds the host saved at that address (ADR-3).
     fn search_hits(&self, host: &HostConfig) -> bool {
-        host_matches(host, &self.search)
-            || ssh_address(host)
-                .to_lowercase()
-                .contains(&self.search.trim().to_lowercase())
+        if host_matches_with(host, &self.search, self.search_exact) {
+            return true;
+        }
+        let phrase = self.search.trim().to_lowercase();
+        if phrase.is_empty() {
+            return true;
+        }
+        let address = ssh_address(host).to_lowercase();
+        if self.search_exact {
+            address == phrase
+                || address
+                    .split(|ch: char| !ch.is_alphanumeric())
+                    .any(|token| !token.is_empty() && token == phrase)
+        } else {
+            address.contains(&phrase)
+        }
     }
 
     /// Whether one host survives the search phrase, the group, tag and status.
@@ -5057,7 +5340,16 @@ pub fn group_path_from_text(text: &str) -> Result<Option<GroupPath>, String> {
 /// all, would hide it, so the paths are added here instead of being invented again by
 /// the renderer (R2, R7).
 pub fn drawn_paths(book: &HostBook, groups: &GroupBook) -> Vec<GroupPath> {
-    let mut paths: BTreeSet<GroupPath> = groups.paths().iter().cloned().collect();
+    // Saved groups keep the explicit order the user dragged them into (R1); any path
+    // a host or connection names without being stored is added in canonical order.
+    let mut ordered: Vec<GroupPath> = Vec::new();
+    let mut seen: HashSet<GroupPath> = HashSet::new();
+    for path in groups.paths() {
+        if seen.insert(path.clone()) {
+            ordered.push(path.clone());
+        }
+    }
+    let mut extras: BTreeSet<GroupPath> = BTreeSet::new();
     let named = book
         .hosts()
         .iter()
@@ -5066,10 +5358,13 @@ pub fn drawn_paths(book: &HostBook, groups: &GroupBook) -> Vec<GroupPath> {
     for mut current in named {
         while let Some(path) = current {
             current = path.parent();
-            paths.insert(path);
+            if seen.insert(path.clone()) {
+                extras.insert(path);
+            }
         }
     }
-    paths.into_iter().collect()
+    ordered.extend(extras);
+    ordered
 }
 
 /// Saved group paths narrowed case-insensitively by what the user typed in the form's
@@ -6449,6 +6744,15 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
                 crate::copy::Locale::Chinese => format!("每台主机最多 {max} 个标签。"),
             },
         ),
+        Refusal::NotesTooLong { max } => (
+            ConnectionFormField::Name,
+            match crate::copy::Locale::current() {
+                crate::copy::Locale::English => {
+                    format!("Host notes are limited to {max} characters.")
+                }
+                crate::copy::Locale::Chinese => format!("主机备注最多 {max} 个字符。"),
+            },
+        ),
     };
     ConnectionProblem::new(field, reason)
 }
@@ -6709,6 +7013,10 @@ Host a3
 
         let mut numbers = host("web", "10.0.0.5", 2222, "deploy", None);
         numbers.set_group_path(Some(GroupPath::parse("Prod/Web").expect("a path")));
+        numbers
+            .set_notes(Some("主库备机\n维护窗口：周日".to_owned()))
+            .expect("notes");
+        numbers.set_color(Some(TabAccent::Teal));
         numbers.set_transfer_protocol(TransferProtocol::Scp);
         numbers.set_connection(Some(
             HostConnection::new(Some(20), Some(5), Some(8)).expect("valid numbers"),
@@ -6783,6 +7091,86 @@ Host a3
             );
         }
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+
+        // Bulk edits change only the fields they name, validate like the host form,
+        // and leave untouched hosts and fields alone (R1).
+        let mut book = HostBook::new();
+        let mut first = host("web-a", "10.0.0.5", 22, "deploy", None);
+        first.set_tags(["prod"]).expect("tags");
+        first.set_x11(X11Forwarding::Off);
+        let second = host("db-b", "10.0.0.6", 22, "postgres", None);
+        book.insert(first.clone()).expect("insert first");
+        book.insert(second.clone()).expect("insert second");
+        let draft = HostBulkEditDraft {
+            user: "ops".to_owned(),
+            auth: Some(AuthMethodKind::KeyFile),
+            identity_file: "/keys/ops".to_owned(),
+            tags: "prod, db".to_owned(),
+            keepalive_interval: "30".to_owned(),
+            keepalive_misses: "4".to_owned(),
+            x11: Some(X11Forwarding::Restricted),
+        };
+        let edit = draft.build().expect("valid bulk edit");
+        let (updated, changed) = edit
+            .apply_to_book(&book, &[first.id(), second.id()])
+            .expect("bulk edit applies");
+        assert_eq!(changed, 2);
+        for id in [first.id(), second.id()] {
+            let host = updated.host(id).expect("host stays saved");
+            assert_eq!(host.user(), "ops");
+            assert_eq!(host.auth(), Some(AuthMethodKind::KeyFile));
+            assert_eq!(host.identity_file(), Some("/keys/ops"));
+            assert_eq!(host.tags(), ["prod", "db"]);
+            assert_eq!(
+                host.connection()
+                    .and_then(|connection| connection.keepalive_interval_secs()),
+                Some(30)
+            );
+            assert_eq!(
+                host.connection()
+                    .and_then(|connection| connection.keepalive_max_misses()),
+                Some(4)
+            );
+            assert_eq!(host.x11(), X11Forwarding::Restricted);
+        }
+        assert!(
+            updated
+                .host(first.id())
+                .is_some_and(|host| host.address() == "10.0.0.5" && host.name() == "web-a"),
+            "fields the bulk edit did not name stay untouched"
+        );
+        let partial = HostBulkEditDraft {
+            tags: "only".to_owned(),
+            ..HostBulkEditDraft::default()
+        }
+        .build()
+        .expect("one field is enough");
+        let (partial_book, changed) = partial
+            .apply_to_book(&book, &[first.id()])
+            .expect("partial edit applies");
+        assert_eq!(changed, 1);
+        assert_eq!(
+            partial_book.host(first.id()).expect("saved").tags(),
+            ["only"]
+        );
+        assert_eq!(
+            partial_book.host(first.id()).expect("saved").user(),
+            "deploy"
+        );
+        assert_eq!(
+            partial_book.host(second.id()).expect("saved").tags(),
+            Vec::<String>::new()
+        );
+        assert!(HostBulkEditDraft::default().build().is_err());
+        assert!(
+            HostBulkEditDraft {
+                keepalive_misses: "0".to_owned(),
+                ..HostBulkEditDraft::default()
+            }
+            .build()
+            .is_err(),
+            "bulk edit numbers use the connection form's own validation"
+        );
     }
 
     #[test]

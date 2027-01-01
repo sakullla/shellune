@@ -130,6 +130,9 @@ pub(super) fn aliases(item: Item, locale: Locale) -> &'static str {
         (Item::Language, _) => "language locale english chinese 中文 简体中文 英语 英文 语言",
         (Item::Motion, _) => "animation reduce motion 动画 动效 减少动态效果",
         (Item::OsIcons, _) => "os icon operating system 主机 系统 图标",
+        (Item::HostSearchExact, _) => {
+            "host search exact literal word pinyin initials clear 主机 搜索 精准 精确 字面 匹配 拼音 首字母 清除"
+        }
         (Item::DefaultShell, _) => {
             "shell program profile executable bash fish zsh powershell pwsh 本地 程序 配置文件 默认 启动"
         }

@@ -34,6 +34,9 @@ pub const MAX_HOST_TAGS: usize = MAX_SNIPPET_TAGS;
 /// Maximum length of a single host tag, in characters (shared with snippets and notes).
 pub const MAX_HOST_TAG_CHARS: usize = MAX_SNIPPET_TAG_CHARS;
 
+/// Maximum length of a host's free-form notes, in characters (R1).
+pub const MAX_HOST_NOTES_CHARS: usize = 4_000;
+
 /// How much an SSH session may forward X11 to the local display (R11).
 ///
 /// The three values are the ones OpenSSH names on its command line: `-X` is
@@ -296,6 +299,12 @@ pub enum HostValidationError {
         /// Maximum number of tags per host.
         max: usize,
     },
+    /// The notes of a host are longer than [`MAX_HOST_NOTES_CHARS`] (R1).
+    #[error("host notes are longer than {max} characters; shorten them and save again")]
+    NotesTooLong {
+        /// Maximum notes length in characters.
+        max: usize,
+    },
 }
 
 /// Trims, de-duplicates (case-insensitively), and validates host tags using
@@ -479,6 +488,12 @@ pub struct HostConfig {
     /// carries tags makes the host book a format 3 document.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+    /// Optional free-form multi-line notes, shown on hover (R1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes: Option<String>,
+    /// Optional accent colour chosen for the host in the lists and tabs (R1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<TabAccent>,
 }
 
 /// The stored shape of a host.
@@ -554,6 +569,12 @@ struct HostConfigWire {
     /// Absent in format 1 and format 2 files.
     #[serde(default)]
     tags: Vec<String>,
+    /// Absent in files written before host notes existed.
+    #[serde(default)]
+    notes: Option<String>,
+    /// Absent in files written before host colours existed.
+    #[serde(default)]
+    color: Option<TabAccent>,
 }
 
 impl TryFrom<HostConfigWire> for HostConfig {
@@ -591,6 +612,7 @@ impl TryFrom<HostConfigWire> for HostConfig {
         check_login_script(&wire.login_script)?;
         check_triggers(&wire.triggers)?;
         let tags = normalize_host_tags(wire.tags)?;
+        let notes = normalize_notes(wire.notes)?;
         Ok(Self {
             id: wire.id,
             name,
@@ -624,6 +646,8 @@ impl TryFrom<HostConfigWire> for HostConfig {
             triggers: wire.triggers,
             shell_integration: wire.shell_integration,
             tags,
+            notes,
+            color: wire.color,
         })
     }
 }
@@ -695,6 +719,8 @@ impl HostConfig {
             triggers: Vec::new(),
             shell_integration: false,
             tags: Vec::new(),
+            notes: None,
+            color: None,
         })
     }
 
@@ -742,6 +768,8 @@ impl HostConfig {
             triggers: Vec::new(),
             shell_integration: false,
             tags: Vec::new(),
+            notes: None,
+            color: None,
         })
     }
 
@@ -1266,7 +1294,38 @@ impl HostConfig {
     /// Whether the record uses anything only a format 3 host file can hold (R6).
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
-        !self.tags.is_empty()
+        !self.tags.is_empty() || self.notes.is_some() || self.color.is_some()
+    }
+
+    /// Optional free-form multi-line notes, shown on hover (R1).
+    #[must_use]
+    pub fn notes(&self) -> Option<&str> {
+        self.notes.as_deref()
+    }
+
+    /// Sets or clears this host's free-form notes (R1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostValidationError::NotesTooLong`] when the trimmed notes exceed
+    /// [`MAX_HOST_NOTES_CHARS`]; the host is left unchanged.
+    pub fn set_notes(
+        &mut self,
+        notes: Option<impl Into<String>>,
+    ) -> Result<(), HostValidationError> {
+        self.notes = normalize_notes(notes.map(Into::into))?;
+        Ok(())
+    }
+
+    /// Optional accent colour chosen for this host (R1).
+    #[must_use]
+    pub fn color(&self) -> Option<TabAccent> {
+        self.color
+    }
+
+    /// Sets or clears this host's accent colour (R1).
+    pub fn set_color(&mut self, color: Option<TabAccent>) {
+        self.color = color;
     }
 
     /// The tags attached to this host, in saved order (R6).
@@ -1343,6 +1402,23 @@ impl HostConfig {
     pub fn set_auto_reconnect(&mut self, config: Option<AutoReconnectConfig>) {
         self.auto_reconnect = config.map(AutoReconnectConfig::normalized);
     }
+}
+
+/// Trims host notes, keeps their line breaks, and turns a blank value into `None`.
+fn normalize_notes(notes: Option<String>) -> Result<Option<String>, HostValidationError> {
+    let Some(raw) = notes else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_HOST_NOTES_CHARS {
+        return Err(HostValidationError::NotesTooLong {
+            max: MAX_HOST_NOTES_CHARS,
+        });
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// Trims a startup command, joins its lines, and turns a blank one into `None`.
@@ -1723,6 +1799,12 @@ pub enum ConnectionValidationError {
     #[error("a host can carry at most {max} tags")]
     TooManyTags {
         /// Maximum number of tags per host.
+        max: usize,
+    },
+    /// The notes of a connection are longer than [`MAX_HOST_NOTES_CHARS`] (R1).
+    #[error("host notes are longer than {max} characters; shorten them and save again")]
+    NotesTooLong {
+        /// Maximum notes length in characters.
         max: usize,
     },
 }
@@ -3826,6 +3908,9 @@ fn host_error(error: HostValidationError) -> ConnectionValidationError {
         HostValidationError::TagTooLong { max } => ConnectionValidationError::TagTooLong { max },
         HostValidationError::InvalidTag => ConnectionValidationError::InvalidTag,
         HostValidationError::TooManyTags { max } => ConnectionValidationError::TooManyTags { max },
+        HostValidationError::NotesTooLong { max } => {
+            ConnectionValidationError::NotesTooLong { max }
+        }
     }
 }
 
@@ -4428,13 +4513,16 @@ fn resolve_layers(
         })
         .unwrap_or((global.auto_reconnect.normalized(), FieldSource::Global));
 
-    // 8. Accent color
-    let (accent_color, accent_color_source) = ancestors
-        .iter()
-        .find_map(|(path, defaults)| {
-            defaults
-                .accent_color()
-                .map(|c| (Some(c), Some(FieldSource::Group(path.clone()))))
+    // 8. Accent color: the host's own colour wins over the group hierarchy.
+    let (accent_color, accent_color_source) = host
+        .and_then(HostConfig::color)
+        .map(|c| (Some(c), Some(FieldSource::Host)))
+        .or_else(|| {
+            ancestors.iter().find_map(|(path, defaults)| {
+                defaults
+                    .accent_color()
+                    .map(|c| (Some(c), Some(FieldSource::Group(path.clone()))))
+            })
         })
         .unwrap_or((None, None));
 
@@ -4771,6 +4859,69 @@ mod sign_in_tests {
                 "{method:?}: key"
             );
         }
+
+        // Notes and colour are optional, round-trip, reject oversized notes and keep
+        // older records readable; a host colour beats a group default (R1).
+        let mut labelled = host();
+        assert_eq!(labelled.notes(), None);
+        assert_eq!(labelled.color(), None);
+        assert_eq!(
+            labelled.set_notes(Some(" first\nsecond ".to_owned())),
+            Ok(())
+        );
+        assert_eq!(labelled.notes(), Some("first\nsecond"));
+        assert_eq!(labelled.set_notes(Some("   ".to_owned())), Ok(()));
+        assert_eq!(labelled.notes(), None);
+        let too_long = "x".repeat(MAX_HOST_NOTES_CHARS + 1);
+        assert_eq!(
+            labelled.set_notes(Some(too_long)),
+            Err(HostValidationError::NotesTooLong {
+                max: MAX_HOST_NOTES_CHARS
+            })
+        );
+        labelled
+            .set_notes(Some("line one\nline two".to_owned()))
+            .expect("notes within the limit");
+        labelled.set_color(Some(TabAccent::Teal));
+        assert!(labelled.needs_format_v3());
+        let stored = serde_json::to_value(&labelled).expect("encodes");
+        assert_eq!(stored["notes"], "line one\nline two");
+        assert_eq!(stored["color"], "teal");
+        let read: HostConfig = serde_json::from_value(stored).expect("reads");
+        assert_eq!(read.notes(), Some("line one\nline two"));
+        assert_eq!(read.color(), Some(TabAccent::Teal));
+        let old: HostConfig = serde_json::from_value(serde_json::json!({
+            "id": HostId::new(),
+            "name": "legacy",
+            "address": "10.0.0.9",
+            "port": 22,
+            "user": "ops"
+        }))
+        .expect("old records read");
+        assert_eq!(old.notes(), None);
+        assert_eq!(old.color(), None);
+        assert!(!old.needs_format_v3());
+
+        let mut groups = GroupBook::new();
+        let prod = GroupPath::parse("Prod").expect("path");
+        groups.insert(&prod).expect("group");
+        let mut defaults = GroupDefaults::new();
+        defaults.set_accent_color(Some(TabAccent::Clay));
+        groups
+            .set_defaults(&prod, Some(defaults))
+            .expect("defaults");
+        let mut in_group = host();
+        in_group.set_group_path(Some(prod.clone()));
+        let effective = resolve_effective_host(&in_group, &groups, GlobalHostDefaults::default());
+        assert_eq!(effective.accent_color, Some(TabAccent::Clay));
+        assert_eq!(
+            effective.accent_color_source,
+            Some(FieldSource::Group(prod))
+        );
+        in_group.set_color(Some(TabAccent::Lime));
+        let effective = resolve_effective_host(&in_group, &groups, GlobalHostDefaults::default());
+        assert_eq!(effective.accent_color, Some(TabAccent::Lime));
+        assert_eq!(effective.accent_color_source, Some(FieldSource::Host));
     }
 }
 

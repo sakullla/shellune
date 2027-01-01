@@ -19,8 +19,8 @@ use gpui::{
 };
 use shellune_core::{
     AuthMethodKind, ConnectionRecord, GroupPath, HostConfig, HostId, ProtocolKind,
-    RdpCertificatePolicy, SecretString, SerialFlow, SerialParity, SerialStopBits, TransferProtocol,
-    VncSecurity, X11Forwarding,
+    RdpCertificatePolicy, SecretString, SerialFlow, SerialParity, SerialStopBits, TabAccent,
+    TransferProtocol, VncSecurity, X11Forwarding,
 };
 
 use super::connection::MethodForm;
@@ -54,6 +54,18 @@ pub(super) use controls::{HostEditorControls, HostSwitch};
 /// entrance on every switch - the dialog went transparent and slid eight pixels, which
 /// is seen as the whole window flashing (R7).
 const HOST_EDITOR_ID: &str = "hosts.editor";
+
+/// Stable selector suffix for a host colour choice (R1).
+fn host_color_selector(accent: TabAccent) -> &'static str {
+    match accent {
+        TabAccent::Iris => "iris",
+        TabAccent::Violet => "violet",
+        TabAccent::Teal => "teal",
+        TabAccent::Lime => "lime",
+        TabAccent::Orchid => "orchid",
+        TabAccent::Clay => "clay",
+    }
+}
 
 /// How many candidates the jump picker shows before its list scrolls.
 const JUMP_PICKER_ROWS: f32 = 6.0;
@@ -131,7 +143,7 @@ impl HostEditorTab {
                 | HostField::IdentityFile
                 | HostField::Secret,
             ) => None,
-            Ok(HostField::Group | HostField::Tags) => Some(Self::General),
+            Ok(HostField::Group | HostField::Tags | HostField::Notes) => Some(Self::General),
             Ok(
                 HostField::ProxyCommand
                 | HostField::ProxyHost
@@ -1523,6 +1535,61 @@ impl ShelluneView {
             }
         }
         cell
+    }
+
+    /// The host's accent colour choice in the General page (R1).
+    ///
+    /// The choices are the same closed set tabs use, so a coloured host and a
+    /// coloured tab read the same way in both themes; "None" and a random pick sit
+    /// beside them.
+    fn host_color_field(&self, draft: &HostDraft, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::ux();
+        let locale = self.workspace.locale();
+        let chosen = draft.color();
+        let mut choices =
+            components::segmented_lines(metrics).debug_selector(|| "hosts.color".to_owned());
+        choices = choices.child(
+            components::segment(ux.host_color_none, chosen.is_none(), metrics)
+                .id("hosts.color.none")
+                .debug_selector(|| "hosts.color.none".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.choose_host_color(None, cx);
+                })),
+        );
+        for accent in TabAccent::ALL {
+            let chosen = chosen == Some(accent);
+            let selector = format!("hosts.color.{}", host_color_selector(accent));
+            let label = copy::tab_accent_label(accent, locale);
+            choices = choices.child(
+                components::segment(label, chosen, metrics)
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.choose_host_color(Some(accent), cx);
+                    })),
+            );
+        }
+        choices = choices.child(
+            components::compact_button(ux.host_color_random, Variant::Ghost, metrics)
+                .id("hosts.color.random")
+                .debug_selector(|| "hosts.color.random".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.choose_random_host_color(cx);
+                })),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::HALF))
+            .debug_selector(|| "hosts.field.color".to_owned())
+            .child(
+                components::form_label(ux.host_color_label, metrics)
+                    .debug_selector(|| "hosts.field.color.label".to_owned()),
+            )
+            .child(choices)
     }
 
     /// This form can store a credential. The connection prompt's one-time
@@ -5029,7 +5096,9 @@ impl ShelluneView {
 
         // Count configured non-default options per tab to show subtle badge counts.
         let general_count = usize::from(!draft.text(HostField::Group).trim().is_empty())
-            + self.current_draft_tags(true).len();
+            + self.current_draft_tags(true).len()
+            + usize::from(!draft.text(HostField::Notes).trim().is_empty())
+            + usize::from(draft.color().is_some());
         let auth_count = usize::from(draft.security_profile().is_some())
             + usize::from(draft.forward_agent())
             + usize::from(draft.x11() != X11Forwarding::Off);
@@ -5122,7 +5191,9 @@ impl ShelluneView {
                     tags_problem,
                     window,
                     cx,
-                )),
+                ))
+                .child(self.dialog_field(fields, HostField::Notes, None, 1.0))
+                .child(self.host_color_field(&draft, cx)),
             HostEditorTab::AuthSecurity => page
                 .child(
                     group(self.security_strings().ssh_profile_title)

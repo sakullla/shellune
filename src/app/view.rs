@@ -1152,6 +1152,8 @@ pub struct ShelluneView {
     book: HostBook,
     /// The host list views, the open form and the last message.
     hosts: HostsPanel,
+    /// The bulk-edit dialog of the selected hosts, while it is open (R1).
+    host_bulk_edit: Option<home::HostBulkEditUi>,
     /// Whether the user expanded the current host file diagnostic.
     host_read_details: bool,
     /// The batch task panel: its preview, its fields and the run on screen (R19, R21).
@@ -1488,6 +1490,8 @@ pub struct ShelluneView {
     ui_density_pref: Option<String>,
     /// Persisted Home list view mode (`list` default | `grid` spacious 2–3 columns, R2).
     hosts_view_mode_pref: Option<String>,
+    /// Persisted exact literal host search toggle (R1).
+    host_search_exact_pref: Option<bool>,
     /// Persisted unified left workbench sidebar mode (`expanded` | `rail` | `hidden`, R2).
     workbench_left_mode_pref: Option<String>,
     /// Persisted terminal viewport inner padding preset (`compact` | `regular` | `relaxed`, R4).
@@ -2424,6 +2428,7 @@ struct HostFields {
     user: Entity<TextField>,
     group: Entity<TextField>,
     tags: Entity<TextField>,
+    notes: Entity<TextField>,
     identity: Entity<TextField>,
     secret: Entity<TextField>,
     startup: Entity<TextField>,
@@ -2521,6 +2526,7 @@ impl HostFields {
             HostField::User => &self.user,
             HostField::Group => &self.group,
             HostField::Tags => &self.tags,
+            HostField::Notes => &self.notes,
             HostField::IdentityFile => &self.identity,
             HostField::Secret => &self.secret,
             HostField::StartupCommand => &self.startup,
@@ -2539,6 +2545,7 @@ impl HostFields {
             &self.user,
             &self.group,
             &self.tags,
+            &self.notes,
             &self.identity,
             &self.secret,
             &self.startup,
@@ -3370,10 +3377,10 @@ impl ShelluneView {
     #[cfg(feature = "ui-capture")]
     pub fn capture_host_page(&mut self, tab: &str, cx: &mut Context<Self>) {
         self.open_create_host(cx);
-        self.open_host_section(if tab == "security" {
-            host_dialog::HostEditorTab::AuthSecurity
-        } else {
-            host_dialog::HostEditorTab::Automation
+        self.open_host_section(match tab {
+            "general" => host_dialog::HostEditorTab::General,
+            "security" => host_dialog::HostEditorTab::AuthSecurity,
+            _ => host_dialog::HostEditorTab::Automation,
         });
         self.host_editor_controls.reveal_advanced.set(true);
     }
@@ -4667,6 +4674,7 @@ impl ShelluneView {
             store,
             book: HostBook::new(),
             hosts: HostsPanel::new(),
+            host_bulk_edit: None,
             host_read_details: false,
             batch: crate::app::batch::BatchPanel::new(),
             batch_polling: false,
@@ -4826,6 +4834,7 @@ impl ShelluneView {
             deploy_key_test_runner: None,
             ui_density_pref: None,
             hosts_view_mode_pref: None,
+            host_search_exact_pref: None,
             workbench_left_mode_pref: None,
             terminal_padding_pref: None,
             bottom_drawer_open_pref: None,
@@ -5483,6 +5492,8 @@ impl ShelluneView {
         self.files_layout_override = saved.files_dual_pane;
         self.ui_density_pref.clone_from(&saved.ui_density);
         self.hosts_view_mode_pref.clone_from(&saved.hosts_view_mode);
+        self.host_search_exact_pref = saved.host_search_exact;
+        self.hosts.set_search_exact(saved.host_search_exact());
         let density = saved
             .ui_density
             .as_deref()
@@ -5609,6 +5620,7 @@ impl ShelluneView {
             language,
             text_size,
             hosts_view_mode,
+            host_search_exact,
             ui_density,
             motion,
             sidebar_collapsed,
@@ -5716,6 +5728,7 @@ impl ShelluneView {
             && language.as_deref() == Some(expected_language)
             && *text_size == Some(zoom_percent(self.workspace.zoom()))
             && *hosts_view_mode == self.hosts_view_mode_pref
+            && *host_search_exact == self.host_search_exact_pref
             && *ui_density == self.ui_density_pref
             && motion.as_deref() == Some(expected_motion)
             && *sidebar_collapsed == self.home_sidebar_fold
@@ -5805,6 +5818,7 @@ impl ShelluneView {
             ),
             text_size: Some(zoom_percent(self.workspace.zoom())),
             hosts_view_mode: self.hosts_view_mode_pref.clone(),
+            host_search_exact: self.host_search_exact_pref,
             ui_density: self.ui_density_pref.clone(),
             motion: Some(
                 if self.workspace.motion().allows_animation() {
@@ -6705,6 +6719,7 @@ impl ShelluneView {
             || self.tab_list.is_some()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
+            || self.host_bulk_edit.is_some()
             || self.hosts.group_editor().is_some()
             || self.hosts.pending_delete().is_some()
             || self.hosts.is_asking_batch_delete()
@@ -12996,6 +13011,13 @@ impl ShelluneView {
         // Committed tags render as interactive chips from the draft; the text field
         // starts empty for adding new tags or filtering autocomplete suggestions (R3).
         let tags = cx.new(|cx| TextField::new(tags_placeholder, cx));
+        let notes_placeholder = copy::ux().host_notes_placeholder;
+        let notes = cx.new(|cx| {
+            let mut field =
+                TextField::with_text(notes_placeholder, draft.text(HostField::Notes), cx);
+            field.set_keeps_line_breaks(true, cx);
+            field
+        });
         let identity = cx.new(|cx| {
             let mut field = TextField::with_text(
                 strings.host_field_identity,
@@ -13059,6 +13081,7 @@ impl ShelluneView {
             user,
             group,
             tags,
+            notes,
             identity,
             secret,
             startup,
@@ -13108,6 +13131,7 @@ impl ShelluneView {
             fields.name.clone(),
             fields.group.clone(),
             fields.tags.clone(),
+            fields.notes.clone(),
             fields.identity.clone(),
             fields.secret.clone(),
             fields.proxy_host.clone(),
@@ -13161,6 +13185,7 @@ impl ShelluneView {
             host_dialog::HostEditorTab::General => {
                 visible.push(TabStop::Field(fields.group.clone()));
                 visible.push(TabStop::Field(fields.tags.clone()));
+                visible.push(TabStop::Field(fields.notes.clone()));
             }
             host_dialog::HostEditorTab::AuthSecurity => {
                 visible.push(controls.switch_stop(HostSwitch::Profile));
@@ -14236,7 +14261,8 @@ impl ShelluneView {
         close: bool,
         cx: &mut Context<Self>,
     ) {
-        self.book = next;
+        let previous = std::mem::replace(&mut self.book, next);
+        self.sync_open_tab_colours(&previous);
         self.key_presence.forget();
         self.note_data_changed(cx);
         // A changed global list or record changes what open terminals watch (R3).
@@ -15207,18 +15233,74 @@ impl ShelluneView {
     fn register_remote_session_with_group_accent(&mut self, host: &HostConfig) -> Session {
         let is_saved = self.book.host(host.id()).is_some();
         let session = self.workspace.register_remote_session(host);
-        if is_saved
-            && let Some(accent) = shellune_core::resolve_effective_host(
-                host,
-                &self.groups,
-                shellune_core::GlobalHostDefaults::default(),
-            )
-            .accent_color
+        let accent = host.color().or_else(|| {
+            is_saved
+                .then(|| {
+                    shellune_core::resolve_effective_host(
+                        host,
+                        &self.groups,
+                        shellune_core::GlobalHostDefaults::default(),
+                    )
+                    .accent_color
+                })
+                .flatten()
+        });
+        if let Some(accent) = accent
             && let Some(tab) = self.workspace.tab_of_session(session.id())
         {
             self.workspace.recolor_tab(tab, Some(accent));
         }
         session
+    }
+
+    /// Re-tints tabs of hosts whose saved or inherited colour just changed (R1).
+    fn sync_open_tab_colours(&mut self, previous: &HostBook) {
+        let changed: Vec<(HostId, Option<TabAccent>)> = self
+            .book
+            .hosts()
+            .iter()
+            .filter_map(|host| {
+                let before = previous.host(host.id())?;
+                let old_accent = shellune_core::resolve_effective_host(
+                    before,
+                    &self.groups,
+                    shellune_core::GlobalHostDefaults::default(),
+                )
+                .accent_color;
+                let new_accent = shellune_core::resolve_effective_host(
+                    host,
+                    &self.groups,
+                    shellune_core::GlobalHostDefaults::default(),
+                )
+                .accent_color;
+                (old_accent != new_accent).then_some((host.id(), new_accent))
+            })
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let updates: Vec<(TabId, Option<TabAccent>)> = self
+            .workspace
+            .layout()
+            .tabs()
+            .iter()
+            .filter_map(|tab| {
+                let mut accent = None;
+                for session in tab.session_ids() {
+                    if let Some(session) = self.workspace.session(session)
+                        && let SessionKind::Remote { host } = session.kind()
+                        && let Some((_, next)) = changed.iter().find(|(id, _)| id == host)
+                    {
+                        accent = Some(*next);
+                        break;
+                    }
+                }
+                accent.map(|accent| (tab.id(), accent))
+            })
+            .collect();
+        for (tab, accent) in updates {
+            self.workspace.recolor_tab(tab, accent);
+        }
     }
 
     /// Duplicates a remote SSH session directly inside the terminal workspace, opening
@@ -19196,6 +19278,46 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Chooses the accent colour of the open host draft (R1).
+    pub(super) fn choose_host_color(&mut self, color: Option<TabAccent>, cx: &mut Context<Self>) {
+        let changed = self
+            .hosts
+            .draft_mut()
+            .is_some_and(|draft| draft.set_color(color));
+        if changed {
+            self.host_draft_dirty = true;
+            self.host_confirm_discard = false;
+            cx.notify();
+        }
+    }
+
+    /// Picks a random accent colour for the open host draft (R1).
+    pub(super) fn choose_random_host_color(&mut self, cx: &mut Context<Self>) {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+        let mut color = TabAccent::ALL[(seed as usize) % TabAccent::ALL.len()];
+        if self.hosts.draft().and_then(|draft| draft.color()) == Some(color) {
+            color = color.next();
+        }
+        self.choose_host_color(Some(color), cx);
+    }
+
+    /// Switches host search between fuzzy/pinyin and exact literal word matching (R1).
+    pub(crate) fn set_host_search_exact(&mut self, exact: bool, cx: &mut Context<Self>) {
+        let next = Some(exact);
+        if self.host_search_exact_pref == next && self.hosts.search_exact() == exact {
+            return;
+        }
+        self.host_search_exact_pref = next;
+        self.hosts.set_search_exact(exact);
+        self.reset_host_results();
+        if self.persist_preferences() {
+            self.note_data_changed(cx);
+        }
+        cx.notify();
+    }
+
     /// Sets the interface density preference (`Auto` / `Compact` / `Regular` / `Comfortable`)
     /// independently of text scale (R1).
     pub(super) fn set_ui_density(&mut self, choice: theme::UiDensity, cx: &mut Context<Self>) {
@@ -19459,6 +19581,7 @@ impl ShelluneView {
             || self.tab_list.is_some()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
+            || self.host_bulk_edit.is_some()
             || self.hosts.group_editor().is_some()
             || (self.home_shown()
                 && (self.hosts.pending_delete().is_some() || self.hosts.is_asking_batch_delete()))
@@ -19533,6 +19656,7 @@ impl ShelluneView {
             || self.custom_shell_open
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
+            || self.host_bulk_edit.is_some()
             || self.hosts.group_editor().is_some()
             || (self.home_shown()
                 && (self.hosts.pending_delete().is_some() || self.hosts.is_asking_batch_delete()))
@@ -20158,6 +20282,10 @@ impl ShelluneView {
         if self.host_confirm_discard {
             self.host_confirm_discard = false;
             cx.notify();
+            return true;
+        }
+        if self.host_bulk_edit.is_some() {
+            self.close_host_bulk_edit(cx);
             return true;
         }
         if self.host_fields.is_some() {
@@ -22753,6 +22881,7 @@ impl ShelluneView {
             || self.deploy_key_modal.is_some()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
+            || self.host_bulk_edit.is_some()
             || self.hosts.group_editor().is_some()
             || self.security_dialog_open()
             || self.backup.is_some()
@@ -29409,6 +29538,7 @@ impl ShelluneView {
             &name,
             &monogram,
             self.host_platform(id),
+            self.book.host(id).and_then(HostConfig::color),
             false,
             TAB_AVATAR_SIZE,
             metrics,
@@ -29987,11 +30117,26 @@ impl ShelluneView {
                 }
             })
             .unwrap_or_default();
+        let notes = match session.kind() {
+            SessionKind::Remote { host } => self
+                .book
+                .host(*host)
+                .and_then(|host| host.notes().map(str::to_owned)),
+            _ => None,
+        };
         format!(
-            "{named}{multi_panes} · {kind_label} · {} · {state_label}{jump}{marked}",
+            "{named}{multi_panes} · {kind_label} · {} · {state_label}{jump}{marked}{notes}",
             self.target_of(session),
-            marked = tab_attention_summary(unread, strings)
+            marked = tab_attention_summary(unread, strings),
+            notes = notes.map(|notes| format!("\n{notes}")).unwrap_or_default()
         )
+    }
+
+    /// The tooltip a tab shows, for the notes-on-hover test (R1).
+    #[cfg(test)]
+    #[must_use]
+    pub fn tab_tooltip_for_test(&self, id: SessionId) -> String {
+        self.tab_tooltip(id, 0)
     }
 
     /// The target the tab of session `id` names, for the tests.
@@ -31445,6 +31590,7 @@ impl Render for ShelluneView {
         self.trust_settle_menu(window, cx);
         let any_form_modal_open = self.host_fields.is_some()
             || self.protocol_fields.is_some()
+            || self.host_bulk_edit.is_some()
             || self.hosts.group_editor().is_some()
             || self.security_dialog_open()
             || self.backup.is_some();
@@ -32360,6 +32506,7 @@ impl Render for ShelluneView {
         push_layer(connection_dialog);
         push_layer(self.group_dialog_overlay(window, cx));
         push_layer(self.group_defaults_overlay(window, cx));
+        push_layer(self.host_bulk_edit_overlay(window, cx));
         push_layer(self.host_delete_overlay(window, cx));
         push_layer(self.telnet_confirm_overlay(window, cx));
         push_layer(self.chat_models_overlay(window, cx));
@@ -33667,10 +33814,19 @@ fn host_avatar(
     name: &str,
     monogram: &str,
     platform: Option<&str>,
+    color: Option<TabAccent>,
     reached: bool,
     metrics: Metrics,
 ) -> Div {
-    host_avatar_sized(name, monogram, platform, reached, HOST_AVATAR_SIZE, metrics)
+    host_avatar_sized(
+        name,
+        monogram,
+        platform,
+        color,
+        reached,
+        HOST_AVATAR_SIZE,
+        metrics,
+    )
 }
 
 /// [`host_avatar`] at `size` logical pixels: a calm, low-contrast neutral tile with an
@@ -33679,11 +33835,14 @@ fn host_avatar_sized(
     _name: &str,
     monogram: &str,
     platform: Option<&str>,
+    color: Option<TabAccent>,
     reached: bool,
     size: f32,
     metrics: Metrics,
 ) -> Div {
-    let (fill, ink) = if reached {
+    let (fill, ink) = if let Some(accent) = color {
+        (theme::tab_accent_color(accent), palette::ON_ACCENT)
+    } else if reached {
         (theme::swatch(palette::ACCENT_TINT), palette::ACCENT_ON_TINT)
     } else {
         (

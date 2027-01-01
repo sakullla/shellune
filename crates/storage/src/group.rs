@@ -246,6 +246,28 @@ impl GroupService {
         Ok(next)
     }
 
+    /// Reorders the direct children of `parent` and saves the tree (R1).
+    ///
+    /// `ordered` must name exactly the stored direct children of `parent`, each once;
+    /// the hosts and their groups are untouched. The tree is written alone, so a
+    /// refused order leaves both files as they were.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GroupError::Groups`] when the order is not a permutation of the
+    /// children, and the write failure when the tree could not be saved.
+    pub fn reorder_group_children(
+        &self,
+        groups: &GroupBook,
+        parent: Option<&GroupPath>,
+        ordered: &[GroupPath],
+    ) -> Result<GroupBook, GroupError> {
+        let mut next = groups.clone();
+        next.reorder_children(parent, ordered)?;
+        self.groups.save(&next)?;
+        Ok(next)
+    }
+
     /// Updates or clears the inheritable [`GroupDefaults`] for `path` and saves the
     /// tree (R5).
     ///

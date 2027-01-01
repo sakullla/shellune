@@ -310,6 +310,7 @@ impl ShelluneView {
                 Item::TextSize => control(self, "settings.zoom"),
                 Item::Motion => control(self, "settings.motion"),
                 Item::OsIcons => control(self, "settings.os_icons"),
+                Item::HostSearchExact => control(self, "settings.host_search_exact"),
                 Item::Scheme => control(self, "settings.scheme"),
                 Item::TerminalPadding => control(self, "settings.terminal.padding"),
                 Item::FontFamily => self.terminal_font_picker.primary_trigger_focus.clone(),

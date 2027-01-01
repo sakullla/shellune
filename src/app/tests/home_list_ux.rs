@@ -1127,3 +1127,241 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
         assert!(warned.iter().all(|row| *row >= 8), "{window:?}: {warned:?}");
     }
 }
+
+#[gpui::test]
+async fn chinese_pinyin_multi_keyword_exact_search_and_clear_work(cx: &mut TestAppContext) {
+    let dir = TempDir::new("home-search-pinyin");
+    let mut chinese = stored_host("北京测试服务器", "203.0.113.10", 22, "ops", Some("生产"));
+    chinese
+        .set_notes(Some("核心库".to_owned()))
+        .expect("notes fit");
+    let billing = stored_host("billing-web", "192.0.2.20", 22, "deploy", Some("Prod"));
+    let staging = stored_host("staging-db", "192.0.2.30", 22, "postgres", Some("Staging"));
+    seed(&dir.store(), vec![chinese, billing, staging]);
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    cx.update(|_, app| {
+        app.bind_keys(key_bindings(Platform::current()));
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&shellune_storage::Preferences::default(), cx);
+        });
+    });
+    redraw(cx);
+
+    let count = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).connectable_host_rows().len())
+    };
+    assert_eq!(count(cx), 3);
+
+    // Typing pinyin initials in the search field narrows the list as the user types.
+    click(cx, "hosts.search");
+    type_here(cx, "bjcsfwq");
+    assert_eq!(count(cx), 1, "pinyin initials find the Chinese host");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("field.clear").is_some(),
+        "a non-empty search offers its clear button"
+    );
+    click(cx, "field.clear");
+    assert_eq!(count(cx), 3, "clearing the search restores every host");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).hosts_state().search().to_owned()),
+        ""
+    );
+
+    // Full pinyin and whitespace-separated AND keywords.
+    for (phrase, expected) in [
+        ("beijing", 1usize),
+        ("billing 192.0.2.20", 1),
+        ("billing staging", 0),
+        ("生产", 1),
+        ("web prod", 1),
+    ] {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| view.search_hosts(phrase, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(count(cx), expected, "{phrase}");
+    }
+
+    // The exact literal mode is switched in Settings, saved locally and applied.
+    click(cx, "nav.settings");
+    click(cx, "settings.search.open");
+    cx.simulate_input("exact host search");
+    cx.run_until_parked();
+    click(cx, "settings.search.result.host-search-exact");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).settings_page_id()),
+        ("appearance", "host-search-exact")
+    );
+    click(cx, "settings.host_search_exact");
+    redraw(cx);
+    assert!(cx.update(|_, app| view.read(app).hosts_state().search_exact()));
+    assert!(
+        shellune_storage::PreferencesStore::at(dir.path())
+            .load()
+            .host_search_exact(),
+        "the exact-search choice is saved on this computer"
+    );
+    click(cx, "nav.hosts");
+    for (phrase, expected) in [
+        ("北京", 0usize),
+        ("北京测试服务器", 1),
+        ("beijing", 0),
+        ("web", 1),
+        ("eb", 0),
+        ("billing 192.0.2.20", 1),
+    ] {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| view.search_hosts(phrase, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(count(cx), expected, "{phrase}");
+    }
+
+    cx.update(|_, app| {
+        view.update(app, |view, cx| view.search_hosts("billing", cx));
+    });
+    redraw(cx);
+    click(cx, "field.clear");
+    assert_eq!(count(cx), 3);
+}
+
+#[gpui::test]
+async fn selection_bulk_edit_connect_selected_group_actions_and_drag_order_persist(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("home-bulk-order");
+    let prod = GroupPath::parse("Prod").expect("path");
+    let staging = GroupPath::parse("Staging").expect("path");
+    let archive = GroupPath::parse("Archive").expect("path");
+    let a = stored_host("web-a", "192.0.2.1", 22, "deploy", Some("Prod"));
+    let b = stored_host("web-b", "192.0.2.2", 22, "deploy", Some("Prod"));
+    let c = stored_host("db-c", "192.0.2.3", 22, "postgres", Some("Staging"));
+    let d = stored_host("old-d", "192.0.2.4", 22, "ops", Some("Archive"));
+    seed(
+        &dir.store(),
+        vec![a.clone(), b.clone(), c.clone(), d.clone()],
+    );
+    shellune_storage::GroupStore::at(dir.path())
+        .save(
+            &shellune_core::GroupBook::from_paths([prod.clone(), staging.clone(), archive.clone()])
+                .expect("groups"),
+        )
+        .expect("save groups");
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    redraw(cx);
+
+    // Dragging host row 0 onto row 2 reorders the saved host list and persists.
+    let from = bounds_of(cx, "hosts.row.0").center();
+    let to = bounds_of(cx, "hosts.row.2").center();
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let names: Vec<String> = cx.update(|_, app| {
+        view.read(app)
+            .book()
+            .hosts()
+            .iter()
+            .map(|host| host.name().to_owned())
+            .collect()
+    });
+    assert_eq!(names, ["web-b", "db-c", "web-a", "old-d"]);
+    let reloaded_names: Vec<String> = dir
+        .store()
+        .load()
+        .expect("reload hosts")
+        .hosts()
+        .iter()
+        .map(|host| host.name().to_owned())
+        .collect();
+    assert_eq!(
+        reloaded_names, names,
+        "the dragged order survives a restart"
+    );
+    redraw(cx);
+
+    // Dragging a sidebar group onto another reorders siblings and persists the tree.
+    let group_from = bounds_of(cx, "hosts.tree.0").center();
+    let group_to = bounds_of(cx, "hosts.tree.2").center();
+    cx.simulate_mouse_down(group_from, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(group_to, Some(MouseButton::Left), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(group_to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let group_order: Vec<String> = shellune_storage::GroupStore::at(dir.path())
+        .load()
+        .expect("reload groups")
+        .children(None)
+        .into_iter()
+        .map(GroupPath::to_canonical)
+        .collect();
+    assert_eq!(group_order, ["Staging", "Archive", "Prod"]);
+    redraw(cx);
+
+    // The group menu collapses/expands the branch and opens every host in its own tab.
+    right_click(cx, "hosts.tree.2");
+    click(cx, "hosts.group.collapse.open");
+    assert!(!cx.update(|_, app| view.read(app).hosts_state().is_expanded(&prod)));
+    right_click(cx, "hosts.tree.2");
+    click(cx, "hosts.group.expand.open");
+    assert!(cx.update(|_, app| view.read(app).hosts_state().is_expanded(&prod)));
+    right_click(cx, "hosts.tree.2");
+    click(cx, "hosts.group.open_all.open");
+    let opened = cx.update(|_, app| view.read(app).open_tabs().len());
+    assert_eq!(opened, 2, "the two Prod hosts open one tab each");
+    click(cx, "nav.hosts");
+
+    // Connect selected opens the selected SSH hosts as separate tabs and clears the pick.
+    click(cx, "hosts.select.0");
+    click(cx, "hosts.select.1");
+    assert_eq!(picked(&view, cx), 2);
+    click(cx, "hosts.select.connect");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).open_tabs().len()),
+        4,
+        "connecting the selection opens one more tab per host"
+    );
+    assert_eq!(picked(&view, cx), 0);
+    click(cx, "nav.hosts");
+    redraw(cx);
+
+    // Bulk edit changes every picked host at once through one validated dialog.
+    click(cx, "hosts.select.0");
+    click(cx, "hosts.select.1");
+    click(cx, "hosts.select.bulk");
+    assert!(cx.debug_bounds("hosts.bulk.dialog").is_some());
+    type_into(cx, "hosts.bulk.user", "ops");
+    click(cx, "hosts.bulk.auth.key");
+    type_into(cx, "hosts.bulk.identity", "/keys/ops");
+    type_into(cx, "hosts.bulk.tags", "prod, db");
+    click(cx, "hosts.bulk.x11.restricted");
+    click(cx, "hosts.bulk.apply");
+    assert!(cx.debug_bounds("hosts.bulk.dialog").is_none());
+    let updated = dir.store().load().expect("reload edited hosts");
+    let edited: Vec<_> = updated
+        .hosts()
+        .iter()
+        .filter(|host| ["web-b", "db-c"].contains(&host.name()))
+        .collect();
+    assert_eq!(edited.len(), 2);
+    for host in edited {
+        assert_eq!(host.user(), "ops");
+        assert_eq!(host.auth(), Some(shellune_core::AuthMethodKind::KeyFile));
+        assert_eq!(host.identity_file(), Some("/keys/ops"));
+        assert_eq!(host.tags(), ["prod", "db"]);
+        assert_eq!(host.x11(), X11Forwarding::Restricted);
+    }
+    let untouched = updated.host(d.id()).expect("old-d stays");
+    assert_eq!(
+        untouched.user(),
+        "ops",
+        "a host not picked keeps its own user"
+    );
+    assert!(untouched.tags().is_empty());
+}

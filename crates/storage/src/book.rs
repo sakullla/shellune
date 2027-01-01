@@ -624,6 +624,42 @@ impl HostBook {
         Ok(())
     }
 
+    /// Reorders the SSH hosts to the order `ids` names (R1).
+    ///
+    /// `ids` must list every saved SSH host exactly once. Non-SSH connections keep
+    /// their own order and are untouched; recents and favourites are positions in
+    /// time, not in this list, and are not reordered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BookError::Inconsistent`] when `ids` is not a permutation of the
+    /// saved SSH host identifiers; the book is left unchanged.
+    pub fn reorder_hosts(&mut self, ids: &[HostId]) -> Result<(), BookError> {
+        if ids.len() != self.hosts.len() {
+            return Err(BookError::Inconsistent {
+                reason: "the reordered host list does not name every saved host once".to_owned(),
+            });
+        }
+        let mut by_id: std::collections::HashMap<HostId, HostConfig> = self
+            .hosts
+            .iter()
+            .cloned()
+            .map(|host| (host.id(), host))
+            .collect();
+        let mut reordered = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(host) = by_id.remove(id) else {
+                return Err(BookError::Inconsistent {
+                    reason: "the reordered host list names a host twice or an unknown host"
+                        .to_owned(),
+                });
+            };
+            reordered.push(host);
+        }
+        self.hosts = reordered;
+        Ok(())
+    }
+
     /// Removes a host and the recency record that belongs to it.
     ///
     /// # Errors
@@ -974,7 +1010,7 @@ impl HostBook {
         let phrase = phrase.trim().to_lowercase();
         self.hosts
             .iter()
-            .filter(|host| phrase.is_empty() || matches(host, &phrase))
+            .filter(|host| phrase.is_empty() || host_matches(host, &phrase))
             .collect()
     }
 
@@ -1425,27 +1461,550 @@ impl LegacyGroupLabel {
     }
 }
 
-/// Whether one host answers a search phrase.
+/// Whether one host answers a search phrase (R1).
 ///
 /// Public because the recent view filters the same records: one matcher means a
-/// phrase that finds a host in the list finds it in the recent view too.
+/// phrase that finds a host in the list finds it in the recent view too. Every
+/// whitespace-separated keyword must match (AND), and a keyword made only of ASCII
+/// letters also matches the pinyin full spelling or initials of the Chinese name.
 #[must_use]
 pub fn host_matches(host: &HostConfig, phrase: &str) -> bool {
-    let phrase = phrase.trim().to_lowercase();
-    phrase.is_empty() || matches(host, &phrase)
+    host_matches_with(host, phrase, false)
 }
 
-/// Whether one host answers a lower-cased search phrase.
-fn matches(host: &HostConfig, phrase: &str) -> bool {
-    let haystacks = [
+/// Whether one host answers a search phrase in exact literal mode.
+///
+/// In exact mode every keyword must equal a whole field or a whole word token in a
+/// searchable field; partial substrings and pinyin initials do not match.
+#[must_use]
+pub fn host_matches_exact(host: &HostConfig, phrase: &str) -> bool {
+    host_matches_with(host, phrase, true)
+}
+
+/// Whether one host answers a search phrase, choosing literal word matching or the
+/// default fuzzy/pinyin matching (R1).
+#[must_use]
+pub fn host_matches_with(host: &HostConfig, phrase: &str, exact: bool) -> bool {
+    let phrase = phrase.trim();
+    if phrase.is_empty() {
+        return true;
+    }
+    let haystacks = host_search_haystacks(host);
+    phrase
+        .split_whitespace()
+        .all(|word| host_matches_word(host, &haystacks, &word.to_lowercase(), exact))
+}
+
+/// The lower-cased searchable fields of one host, in a stable order.
+fn host_search_haystacks(host: &HostConfig) -> Vec<String> {
+    let mut haystacks = vec![
         host.name().to_lowercase(),
         host.address().to_lowercase(),
         host.user().to_lowercase(),
         host.group_text().unwrap_or_default().to_lowercase(),
     ];
-    haystacks.iter().any(|value| value.contains(phrase))
+    haystacks.extend(host.tags().iter().map(|tag| tag.to_lowercase()));
+    if let Some(notes) = host.notes() {
+        haystacks.push(notes.to_lowercase());
+    }
+    haystacks
+}
+
+/// Whether one keyword matches the host under the chosen mode.
+fn host_matches_word(host: &HostConfig, haystacks: &[String], word: &str, exact: bool) -> bool {
+    if exact {
+        return haystacks.iter().any(|value| {
+            value == word
+                || value
+                    .split(|ch: char| !ch.is_alphanumeric())
+                    .any(|token| !token.is_empty() && token == word)
+        });
+    }
+    if haystacks.iter().any(|value| value.contains(word)) {
+        return true;
+    }
+    // Pinyin matching applies to the name and the group path, where Chinese
+    // host names and place names live.
+    pinyin_matches(host.name(), word)
         || host
-            .tags()
-            .iter()
-            .any(|tag| tag.to_lowercase().contains(phrase))
+            .group_text()
+            .is_some_and(|group| pinyin_matches(&group, word))
+}
+
+/// The built-in offline pinyin table: `"<pinyin> <characters>"` per line (R1).
+///
+/// Covering common host-name, operations and place characters keeps search offline
+/// and dependency-free; a character outside the table simply gets no pinyin match
+/// while its literal name, address, user, group and tags still match.
+const PINYIN_TABLE: &str = "\
+a 阿啊腌锕
+ai 哀唉埃挨矮艾爱碍
+an 安按案岸暗氨胺鞍俺
+ang 昂盎肮
+ao 凹奥傲澳熬螯
+ba 八巴吧拔把爸罢霸芭疤坝
+bai 白百摆败拜柏
+ban 班般搬板版半办伴扮瓣拌
+bang 帮邦榜绑棒傍磅
+bao 包宝保报抱暴爆堡饱鲍
+bei 北备背倍被贝杯悲碑辈
+ben 本奔笨
+beng 崩绷泵蹦
+bi 比必笔闭避币毕壁臂弊彼鼻逼碧
+bian 边变便编辩遍鞭贬
+biao 表标彪
+bie 别憋
+bin 宾滨彬斌
+bing 并病兵冰饼柄丙
+bo 波播博伯薄泊拨剥玻驳勃
+bu 不部步布补捕卜簿
+ca 擦
+cai 才财采菜彩猜裁材踩
+can 参残餐惨灿惭
+cang 仓藏沧舱苍
+cao 草操槽曹
+ce 策测侧册厕试
+ceng 层曾蹭
+cha 查茶差插叉察刹
+chai 拆柴
+chan 产缠禅颤铲
+chang 长常场厂唱昌畅肠偿尝
+chao 超朝抄潮吵炒巢
+che 车彻撤扯
+chen 陈晨沉尘趁衬称
+cheng 成城程承诚乘撑橙
+chi 吃持池迟尺赤翅齿斥
+chong 冲重充虫崇
+chou 抽愁丑臭筹酬
+chu 出处初除楚触储础橱
+chuan 传川船穿串
+chuang 窗床创闯
+chui 吹垂锤
+chun 春纯唇醇
+chuo 戳
+ci 次此词辞慈磁刺
+cong 从丛聪葱
+cu 粗促醋簇
+cuan 窜攒
+cui 催脆翠崔
+cun 存村寸
+cuo 错措挫
+da 大打达答搭
+dai 带代待袋贷戴呆
+dan 但单弹蛋淡担胆丹诞
+dang 当挡党档荡
+dao 到道导岛刀倒盗稻
+de 的得德
+deng 等灯登邓凳
+di 地第低底敌弟递帝滴笛迪抵堤
+dian 点电店典垫殿碘
+diao 掉调吊钓雕
+die 跌爹叠碟蝶
+ding 定订顶丁钉盯
+diu 丢
+dong 动东冬懂洞冻董栋
+dou 都斗豆抖逗
+du 度独读毒渡堵赌杜肚督
+duan 端短断段锻
+dui 对队堆兑换
+dun 顿盾蹲吨敦钝
+duo 夺朵躲舵惰
+e 额饿恶俄鹅
+er 二而儿耳尔饵
+fa 发法罚伐乏阀
+fan 反饭范犯繁翻烦返凡帆泛
+fang 方放防房访仿纺芳妨
+fei 非飞费肥废肺菲匪沸
+fen 分份粉奋愤芬坟粪
+feng 风封峰丰锋疯凤奉缝
+fo 佛
+fou 否
+fu 付服副府复负富父福附妇扶幅符腐肤赴浮抚辅斧敷负
+ga 嘎
+gai 改该盖概钙
+gan 干感敢赶甘杆肝
+gang 刚钢港岗纲杠缸
+gao 高告搞稿糕膏
+ge 各格个歌哥割隔革阁葛搁
+gei 给
+gen 根跟
+geng 更耕梗
+gong 工公共供功攻宫弓贡巩
+gou 够购构沟狗钩勾垢
+gu 古故顾固谷股鼓骨姑孤估雇
+gua 挂瓜刮寡
+guai 怪乖拐
+guan 关管观官馆惯灌罐冠
+guang 光广逛
+gui 归贵规鬼柜桂轨跪
+gun 滚棍
+guo 国过果锅郭裹
+ha 哈
+hai 还海害孩骇
+han 汉含寒喊汗旱憾韩函焊
+hang 行航杭
+hao 好号毫豪耗浩
+he 和何合河核喝盒荷贺赫鹤
+hei 黑嘿
+hen 很恨痕狠
+heng 横恒衡哼
+hong 红洪宏虹轰哄鸿
+hou 后候厚侯猴喉
+hu 护户互呼胡湖虎壶忽糊弧
+hua 话化花画华划滑哗
+huai 坏怀淮槐
+huan 换环欢缓患唤焕幻还
+huang 黄皇荒慌晃煌
+hui 会回灰挥辉汇惠毁悔绘贿
+hun 混婚魂昏浑
+huo 火或活货获伙霍祸惑
+ji 机及级极集几记计际基技既济急激积鸡季继纪寄挤籍辑疾肌姬
+jia 家加价假架甲佳嘉夹嫁驾
+jian 见间建件简健检减剑渐坚监兼肩尖剪荐鉴键舰
+jiang 将讲江降奖酱疆浆
+jiao 教交叫角较脚焦胶郊浇骄娇嚼搅绞矫
+jie 解结接节界介借姐街阶截洁捷届戒竭杰
+jin 进近金今紧仅尽禁津锦筋斤谨晋浸
+jing 经精京境静景警井净镜竟竞径晶颈
+jiong 窘
+jiu 九就久旧酒救究纠揪舅
+ju 局据居举具句巨剧拒聚矩菊橘俱惧锯
+juan 卷捐倦娟
+jue 决绝觉掘爵
+jun 军均君菌俊峻
+ka 卡咖
+kai 开凯慨
+kan 看刊砍堪
+kang 康抗慷
+kao 考靠烤拷
+ke 可克科客课刻颗壳渴咳
+ken 肯恳啃
+keng 坑
+kong 空控孔恐
+kou 口扣寇
+ku 苦库哭酷裤枯
+kua 跨夸垮
+kuai 快块筷
+kuan 宽款
+kuang 况狂矿框筐
+kui 亏愧溃馈
+kun 困昆捆
+kuo 扩阔括
+la 拉啦辣腊蜡垃
+lai 来赖莱
+lan 蓝兰栏拦篮览懒烂滥
+lang 浪朗狼廊郎
+lao 老劳牢捞
+le 了乐勒
+lei 类累泪雷垒
+leng 冷愣
+li 里理力利立离历例礼丽励粒李梨厉隶璃
+lia 俩
+lian 连联练脸链恋炼廉帘
+liang 两量亮良凉粮梁辆谅
+liao 料疗聊辽廖
+lie 列烈裂猎劣
+lin 林临邻淋琳磷
+ling 另令零领灵岭铃龄
+liu 六流留刘柳硫
+long 龙隆笼拢聋
+lou 楼漏陋
+lu 路陆录露炉鲁鹿禄卢
+lv 绿率律旅虑滤铝屡履
+luan 乱卵
+lue 略掠
+lun 论轮伦
+luo 落罗络洛逻锣骡
+ma 吗妈马码麻玛骂嘛
+mai 买卖麦脉迈埋
+man 满慢曼漫蛮瞒
+mang 忙盲芒茫莽
+mao 毛冒帽猫贸茂矛
+me 么
+mei 没美每妹媒煤梅眉霉枚
+men 门们闷
+meng 梦蒙猛盟萌锰
+mi 米密秘迷蜜弥谜觅
+mian 面免棉眠绵勉
+miao 秒苗描妙庙
+mie 灭蔑
+min 民敏闽皿
+ming 名明命鸣铭
+miu 谬
+mo 模磨末莫默墨魔膜摸抹陌
+mou 某谋
+mu 目母木幕牧募墓慕姆穆
+na 那拿哪纳娜钠
+nai 乃奶耐奈
+nan 男南难楠
+nang 囊
+nao 脑闹恼
+ne 呢
+nei 内
+nen 嫩
+neng 能
+ni 你尼泥逆拟匿倪
+nian 年念粘
+niang 娘酿
+niao 鸟尿
+nie 捏镍
+nin 您
+ning 宁凝
+niu 牛扭纽
+nong 农浓弄
+nu 努怒奴
+nv 女
+nuan 暖
+nue 虐
+nuo 诺挪懦糯
+o 哦
+ou 欧偶呕
+pa 怕爬帕趴
+pai 排派牌拍徘
+pan 盘判盼攀叛
+pang 旁胖庞
+pao 跑炮抛泡
+pei 配陪赔培佩
+pen 喷盆
+peng 朋碰鹏棚膨
+pi 批皮匹疲脾屁辟僻披
+pian 片偏篇骗
+piao 票漂飘
+pin 品频拼贫聘
+ping 平评凭瓶屏苹
+po 破迫坡泼婆
+pu 普扑铺浦朴曝谱
+qi 起其期气器七齐奇企启汽弃骑棋旗岂乞漆妻
+qia 恰掐
+qian 前千钱签浅潜牵迁谦歉欠嵌铅
+qiang 强墙抢腔枪呛
+qiao 桥巧敲瞧乔侨悄锹
+qie 切且窃怯
+qin 亲侵勤琴秦寝禽芹
+qing 情请清青轻庆晴氢顷
+qiong 穷琼
+qiu 求球秋丘邱
+qu 去取区曲趋驱渠屈娶趣
+quan 全权圈劝券泉拳犬
+que 确却缺雀
+qun 群裙
+ran 然燃染
+rang 让嚷壤
+rao 绕扰
+re 热惹
+ren 人认任仁忍刃韧
+reng 仍扔
+ri 日
+rong 容荣融溶绒
+rou 肉柔揉
+ru 如入乳儒辱
+ruan 软
+rui 锐瑞
+run 润闰
+ruo 若弱
+sa 撒洒萨
+sai 赛塞腮
+san 三散伞
+sang 桑丧嗓
+sao 扫嫂骚
+se 色涩
+sen 森
+seng 僧
+sha 沙杀啥厦
+shai 晒筛
+shan 山善闪删扇衫陕擅
+shang 上商伤尚赏裳
+shao 少烧稍绍哨勺
+she 设社射舍蛇舌涉摄
+shei 谁
+shen 深身神什审甚伸申沈渗肾
+sheng 生声省胜升盛圣剩绳
+shi 是时事实市师试始使世十视识室石史示士失施势适释氏
+shou 手收受首售守授瘦兽
+shu 书数属术树输熟束述舒署鼠蔬殊疏
+shua 刷耍
+shuai 帅甩衰
+shuan 拴栓
+shuang 双爽霜
+shui 水睡税
+shun 顺瞬
+shuo 说硕
+si 四思司死私丝似寺撕
+song 送松宋颂
+sou 搜艘
+su 素苏诉宿塑俗肃速
+suan 算酸蒜
+sui 虽岁随碎穗遂
+sun 损孙笋
+suo 所缩锁索
+ta 他她它塔踏塌
+tai 太台态抬泰胎
+tan 谈探坦贪摊滩炭弹
+tang 堂唐糖躺趟汤
+tao 套讨逃桃陶涛淘
+te 特
+teng 疼腾藤
+ti 体提题替踢梯剔
+tian 天田填甜添舔
+tiao 条跳挑
+tie 铁贴帖
+ting 听停厅挺庭亭
+tong 同通统痛铜童桶筒
+tou 头投透偷
+tu 图土突途吐兔涂徒
+tuan 团
+tui 推退腿
+tun 吞屯
+tuo 拖脱托妥
+wa 挖哇瓦袜娃
+wai 外歪
+wan 万完晚玩湾碗弯腕婉
+wang 王网往望忘旺亡
+wei 为位未委围卫尾维伟味危微喂魏慰
+wen 问文闻稳温吻纹
+weng 翁瓮
+wo 我握卧窝沃
+wu 无五务物武午舞误屋乌污吴悟雾勿
+xi 西系息细习喜洗希析吸席戏溪熄稀袭惜
+xia 下夏峡侠霞瞎虾辖
+xian 现先线显现限县险鲜献闲贤陷纤
+xiang 想向相象项香乡箱详响巷像
+xiao 小笑校效消销晓肖孝啸
+xie 写些协谢鞋斜携械泄蟹
+xin 心新信欣薪辛锌芯
+xing 行性形星兴幸姓型醒刑杏
+xiong 胸兄雄凶熊
+xiu 修秀休绣袖嗅
+xu 需许续序须虚徐蓄叙绪
+xuan 选宣悬旋玄
+xue 学雪血穴
+xun 训讯寻巡迅循旬
+ya 压呀牙亚雅鸦押鸭
+yan 研眼言严烟演验延颜沿盐燕宴艳厌岩
+yang 样阳养央洋扬氧羊仰
+yao 要药摇腰咬遥瑶
+ye 也业夜叶页野液爷冶
+yi 一以已意义议易医衣依移益亿忆艺异宜遗仪乙
+yin 因音引印银饮隐阴姻
+ying 应英影营硬映迎盈樱
+yo 哟
+yong 用永勇拥涌泳庸
+you 有又由油游友右优邮忧尤幼犹
+yu 于与语玉雨预育鱼域余遇御欲羽狱裕愈渔娱
+yuan 员远原院源元愿圆园缘援怨袁
+yue 月越约跃悦阅岳粤
+yun 运云允孕晕匀韵
+za 杂砸咋
+zai 在再载灾宰栽
+zan 咱暂赞攒
+zang 脏葬
+zao 早造遭糟燥噪灶凿
+ze 则责择泽
+zei 贼
+zen 怎
+zeng 增赠
+zha 扎炸闸眨榨渣
+zhai 摘窄债宅寨
+zhan 站战展占盏斩崭绽
+zhang 长张章掌涨账帐障丈
+zhao 找照招召罩赵兆昭
+zhe 这者着折哲浙遮辙
+zhen 真阵镇针震诊珍振枕
+zheng 正政整证争征蒸睁郑症
+zhi 之只知直制指志支治值职质置止纸致智织执植址秩
+zhong 中种重众终忠钟肿仲
+zhou 周州洲舟轴皱骤
+zhu 主住注助竹株朱筑逐祝煮猪诸铸柱嘱
+zhua 抓
+zhuan 专转砖撰
+zhuang 装状庄撞壮桩
+zhui 追坠缀
+zhun 准
+zhuo 捉桌卓琢酌
+zi 子字自资紫姿滋仔咨
+zong 总宗纵综棕踪
+zou 走奏揍邹
+zu 组族足阻租祖卒
+zuan 钻
+zui 最罪醉嘴
+zun 尊遵
+zuo 作做坐左座昨佐
+";
+
+/// The offline pinyin lookup built once from [`PINYIN_TABLE`].
+fn pinyin_lookup() -> &'static BTreeMap<char, Vec<&'static str>> {
+    static LOOKUP: std::sync::OnceLock<BTreeMap<char, Vec<&'static str>>> =
+        std::sync::OnceLock::new();
+    LOOKUP.get_or_init(|| {
+        let mut map: BTreeMap<char, Vec<&'static str>> = BTreeMap::new();
+        for line in PINYIN_TABLE.lines() {
+            let Some((reading, characters)) = line.split_once(' ') else {
+                continue;
+            };
+            let reading: &'static str = Box::leak(reading.to_owned().into_boxed_str());
+            for ch in characters.chars() {
+                map.entry(ch).or_default().push(reading);
+            }
+        }
+        map
+    })
+}
+
+/// Whether `ch` is a CJK Unified Ideograph that the pinyin path should read.
+fn is_cjk(ch: char) -> bool {
+    matches!(ch, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}')
+}
+
+/// Whether `query` (ASCII letters) matches `text` by full pinyin or initials (R1).
+fn pinyin_matches(text: &str, query: &str) -> bool {
+    if query.is_empty() || !query.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return false;
+    }
+    let lookup = pinyin_lookup();
+    let mut units: Vec<Vec<String>> = Vec::new();
+    let mut has_cjk = false;
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            let Some(readings) = lookup.get(&ch) else {
+                return false;
+            };
+            has_cjk = true;
+            let mut options = Vec::with_capacity(readings.len() * 2);
+            for reading in readings {
+                options.push((*reading).to_owned());
+                if let Some(first) = reading.chars().next() {
+                    options.push(first.to_string());
+                }
+            }
+            units.push(options);
+        } else if ch.is_ascii_alphanumeric() {
+            units.push(vec![ch.to_ascii_lowercase().to_string()]);
+        }
+    }
+    if !has_cjk {
+        return false;
+    }
+    (0..units.len()).any(|start| pinyin_from(&units, start, query))
+}
+
+/// Consumes `query` from unit `index`, letting each CJK character contribute either
+/// its full reading or its initial, with a prefix of the last syllable allowed while
+/// the user is still typing.
+fn pinyin_from(units: &[Vec<String>], index: usize, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let Some(options) = units.get(index) else {
+        return false;
+    };
+    for option in options {
+        if let Some(rest) = query.strip_prefix(option.as_str()) {
+            if pinyin_from(units, index + 1, rest) {
+                return true;
+            }
+        } else if option.starts_with(query) {
+            return true;
+        }
+    }
+    false
 }

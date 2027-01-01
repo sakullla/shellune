@@ -367,7 +367,8 @@ fn quick_host_reason(error: &HostValidationError, strings: &Strings) -> String {
         | HostValidationError::Automation(_)
         | HostValidationError::TagTooLong { .. }
         | HostValidationError::InvalidTag
-        | HostValidationError::TooManyTags { .. } => error.to_string(),
+        | HostValidationError::TooManyTags { .. }
+        | HostValidationError::NotesTooLong { .. } => error.to_string(),
     }
 }
 

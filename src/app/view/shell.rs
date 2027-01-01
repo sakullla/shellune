@@ -2586,6 +2586,7 @@ impl ShelluneView {
                     .remove(&host.id())
                     .unwrap_or_else(|| crate::app::monogram::initials(host.name())),
                 self.host_platform(host.id()),
+                host.color(),
                 false,
                 metrics,
             ))

@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use shellune_core::{
-    ConnectionRecord, HostConfig, HostId, RdpCertificatePolicy, RdpConfig, SerialConfig,
-    SerialFlow, SerialParity, VncConfig, VncSecurity,
+    ConnectionRecord, GroupBook, HostConfig, HostId, RdpCertificatePolicy, RdpConfig, SerialConfig,
+    SerialFlow, SerialParity, TabAccent, VncConfig, VncSecurity,
 };
 use shellune_storage::{
-    BookError, CONFIG_KEYS, FORMAT_VERSION, HostBook, HostEdit, HostStore, StorageError,
+    BookError, CONFIG_KEYS, FORMAT_VERSION, GroupStore, HostBook, HostEdit, HostStore,
+    StorageError, host_matches, host_matches_exact,
 };
 
 // ---------------------------------------------------------------------------
@@ -873,4 +874,110 @@ fn a_host_file_that_cannot_be_trusted_is_refused_and_left_untouched() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn host_notes_colour_search_and_explicit_order_survive_a_restart() {
+    let dir = TempDir::new("notes-colour-order");
+    let store = dir.store();
+    let mut chinese = host("北京测试服务器", "203.0.113.10", 22, "ops", Some("生产"));
+    chinese
+        .set_notes(Some("第一行\n第二行：核心库".to_owned()))
+        .expect("notes");
+    chinese.set_color(Some(TabAccent::Teal));
+    let plain = host("web-01", "192.0.2.1", 22, "deploy", Some("Prod/Web"));
+    let other = host("staging-box", "192.0.2.2", 22, "deploy", Some("Staging"));
+    let mut book = HostBook::new();
+    book.apply(&HostEdit::create(chinese.clone()))
+        .expect("create");
+    book.apply(&HostEdit::create(plain.clone()))
+        .expect("create");
+    book.apply(&HostEdit::create(other.clone()))
+        .expect("create");
+    store.save(&book).expect("save hosts");
+
+    // Persisted fields, legacy version and explicit reorder survive a reload.
+    let reloaded = store.load().expect("reload hosts");
+    assert_eq!(reloaded.effective_version(), 3);
+    let saved = reloaded.host(chinese.id()).expect("saved Chinese host");
+    assert_eq!(saved.notes(), Some("第一行\n第二行：核心库"));
+    assert_eq!(saved.color(), Some(TabAccent::Teal));
+    let mut reordered = reloaded.clone();
+    reordered
+        .reorder_hosts(&[other.id(), chinese.id(), plain.id()])
+        .expect("reorder hosts");
+    store.save(&reordered).expect("save reordered hosts");
+    let mut restart = store.load().expect("reload reordered hosts");
+    let names: Vec<&str> = restart.hosts().iter().map(HostConfig::name).collect();
+    assert_eq!(names, ["staging-box", "北京测试服务器", "web-01"]);
+    let before = restart.clone();
+    assert!(matches!(
+        restart.reorder_hosts(&[other.id(), other.id(), plain.id()]),
+        Err(BookError::Inconsistent { .. })
+    ));
+    assert_eq!(restart, before, "a refused reorder changes nothing");
+
+    // Old host files without notes or colour read with the defaults.
+    let old: serde_json::Value = serde_json::to_value(saved).expect("encode");
+    let mut legacy = old.clone();
+    let object = legacy.as_object_mut().expect("object");
+    object.remove("notes");
+    object.remove("color");
+    let legacy_host: HostConfig = serde_json::from_value(legacy).expect("legacy reads");
+    assert_eq!(legacy_host.notes(), None);
+    assert_eq!(legacy_host.color(), None);
+
+    // Multi-keyword AND search, offline pinyin (full and initials) and exact mode.
+    assert!(host_matches(&chinese, "bei"));
+    assert!(host_matches(&chinese, "beijing"));
+    assert!(host_matches(&chinese, "bjcsfwq"));
+    assert!(host_matches(&chinese, "bjcsfuwuqi"));
+    assert!(host_matches(&chinese, "bei 生产"));
+    assert!(!host_matches(&chinese, "bei staging"));
+    assert!(host_matches(&plain, "web prod"));
+    assert!(!host_matches(&plain, "web staging"));
+    assert!(host_matches_exact(&chinese, "北京测试服务器"));
+    assert!(!host_matches_exact(&chinese, "北京"));
+    assert!(!host_matches_exact(&chinese, "beijing"));
+    assert!(host_matches_exact(&plain, "web"));
+    assert!(host_matches_exact(&plain, "web-01"));
+    assert!(!host_matches_exact(&plain, "eb"));
+    assert!(host_matches(&plain, "eb"), "fuzzy still matches substrings");
+    assert!(host_matches_exact(&plain, "192.0.2.1"));
+    assert!(!host_matches_exact(&plain, "192.0"));
+
+    // Group sibling order persists through the service and the group store.
+    let service = GroupService::at(dir.path());
+    let prod = GroupPath::parse("Prod").expect("path");
+    let staging = GroupPath::parse("Staging").expect("path");
+    let archive = GroupPath::parse("Archive").expect("path");
+    let mut groups =
+        GroupBook::from_paths([prod.clone(), staging.clone(), archive.clone()]).expect("groups");
+    GroupStore::at(dir.path())
+        .save(&groups)
+        .expect("save groups");
+    groups = service
+        .reorder_group_children(
+            &groups,
+            None,
+            &[archive.clone(), prod.clone(), staging.clone()],
+        )
+        .expect("reorder groups");
+    let stored_groups = GroupStore::at(dir.path()).load().expect("reload groups");
+    let order: Vec<String> = stored_groups
+        .children(None)
+        .into_iter()
+        .map(GroupPath::to_canonical)
+        .collect();
+    assert_eq!(order, ["Archive", "Prod", "Staging"]);
+    assert!(matches!(
+        service.reorder_group_children(&groups, None, &[archive.clone(), prod.clone()]),
+        Err(GroupError::Groups(_))
+    ));
+    assert_eq!(
+        GroupStore::at(dir.path())
+            .load()
+            .expect("refused reorder keeps stored order"),
+        stored_groups
+    );
 }

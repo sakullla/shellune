@@ -264,3 +264,105 @@ fn refused_list_takes_the_keyboard(cx: &mut VisualTestContext, prefix: &str, lis
         "{list:?} starts outside {body:?}"
     );
 }
+
+#[gpui::test]
+async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut TestAppContext) {
+    let dir = TempDir::new("host-notes-colour");
+    let (view, vcx) = editor_window(cx, &dir, Locale::English);
+    let id = vcx.update(|_, app| view.read(app).book().hosts()[0].id());
+
+    click(vcx, "hosts.more.0");
+    click(vcx, "host.menu.edit");
+    click(vcx, "hosts.editor.advanced");
+    assert!(vcx.debug_bounds("hosts.field.notes").is_some());
+    assert!(vcx.debug_bounds("hosts.color").is_some());
+    type_into(vcx, "hosts.field.notes", "Line one");
+    press_key(vcx, "shift-enter");
+    type_here(vcx, "Line two");
+    click(vcx, "hosts.color.random");
+    assert!(
+        vcx.update(|_, app| view
+            .read(app)
+            .hosts_state()
+            .draft()
+            .and_then(|draft| draft.color()))
+            .is_some(),
+        "the random choice picks a colour"
+    );
+    click(vcx, "hosts.color.iris");
+    assert!(vcx.debug_bounds("hosts.color.random").is_some());
+    click(vcx, "hosts.save");
+    vcx.run_until_parked();
+
+    let saved = vcx
+        .update(|_, app| view.read(app).book().host(id).cloned())
+        .expect("the host stays saved");
+    assert_eq!(saved.notes(), Some("Line one\nLine two"));
+    assert_eq!(saved.color(), Some(shellune_core::TabAccent::Iris));
+    let reloaded = HostStore::at(dir.path()).load().expect("reload hosts");
+    assert_eq!(
+        reloaded.host(id).and_then(HostConfig::notes),
+        Some("Line one\nLine two")
+    );
+    assert_eq!(
+        reloaded.host(id).and_then(HostConfig::color),
+        Some(shellune_core::TabAccent::Iris)
+    );
+
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("hosts.color.0").is_some(),
+        "the list row renders the chosen colour"
+    );
+    let tooltip = vcx
+        .update(|_, app| view.read(app).host_row_tooltip_for_test(id))
+        .expect("the row has a tooltip");
+    assert!(
+        tooltip.contains("Line one\nLine two"),
+        "hovering the row shows the full notes: {tooltip:?}"
+    );
+
+    vcx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.open_remote_duplicate(&saved, false, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let session = vcx
+        .update(|_, app| view.read(app).open_tabs().last().copied())
+        .expect("a tab opened");
+    let accent = vcx.update(|_, app| {
+        let view = view.read(app);
+        let tab = view.workspace().tab_of_session(session).expect("tab id");
+        view.workspace().tab_accent(tab)
+    });
+    assert_eq!(
+        accent,
+        Some(shellune_core::TabAccent::Iris),
+        "the host colour tints its tab"
+    );
+    let tab_tip = vcx.update(|_, app| view.read(app).tab_tooltip_for_test(session));
+    assert!(
+        tab_tip.contains("Line one\nLine two"),
+        "the tab tooltip keeps the full notes: {tab_tip:?}"
+    );
+
+    // Changing a saved host colour re-tints its already-open tab (R1).
+    click(vcx, "nav.hosts");
+    click(vcx, "hosts.more.0");
+    click(vcx, "host.menu.edit");
+    click(vcx, "hosts.editor.advanced");
+    click(vcx, "hosts.color.teal");
+    click(vcx, "hosts.save");
+    vcx.run_until_parked();
+    let accent = vcx.update(|_, app| {
+        let view = view.read(app);
+        let tab = view.workspace().tab_of_session(session).expect("tab id");
+        view.workspace().tab_accent(tab)
+    });
+    assert_eq!(
+        accent,
+        Some(shellune_core::TabAccent::Teal),
+        "an open tab follows the host's new colour"
+    );
+}

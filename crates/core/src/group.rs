@@ -1037,6 +1037,46 @@ impl GroupBook {
             .collect()
     }
 
+    /// Replaces the order of the direct children of `parent` (R1).
+    ///
+    /// `ordered` must name exactly the stored direct children of `parent`, each once.
+    /// The stored tree stays intact: only the slots those children already occupy are
+    /// reassigned, so every parent stays before its descendants on disk and the
+    /// persisted order matches what the view draws after a restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GroupBookError::Inconsistent`] when `ordered` does not name exactly
+    /// the direct children of `parent`; the tree is left unchanged.
+    pub fn reorder_children(
+        &mut self,
+        parent: Option<&GroupPath>,
+        ordered: &[GroupPath],
+    ) -> Result<(), GroupBookError> {
+        let depth = parent.map_or(1, |parent| parent.depth() + 1);
+        let slots: Vec<usize> = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| path.depth() == depth)
+            .filter(|(_, path)| parent.is_none_or(|parent| path.starts_with(parent)))
+            .map(|(index, _)| index)
+            .collect();
+        let current: std::collections::BTreeSet<&GroupPath> =
+            slots.iter().map(|index| &self.groups[*index]).collect();
+        let wanted: std::collections::BTreeSet<&GroupPath> = ordered.iter().collect();
+        if slots.len() != ordered.len() || wanted.len() != ordered.len() || current != wanted {
+            return Err(GroupBookError::Inconsistent {
+                reason: "the reordered groups are not exactly the children of their parent"
+                    .to_owned(),
+            });
+        }
+        for (slot, path) in slots.into_iter().zip(ordered.iter()) {
+            self.groups[slot] = path.clone();
+        }
+        Ok(())
+    }
+
     /// Every group inside `path`, not counting `path` itself.
     #[must_use]
     pub fn descendants(&self, path: &GroupPath) -> Vec<&GroupPath> {
@@ -1367,5 +1407,46 @@ mod tests {
             .is_err(),
             "duplicate defaults records for the same group path must be rejected"
         );
+
+        // Explicit sibling order persists across serialization and refuses a partial
+        // or repeated order without changing the tree (R1).
+        let mut ordered = GroupBook::from_paths([path("A"), path("B"), path("A/Child"), path("C")])
+            .expect("tree");
+        let names = |book: &GroupBook| -> Vec<String> {
+            book.children(None)
+                .into_iter()
+                .map(GroupPath::to_canonical)
+                .collect()
+        };
+        assert_eq!(names(&ordered), ["A", "B", "C"]);
+        ordered
+            .reorder_children(None, &[path("C"), path("A"), path("B")])
+            .expect("reorder top-level groups");
+        assert_eq!(names(&ordered), ["C", "A", "B"]);
+        assert_eq!(
+            ordered
+                .children(Some(&path("A")))
+                .into_iter()
+                .map(GroupPath::to_canonical)
+                .collect::<Vec<_>>(),
+            ["A/Child"],
+            "reordering siblings leaves each branch intact"
+        );
+        let round_trip: GroupBook =
+            serde_json::from_value(serde_json::to_value(&ordered).expect("encode"))
+                .expect("decode ordered tree");
+        assert_eq!(round_trip, ordered);
+        assert_eq!(names(&round_trip), ["C", "A", "B"]);
+        let before = ordered.clone();
+        assert!(matches!(
+            ordered.reorder_children(None, &[path("C"), path("A")]),
+            Err(GroupBookError::Inconsistent { .. })
+        ));
+        assert_eq!(ordered, before, "a refused reorder changes nothing");
+        assert!(matches!(
+            ordered.reorder_children(None, &[path("C"), path("C"), path("B")]),
+            Err(GroupBookError::Inconsistent { .. })
+        ));
+        assert_eq!(ordered, before);
     }
 }

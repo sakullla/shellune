@@ -36,27 +36,28 @@ use std::sync::LazyLock;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, IntoElement, Pixels, Point, SharedString, Stateful,
-    WeakEntity, Window, div, px, uniform_list,
+    AnyElement, Context, Div, Entity, FocusHandle, IntoElement, Pixels, Point, Render,
+    SharedString, Stateful, WeakEntity, Window, div, px, uniform_list,
 };
 use shellune_core::{
-    ConnectionRecord, GroupPath, HostConfig, HostId, ProtocolKind, ProxyConfig, Session, SessionId,
-    SessionKind, SessionState, TelnetConfig,
+    AuthMethodKind, ConnectionRecord, GroupPath, HostConfig, HostId, ProtocolKind, ProxyConfig,
+    Session, SessionId, SessionKind, SessionState, TabAccent, TelnetConfig, X11Forwarding,
 };
 
 use super::shell::ModalContent;
 use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy::{self, UxStrings};
 use crate::app::hosts::{
-    GroupAction, HomeSection, HostList, HostListRow, HostProtocolFilter, HostSessionChoice,
-    HostSort, HostStatusFilter, HostView, QuickTarget, QuickTargetParse, QuickTargetRejectReason,
-    SidebarGroupRow, all_host_tags, format_unix, parse_quick_target, parse_quick_target_detailed,
-    ssh_address,
+    GroupAction, HomeSection, HostBulkEditDraft, HostList, HostListRow, HostProtocolFilter,
+    HostSessionChoice, HostSort, HostStatusFilter, HostView, QuickTarget, QuickTargetParse,
+    QuickTargetRejectReason, SidebarGroupRow, all_host_tags, format_unix, parse_quick_target,
+    parse_quick_target_detailed, ssh_address,
 };
 use crate::app::icons::{self, Icon};
 use crate::app::nav::Destination;
-use crate::app::remote::ChainDraft;
-use crate::app::theme::{self, Metrics, Tone, palette, spacing};
+use crate::app::remote::{ChainDraft, MethodChoice};
+use crate::app::text_field::TextField;
+use crate::app::theme::{self, Elevated as _, Metrics, Tone, palette, spacing};
 use crate::app::view::ShelluneView;
 use crate::app::workspace::SectionState;
 use shellune_storage::HostBook;
@@ -154,6 +155,10 @@ struct SnapshotRow {
     name: SharedString,
     /// The letters its tile is drawn with (see [`crate::app::monogram`]).
     monogram: SharedString,
+    /// The accent colour the host was given (R1), when any.
+    color: Option<TabAccent>,
+    /// The full notes of the host, shown on hover (R1), when any.
+    notes: Option<SharedString>,
     /// The operating system its tile shows instead, when it is known and shown.
     platform: Option<SharedString>,
     /// What a connection would dial.
@@ -191,6 +196,74 @@ struct SnapshotRow {
     vault_missing: Option<(SharedString, SharedString)>,
     /// A prompt at connection time is normal and distinct from a broken reference.
     ask_on_connect: bool,
+}
+
+/// The open bulk-edit dialog for selected SSH hosts (R1).
+pub(super) struct HostBulkEditUi {
+    user: Entity<TextField>,
+    identity: Entity<TextField>,
+    tags: Entity<TextField>,
+    interval: Entity<TextField>,
+    misses: Entity<TextField>,
+    auth: Option<AuthMethodKind>,
+    x11: Option<X11Forwarding>,
+    error: Option<String>,
+}
+
+/// A host row dragged to reorder the saved host list (R1).
+#[derive(Clone)]
+struct HostDrag {
+    id: HostId,
+    name: SharedString,
+}
+
+/// A sidebar group row dragged to reorder its siblings (R1).
+#[derive(Clone)]
+struct GroupDrag {
+    path: GroupPath,
+    label: SharedString,
+}
+
+/// What the platform's drag layer draws while a host or group is dragged (R1).
+struct HostDragLabel {
+    name: SharedString,
+}
+
+impl Render for HostDragLabel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let metrics = theme::metrics();
+        div()
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HAIRLINE))
+            .rounded(metrics.radius_small())
+            .bg(theme::swatch(palette::RAISED))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER_STRONG))
+            .elevation(theme::Elevation::Overlay)
+            .text_size(metrics.caption_size())
+            .child(self.name.clone())
+    }
+}
+
+/// Stable selector suffix of one bulk-edit auth method (R1).
+fn bulk_auth_selector(kind: AuthMethodKind) -> &'static str {
+    match kind {
+        AuthMethodKind::Auto => "auto",
+        AuthMethodKind::Password => "password",
+        AuthMethodKind::KeyFile => "key",
+        AuthMethodKind::EncryptedKeyFile => "key-passphrase",
+        AuthMethodKind::Agent => "agent",
+        AuthMethodKind::ManagedKey => "managed-key",
+    }
+}
+
+/// Stable selector suffix of one bulk-edit X11 choice (R1).
+fn bulk_x11_selector(mode: X11Forwarding) -> &'static str {
+    match mode {
+        X11Forwarding::Off => "off",
+        X11Forwarding::Restricted => "restricted",
+        X11Forwarding::Trusted => "trusted",
+    }
 }
 
 /// The group or tag that alone makes a search find a record, so its row can say why it is
@@ -1373,6 +1446,478 @@ impl ShelluneView {
             self.restore_overlay_focus(window, cx);
         }
         closed
+    }
+
+    /// Opens the bulk-edit dialog for the selected SSH hosts (R1).
+    pub(super) fn open_host_bulk_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_ssh = self
+            .hosts
+            .selected()
+            .ids()
+            .iter()
+            .any(|id| self.book.host(*id).is_some());
+        if !has_ssh {
+            let ux = copy::ux();
+            self.hosts.set_message(ux.hosts_selection_ssh_only, true);
+            cx.notify();
+            return;
+        }
+        self.close_home_menu(cx);
+        self.host_menu = None;
+        self.remember_focus(window, cx);
+        let placeholder = copy::ux().hosts_bulk_unchanged;
+        let user = cx.new(|cx| TextField::new(placeholder, cx));
+        let identity = cx.new(|cx| TextField::new(placeholder, cx));
+        let tags = cx.new(|cx| TextField::new(placeholder, cx));
+        let interval = cx.new(|cx| TextField::new(placeholder, cx));
+        let misses = cx.new(|cx| TextField::new(placeholder, cx));
+        let handle = user.read(cx).focus_handle().clone();
+        self.host_bulk_edit = Some(HostBulkEditUi {
+            user,
+            identity,
+            tags,
+            interval,
+            misses,
+            auth: None,
+            x11: None,
+            error: None,
+        });
+        window.focus(&handle);
+        cx.notify();
+    }
+
+    /// Opens the bulk-edit dialog for a capture (R1).
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_host_bulk_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_host_bulk_edit(window, cx);
+    }
+
+    /// Whether the bulk-edit dialog is on screen, for a capture (R1).
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_host_bulk_edit_open(&self) -> bool {
+        self.host_bulk_edit.is_some()
+    }
+
+    /// Closes the bulk-edit dialog without changing any host (R1).
+    pub(super) fn close_host_bulk_edit(&mut self, cx: &mut Context<Self>) {
+        if self.host_bulk_edit.take().is_some() {
+            self.modal_focus_captured = false;
+            self.restore_focus_pending = true;
+            cx.notify();
+        }
+    }
+
+    /// Applies the open bulk edit to every selected SSH host and saves (R1).
+    pub(super) fn confirm_host_bulk_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(ui) = self.host_bulk_edit.as_ref() else {
+            return;
+        };
+        let draft = HostBulkEditDraft {
+            user: ui.user.read(cx).text().to_owned(),
+            auth: ui.auth,
+            identity_file: ui.identity.read(cx).text().to_owned(),
+            tags: ui.tags.read(cx).text().to_owned(),
+            keepalive_interval: ui.interval.read(cx).text().to_owned(),
+            keepalive_misses: ui.misses.read(cx).text().to_owned(),
+            x11: ui.x11,
+        };
+        let edit = match draft.build() {
+            Ok(edit) => edit,
+            Err(reason) => {
+                if let Some(ui) = self.host_bulk_edit.as_mut() {
+                    ui.error = Some(reason);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let ids = self.hosts.selected().ids();
+        let (next, changed) = match edit.apply_to_book(&self.book, &ids) {
+            Ok(applied) => applied,
+            Err(reason) => {
+                if let Some(ui) = self.host_bulk_edit.as_mut() {
+                    ui.error = Some(reason);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        if changed == 0 {
+            let reason = match self.workspace.locale() {
+                copy::Locale::English => "No selected host could be changed.".to_owned(),
+                copy::Locale::Chinese => "没有可修改的已选主机。".to_owned(),
+            };
+            if let Some(ui) = self.host_bulk_edit.as_mut() {
+                ui.error = Some(reason);
+            }
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.write_hosts_file(&next) {
+            if let Some(ui) = self.host_bulk_edit.as_mut() {
+                ui.error = Some(error.to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let message = self.strings().hosts_saved;
+        self.adopt_written_hosts(next, message, false, cx);
+        self.host_bulk_edit = None;
+        self.modal_focus_captured = false;
+        self.restore_focus_pending = true;
+        self.hosts.set_message(message, false);
+        cx.notify();
+    }
+
+    /// Opens the given saved hosts, one tab each (R1).
+    fn open_saved_hosts_in_tabs(&mut self, hosts: Vec<HostConfig>, cx: &mut Context<Self>) {
+        if hosts.is_empty() {
+            return;
+        }
+        let count = hosts.len();
+        for host in &hosts {
+            self.open_remote_duplicate(host, false, cx);
+        }
+        let message = copy::fill(
+            copy::ux().hosts_opened_count,
+            &[("count", &count.to_string())],
+        );
+        self.hosts.set_message(message, false);
+        cx.notify();
+    }
+
+    /// Connects every selected SSH host in its own tab (R1).
+    pub(super) fn connect_selected_hosts(&mut self, cx: &mut Context<Self>) {
+        let hosts: Vec<HostConfig> = self
+            .hosts
+            .selected()
+            .ids()
+            .into_iter()
+            .filter_map(|id| self.book.host(id).cloned())
+            .collect();
+        if hosts.is_empty() {
+            let ux = copy::ux();
+            self.hosts.set_message(ux.hosts_selection_ssh_only, true);
+            cx.notify();
+            return;
+        }
+        self.close_home_menu(cx);
+        self.host_menu = None;
+        self.hosts.clear_selection();
+        self.open_saved_hosts_in_tabs(hosts, cx);
+    }
+
+    /// Opens every host under `path` in its own tab (R1).
+    pub(super) fn open_group_hosts(&mut self, path: &GroupPath, cx: &mut Context<Self>) {
+        self.close_home_menu(cx);
+        let ids = self.book.hosts_under_group(path);
+        let hosts: Vec<HostConfig> = ids
+            .into_iter()
+            .filter_map(|id| self.book.host(id).cloned())
+            .collect();
+        self.open_saved_hosts_in_tabs(hosts, cx);
+    }
+
+    /// Expands or collapses a group and every subgroup under it (R1).
+    pub(super) fn set_group_branch_expanded(
+        &mut self,
+        path: &GroupPath,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let paths: Vec<GroupPath> = std::iter::once(path.clone())
+            .chain(self.groups.descendants(path).into_iter().cloned())
+            .collect();
+        for saved in paths {
+            self.hosts.set_expanded(&saved, expanded);
+        }
+        cx.notify();
+    }
+
+    /// Moves one saved host before or after `to` by the drag direction (R1).
+    pub(super) fn reorder_host_before(&mut self, from: HostId, to: HostId, cx: &mut Context<Self>) {
+        if from == to {
+            return;
+        }
+        let ids: Vec<HostId> = self.book.hosts().iter().map(HostConfig::id).collect();
+        let Some(from_index) = ids.iter().position(|id| *id == from) else {
+            return;
+        };
+        let Some(to_index) = ids.iter().position(|id| *id == to) else {
+            return;
+        };
+        let mut order = ids;
+        order.remove(from_index);
+        let Some(target) = order.iter().position(|id| *id == to) else {
+            return;
+        };
+        let insert = if from_index < to_index {
+            target + 1
+        } else {
+            target
+        };
+        order.insert(insert, from);
+        let mut next = self.book.clone();
+        if next.reorder_hosts(&order).is_err() {
+            return;
+        }
+        if let Err(error) = self.write_hosts_file(&next) {
+            self.hosts.set_message(error.to_string(), true);
+            cx.notify();
+            return;
+        }
+        self.adopt_written_hosts(next, "", false, cx);
+        cx.notify();
+    }
+
+    /// Moves a sidebar group among its siblings by the drag direction (R1).
+    pub(super) fn reorder_group_before(
+        &mut self,
+        from: &GroupPath,
+        to: &GroupPath,
+        cx: &mut Context<Self>,
+    ) {
+        if from == to {
+            return;
+        }
+        let parent = from.parent();
+        if to.parent() != parent {
+            return;
+        }
+        // Groups named only by hosts are drawn too; materialize them into the tree
+        // before reordering so a drag of such a group is saved like any other (R1).
+        let mut tree = self.groups.clone();
+        for path in crate::app::hosts::drawn_paths(&self.book, &self.groups) {
+            if !tree.contains(&path) {
+                let _ = tree.insert(&path);
+            }
+        }
+        let mut children: Vec<GroupPath> = tree
+            .children(parent.as_ref())
+            .into_iter()
+            .cloned()
+            .collect();
+        let Some(from_index) = children.iter().position(|path| path == from) else {
+            return;
+        };
+        let Some(to_index) = children.iter().position(|path| path == to) else {
+            return;
+        };
+        children.remove(from_index);
+        let Some(target) = children.iter().position(|path| path == to) else {
+            return;
+        };
+        let insert = if from_index < to_index {
+            target + 1
+        } else {
+            target
+        };
+        children.insert(insert, from.clone());
+        let writer = self.group_writer();
+        let outcome =
+            writer
+                .service
+                .reorder_group_children(&self.groups, parent.as_ref(), &children);
+        self.finish_group_write(writer);
+        match outcome {
+            Ok(groups) => {
+                self.groups = groups;
+                self.note_data_changed(cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.hosts.set_message(error.to_string(), true);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The bulk-edit dialog over the home page (R1).
+    pub(super) fn host_bulk_edit_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let editor = self.host_bulk_edit.as_ref()?;
+        let metrics = self.metrics();
+        let strings = self.strings();
+        let ux = copy::ux();
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let title = copy::fill(
+            ux.hosts_bulk_title,
+            &[("count", &self.hosts.selected_count().to_string())],
+        );
+        let (header, _subtitle) =
+            self.modal_header(title, None, "hosts.bulk.close", cx, |this, cx| {
+                this.close_host_bulk_edit(cx);
+            });
+        let field = |label: &'static str, selector: &'static str, entity: Entity<TextField>| {
+            components::form_cell(1.0, components::FORM_FIELD_MIN_WIDTH, metrics)
+                .child(components::form_label(label, metrics))
+                .child(
+                    div()
+                        .relative()
+                        .debug_selector(move || selector.to_owned())
+                        .child(entity),
+                )
+        };
+        let mut auth_choices = components::segmented_lines(metrics)
+            .debug_selector(|| "hosts.bulk.auth".to_owned())
+            .child(
+                components::segment(ux.hosts_bulk_unchanged, editor.auth.is_none(), metrics)
+                    .id("hosts.bulk.auth.unchanged")
+                    .debug_selector(|| "hosts.bulk.auth.unchanged".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        if let Some(ui) = this.host_bulk_edit.as_mut() {
+                            ui.auth = None;
+                            cx.notify();
+                        }
+                    })),
+            );
+        for method in MethodChoice::ALL {
+            let kind = method.kind();
+            let chosen = editor.auth == Some(kind);
+            let selector = format!("hosts.bulk.auth.{}", bulk_auth_selector(kind));
+            let label = method.label(strings);
+            auth_choices = auth_choices.child(
+                components::segment(label, chosen, metrics)
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if let Some(ui) = this.host_bulk_edit.as_mut() {
+                            ui.auth = Some(kind);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let mut x11_choices = components::segmented_lines(metrics)
+            .debug_selector(|| "hosts.bulk.x11".to_owned())
+            .child(
+                components::segment(ux.hosts_bulk_unchanged, editor.x11.is_none(), metrics)
+                    .id("hosts.bulk.x11.unchanged")
+                    .debug_selector(|| "hosts.bulk.x11.unchanged".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        if let Some(ui) = this.host_bulk_edit.as_mut() {
+                            ui.x11 = None;
+                            cx.notify();
+                        }
+                    })),
+            );
+        for (mode, label) in [
+            (X11Forwarding::Off, strings.x11_off_label),
+            (X11Forwarding::Restricted, strings.x11_restricted_label),
+            (X11Forwarding::Trusted, strings.x11_trusted_label),
+        ] {
+            let chosen = editor.x11 == Some(mode);
+            let selector = format!("hosts.bulk.x11.{}", bulk_x11_selector(mode));
+            x11_choices = x11_choices.child(
+                components::segment(label, chosen, metrics)
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if let Some(ui) = this.host_bulk_edit.as_mut() {
+                            ui.x11 = Some(mode);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.space(spacing::SNUG))
+            .px(metrics.space(spacing::LOOSE))
+            .pb(metrics.space(spacing::LOOSE))
+            .debug_selector(|| "hosts.bulk.dialog".to_owned())
+            .child(
+                components::form_row(metrics)
+                    .child(field(
+                        strings.host_field_user,
+                        "hosts.bulk.user",
+                        editor.user.clone(),
+                    ))
+                    .child(field(
+                        strings.host_field_identity,
+                        "hosts.bulk.identity",
+                        editor.identity.clone(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(metrics.space(spacing::HALF))
+                    .child(components::form_label(strings.host_auth_title, metrics))
+                    .child(auth_choices),
+            )
+            .child(field(
+                ops.host_tags_label,
+                "hosts.bulk.tags",
+                editor.tags.clone(),
+            ))
+            .child(
+                components::form_row(metrics)
+                    .child(field(
+                        ux.settings_keepalive_interval,
+                        "hosts.bulk.keepalive",
+                        editor.interval.clone(),
+                    ))
+                    .child(field(
+                        ux.settings_keepalive_misses,
+                        "hosts.bulk.misses",
+                        editor.misses.clone(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(metrics.space(spacing::HALF))
+                    .child(components::form_label(strings.x11_label, metrics))
+                    .child(x11_choices),
+            );
+        if let Some(error) = &editor.error {
+            body = body.child(
+                components::banner(Tone::Danger, metrics)
+                    .debug_selector(|| "hosts.bulk.error".to_owned())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(SharedString::from(error.clone())),
+            );
+        }
+        let footer = components::modal_footer(metrics)
+            .child(
+                components::dialog_button(strings.host_cancel, Variant::Soft, metrics)
+                    .h(metrics.control_height())
+                    .id("hosts.bulk.cancel")
+                    .debug_selector(|| "hosts.bulk.cancel".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.close_host_bulk_edit(cx);
+                    })),
+            )
+            .child(
+                components::dialog_button(strings.host_save, Variant::Primary, metrics)
+                    .h(metrics.control_height())
+                    .id("hosts.bulk.apply")
+                    .debug_selector(|| "hosts.bulk.apply".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.confirm_host_bulk_edit(cx);
+                    })),
+            );
+        Some(self.modal(
+            window,
+            "hosts.bulk.modal",
+            520.0,
+            ModalContent {
+                header,
+                subtitle: None,
+                body: body.into_any_element(),
+                footer: Some(footer),
+            },
+        ))
     }
 
     /// The title of the page: the name of the place the list shows.
@@ -3201,6 +3746,58 @@ impl ShelluneView {
                         )),
                     )
                     .child(components::menu_divider(metrics))
+                    .child({
+                        let open_all_path = delete.clone();
+                        components::menu_entry(
+                            ux.hosts_group_open_all,
+                            "hosts.group.open_all.open",
+                            Some(Icon::ArrowRight),
+                            true,
+                            false,
+                            metrics,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.close_home_menu(cx);
+                                this.open_group_hosts(&open_all_path, cx);
+                            },
+                        ))
+                    })
+                    .child({
+                        let expand_path = delete.clone();
+                        components::menu_entry(
+                            ux.hosts_group_expand_branch,
+                            "hosts.group.expand.open",
+                            Some(Icon::ChevronDown),
+                            true,
+                            false,
+                            metrics,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.close_home_menu(cx);
+                                this.set_group_branch_expanded(&expand_path, true, cx);
+                            },
+                        ))
+                    })
+                    .child({
+                        let collapse_path = delete.clone();
+                        components::menu_entry(
+                            ux.hosts_group_collapse_branch,
+                            "hosts.group.collapse.open",
+                            Some(Icon::ChevronRight),
+                            true,
+                            false,
+                            metrics,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.close_home_menu(cx);
+                                this.set_group_branch_expanded(&collapse_path, false, cx);
+                            },
+                        ))
+                    })
+                    .child(components::menu_divider(metrics))
                     .child(
                         components::menu_entry(
                             ux.hosts_group_rename,
@@ -3338,6 +3935,33 @@ impl ShelluneView {
                     })),
             )
             .child(div().flex_1())
+            .child({
+                let btn = components::compact_button(ux.hosts_bulk_edit, Variant::Ghost, metrics)
+                    .id("hosts.select.bulk")
+                    .debug_selector(|| "hosts.select.bulk".to_owned())
+                    .tooltip(components::tooltip(ux.hosts_selection_ssh_only));
+                if has_ssh_selected {
+                    btn.on_click(cx.listener(|this, _event, window, cx| {
+                        this.open_host_bulk_edit(window, cx);
+                    }))
+                } else {
+                    btn.opacity(0.45).cursor_default()
+                }
+            })
+            .child({
+                let btn =
+                    components::compact_button(ux.hosts_connect_selected, Variant::Ghost, metrics)
+                        .id("hosts.select.connect")
+                        .debug_selector(|| "hosts.select.connect".to_owned())
+                        .tooltip(components::tooltip(ux.hosts_connect_selected_hint));
+                if has_ssh_selected {
+                    btn.on_click(cx.listener(|this, _event, _window, cx| {
+                        this.connect_selected_hosts(cx);
+                    }))
+                } else {
+                    btn.opacity(0.45).cursor_default()
+                }
+            })
             .child(
                 components::compact_button(ux.hosts_group_move, Variant::Ghost, metrics)
                     .id("hosts.select.move")
@@ -3987,6 +4611,10 @@ impl ShelluneView {
                         number: hosts,
                         name: SharedString::from(saved.name().to_owned()),
                         monogram: monogram(host.id, saved.name()),
+                        color: saved.color(),
+                        notes: saved
+                            .notes()
+                            .map(|notes| SharedString::from(notes.to_owned())),
                         platform: self
                             .host_platform(host.id)
                             .map(|id| SharedString::from(id.to_owned())),
@@ -4079,6 +4707,8 @@ impl ShelluneView {
                         number: connections,
                         name: SharedString::from(saved.name().to_owned()),
                         monogram: monogram(row.id, saved.name()),
+                        color: None,
+                        notes: None,
                         protocol: saved.protocol(),
                         target: SharedString::from(self.record_target(saved)),
                         found_by: phrase.as_deref().and_then(|phrase| {
@@ -4128,6 +4758,18 @@ impl ShelluneView {
             }
         }
         Rc::new(rows)
+    }
+
+    /// The tooltip one visible row carries, for the hover-notes test (R1).
+    #[cfg(test)]
+    pub(crate) fn host_row_tooltip_for_test(&self, id: HostId) -> Option<String> {
+        let list = self
+            .hosts
+            .list(&self.book, &self.groups, &|id| self.record_is_open(id));
+        let rows = self.host_rows_snapshot(&list);
+        rows.iter()
+            .find(|row| row.id == id)
+            .map(record::row_tooltip)
     }
 
     // -----------------------------------------------------------------------
@@ -4515,6 +5157,12 @@ fn group_tree_row_element(
     let pick_weak = weak.clone();
     let more_weak = weak.clone();
     let menu_weak = weak.clone();
+    let drag_path = group.path.clone();
+    let drag_label = SharedString::from(label.clone());
+    let drop_path = group.path.clone();
+    let can_drop_path = group.path.clone();
+    let hover_path = group.path.clone();
+    let drop_weak = weak.clone();
     let ring = theme::swatch(palette::FOCUS_RING);
     let is_focused = more_focus.is_some();
     let more = components::icon_only_button(Icon::More, metrics)
@@ -4631,6 +5279,34 @@ fn group_tree_row_element(
                 });
             },
         )
+        .on_drag(
+            GroupDrag {
+                path: drag_path,
+                label: drag_label,
+            },
+            move |drag, _offset, _window, cx| {
+                cx.new(|_| HostDragLabel {
+                    name: drag.label.clone(),
+                })
+            },
+        )
+        .can_drop(move |value, _window, _app| {
+            value.downcast_ref::<GroupDrag>().is_some_and(|drag| {
+                drag.path != can_drop_path && drag.path.parent() == can_drop_path.parent()
+            })
+        })
+        .drag_over::<GroupDrag>(move |style, drag, _window, _cx| {
+            if drag.path != hover_path && drag.path.parent() == hover_path.parent() {
+                style.bg(theme::swatch(palette::ACCENT_TINT))
+            } else {
+                style
+            }
+        })
+        .on_drop(move |drag: &GroupDrag, _window, cx| {
+            let _ = drop_weak.update(cx, |this, cx| {
+                this.reorder_group_before(&drag.path, &drop_path, cx);
+            });
+        })
 }
 
 fn home_highlighted_line(text: SharedString, query: &str) -> gpui::StyledText {

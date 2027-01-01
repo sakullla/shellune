@@ -381,6 +381,8 @@ pub(crate) enum Item {
     TextSize,
     Motion,
     OsIcons,
+    /// Exact literal host search toggle (R1).
+    HostSearchExact,
     Scheme,
     TerminalPadding,
     FontFamily,
@@ -438,13 +440,14 @@ pub(crate) enum Item {
 }
 
 /// The items of every category, in display order (R3: consolidated 8 categories).
-const APPEARANCE: [Item; 9] = [
+const APPEARANCE: [Item; 10] = [
     Item::Theme,
     Item::Language,
     Item::UiDensity,
     Item::TextSize,
     Item::Motion,
     Item::OsIcons,
+    Item::HostSearchExact,
     Item::BellNotice,
     Item::FinishedNotice,
     Item::DesktopNotify,
@@ -560,8 +563,8 @@ impl Category {
         match self {
             Self::Appearance => vec![
                 ("appearance-colors", wb.settings_colors, &APPEARANCE[..1]),
-                ("appearance", wb.settings_display, &APPEARANCE[1..6]),
-                ("notices", ux.settings_notices, &APPEARANCE[6..]),
+                ("appearance", wb.settings_display, &APPEARANCE[1..7]),
+                ("notices", ux.settings_notices, &APPEARANCE[7..]),
             ],
             Self::Data => vec![
                 ("data", wb.settings_hosts, &DATA[..2]),
@@ -598,6 +601,7 @@ impl Item {
             | Self::TextSize
             | Self::Motion
             | Self::OsIcons
+            | Self::HostSearchExact
             | Self::BellNotice
             | Self::FinishedNotice
             | Self::DesktopNotify => Category::Appearance,
@@ -677,6 +681,7 @@ impl Item {
             Self::TextSize => "text-size",
             Self::Motion => "motion",
             Self::OsIcons => "os-icons",
+            Self::HostSearchExact => "host-search-exact",
             Self::Scheme => "scheme",
             Self::TerminalPadding => "terminal-padding",
             Self::FontFamily => "font-family",
@@ -732,6 +737,7 @@ impl Item {
             Self::TextSize => ux.settings_text_size,
             Self::Motion => ux.settings_motion,
             Self::OsIcons => ux.settings_os_icons,
+            Self::HostSearchExact => ux.settings_host_search_exact,
             Self::Scheme => ux.settings_scheme,
             Self::TerminalPadding => {
                 copy::workbench_ux::workbench_ux_for(locale).terminal_padding_label
@@ -807,6 +813,7 @@ impl Item {
             Self::TextSize => copy::minimal_ux::minimal_ux_for(locale).zoom_hint_4k,
             Self::Motion => ux.settings_motion_hint,
             Self::OsIcons => ux.settings_os_icons_hint,
+            Self::HostSearchExact => ux.settings_host_search_exact_hint,
             Self::Scheme => ux.settings_scheme_hint,
             Self::TerminalPadding => {
                 copy::workbench_ux::workbench_ux_for(locale).terminal_padding_hint
@@ -2417,6 +2424,17 @@ impl ShelluneView {
                         ),
                 )
             }
+            Item::HostSearchExact => self.settings_row(
+                "host-search-exact",
+                label,
+                item.hint(self.workspace.locale()),
+                div().child(self.switch_control(
+                    "settings.host_search_exact",
+                    self.host_search_exact_pref.unwrap_or(false),
+                    cx,
+                    |view, on, cx| view.set_host_search_exact(on, cx),
+                )),
+            ),
             Item::BellNotice => self.settings_row(
                 "bell-notice",
                 label,

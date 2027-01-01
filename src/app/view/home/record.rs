@@ -307,9 +307,10 @@ fn row_end(
 
 /// What pointing at a row says: who it is in full, when it was reached, which credential is
 /// missing, whether it will ask for a password, and what a press does.
-fn row_tooltip(host: &SnapshotRow) -> String {
+pub(super) fn row_tooltip(host: &SnapshotRow) -> String {
     let labels = copy::redesign_ux::redesign_ux_for(copy::Locale::current());
     let mut lines = vec![host.name.to_string(), host.target.to_string()];
+    lines.extend(host.notes.as_ref().map(ToString::to_string));
     lines.extend(host.last_exact.as_ref().map(ToString::to_string));
     // Under the pointer the commands may lie over the warning's mark, so the row says it too.
     lines.extend(authentication_problem(host));
@@ -367,9 +368,15 @@ pub(super) fn saved_record(
         host.name.as_ref(),
         host.monogram.as_ref(),
         host.platform.as_ref().map(SharedString::as_ref),
+        host.color,
         selected,
         metrics,
     );
+    let avatar = div()
+        .when(host.color.is_some(), |slot| {
+            slot.debug_selector(move || format!("{prefix}.color.{number}"))
+        })
+        .child(avatar);
     let leading = div()
         .debug_selector(move || format!("{prefix}.leading.{number}"))
         .group(AVATAR_SELECT_GROUP)
@@ -422,6 +429,10 @@ pub(super) fn saved_record(
     } else {
         palette::PAGE
     };
+    let drag_id = host.id;
+    let drag_name = host.name.clone();
+    let drop_id = host.id;
+    let drop_weak = weak.clone();
     let frame = if grid_mode {
         components::spacious_grid_tile(state, metrics)
     } else {
@@ -451,7 +462,37 @@ pub(super) fn saved_record(
             cx.stop_propagation();
             let _ = menu_row.update(cx, |view, cx| view.open_host_menu(id, event, window, cx));
         },
-    );
+    )
+    .when(host.protocol == ProtocolKind::Ssh, move |row| {
+        row.on_drag(
+            HostDrag {
+                id: drag_id,
+                name: drag_name.clone(),
+            },
+            move |drag, _offset, _window, cx| {
+                cx.new(|_| HostDragLabel {
+                    name: drag.name.clone(),
+                })
+            },
+        )
+        .can_drop(move |value, _window, _app| {
+            value
+                .downcast_ref::<HostDrag>()
+                .is_some_and(|drag| drag.id != drop_id)
+        })
+        .drag_over::<HostDrag>(move |style, drag, _window, _cx| {
+            if drag.id != drop_id {
+                style.bg(theme::swatch(palette::ACCENT_TINT))
+            } else {
+                style
+            }
+        })
+        .on_drop(move |drag: &HostDrag, _window, cx| {
+            let _ = drop_weak.update(cx, |view, cx| {
+                view.reorder_host_before(drag.id, drop_id, cx);
+            });
+        })
+    });
     let text = row_text(
         format!("{prefix}.name.{number}"),
         host.name.clone(),

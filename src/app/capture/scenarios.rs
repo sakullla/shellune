@@ -309,6 +309,13 @@ const HOST_ROWS: [(&str, &str, &str, Option<&str>); 6] = [
 fn saved_hosts() -> Result<Vec<HostConfig>, String> {
     let mut hosts = Vec::new();
     for (id, (name, address, user, group)) in HOST_IDS.iter().zip(HOST_ROWS) {
+        let (notes, color) = match name {
+            "build-01" => (Some("主构建机\n发布前先跑完整测试"), Some("iris")),
+            "api-02" => (None, Some("teal")),
+            "edge-03" => (Some("边缘入口\n维护窗口：周日 02:00-04:00"), Some("clay")),
+            "lab-07" => (None, Some("orchid")),
+            _ => (None, None),
+        };
         let record = serde_json::json!({
             "id": id,
             "name": name,
@@ -316,6 +323,8 @@ fn saved_hosts() -> Result<Vec<HostConfig>, String> {
             "port": 22,
             "user": user,
             "group": group,
+            "notes": notes,
+            "color": color,
         });
         let host: HostConfig = serde_json::from_value(record)
             .map_err(|error| format!("the host fixture {name} is not a valid record: {error}"))?;
@@ -5654,8 +5663,9 @@ const SCENARIOS: &[Scenario] = &[
         title: "主机 · 批量选择与范围",
         category: Category::Home,
         fixture: "the same five thousand hosts with 250 of the current result selected",
-        evidence: "shows the count and the scope of a selection, which is what a batch target \
-                   would use; nothing was moved and no command was prepared",
+        evidence: "shows the count and the scope of a selection, its bulk edit, connect and move \
+                   actions, which is what a batch target would use; nothing was moved and no \
+                   command was prepared",
         start: || page(Destination::Hosts),
         prepare: seed_scaled_hosts,
         install: show_selection,

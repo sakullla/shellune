@@ -120,6 +120,7 @@ pub use biometric::{
 pub use book::{
     FORMAT_V2_VERSION, FORMAT_VERSION, Group, HostBook, HostEdit, LegacyGroupLabel,
     MAX_FORMAT_VERSION, RecentConnection, RecentHost, UnreadableConnection, host_matches,
+    host_matches_exact, host_matches_with,
 };
 pub use command_history::{
     COMMAND_HISTORY_FORMAT_VERSION, CommandHistoryBook, CommandHistoryEntry, CommandHistorySource,

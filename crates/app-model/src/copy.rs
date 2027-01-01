@@ -4087,6 +4087,38 @@ pub struct UxStrings {
     pub clear_filter: &'static str,
     /// Empty-state top-bar trigger label to open a new terminal session
     pub new_terminal: &'static str,
+    /// Host form: multi-line notes field label (R1)
+    pub host_field_notes: &'static str,
+    /// Host form: placeholder of the notes field (R1)
+    pub host_notes_placeholder: &'static str,
+    /// Host form: colour picker label (R1)
+    pub host_color_label: &'static str,
+    /// Host form: no colour choice (R1)
+    pub host_color_none: &'static str,
+    /// Host form: pick a random colour (R1)
+    pub host_color_random: &'static str,
+    /// Hosts selection bar: bulk edit action (R1)
+    pub hosts_bulk_edit: &'static str,
+    /// Hosts selection bar: connect selected action (R1)
+    pub hosts_connect_selected: &'static str,
+    /// Hosts selection bar: connect selected hint (R1)
+    pub hosts_connect_selected_hint: &'static str,
+    /// Toast after opening selected hosts (R1)
+    pub hosts_opened_count: &'static str,
+    /// Group menu: open every host in the group (R1)
+    pub hosts_group_open_all: &'static str,
+    /// Group menu: expand the group branch (R1)
+    pub hosts_group_expand_branch: &'static str,
+    /// Group menu: collapse the group branch (R1)
+    pub hosts_group_collapse_branch: &'static str,
+    /// Bulk edit dialog title (R1)
+    pub hosts_bulk_title: &'static str,
+    /// Bulk edit dialog: leave a field unchanged (R1)
+    pub hosts_bulk_unchanged: &'static str,
+    /// Settings: exact literal host search toggle (R1)
+    pub settings_host_search_exact: &'static str,
+    /// Settings: exact literal host search hint (R1)
+    pub settings_host_search_exact_hint: &'static str,
     /// Tooltip for the terminal-mode top-bar button that returns to Hosts and reveals the rail
     pub workspace_return: &'static str,
 }
@@ -4736,6 +4768,22 @@ impl UxStrings {
             self.picker_no_match,
             self.clear_filter,
             self.new_terminal,
+            self.host_field_notes,
+            self.host_notes_placeholder,
+            self.host_color_label,
+            self.host_color_none,
+            self.host_color_random,
+            self.hosts_bulk_edit,
+            self.hosts_connect_selected,
+            self.hosts_connect_selected_hint,
+            self.hosts_opened_count,
+            self.hosts_group_open_all,
+            self.hosts_group_expand_branch,
+            self.hosts_group_collapse_branch,
+            self.hosts_bulk_title,
+            self.hosts_bulk_unchanged,
+            self.settings_host_search_exact,
+            self.settings_host_search_exact_hint,
             self.workspace_return,
         ]
     }
@@ -5386,6 +5434,22 @@ included",
     picker_no_match: "No matching items",
     clear_filter: "Clear filter",
     new_terminal: "New terminal",
+    host_field_notes: "Notes",
+    host_notes_placeholder: "Optional multi-line notes; shown on hover",
+    host_color_label: "Color",
+    host_color_none: "None",
+    host_color_random: "Random",
+    hosts_bulk_edit: "Bulk edit",
+    hosts_connect_selected: "Connect selected",
+    hosts_connect_selected_hint: "Open the selected SSH hosts in separate tabs",
+    hosts_opened_count: "Opened {count} hosts",
+    hosts_group_open_all: "Open all",
+    hosts_group_expand_branch: "Expand group",
+    hosts_group_collapse_branch: "Collapse group",
+    hosts_bulk_title: "Bulk edit {count} hosts",
+    hosts_bulk_unchanged: "Leave unchanged",
+    settings_host_search_exact: "Exact host search",
+    settings_host_search_exact_hint: "Require whole-word literal matches; partial substrings and pinyin initials do not match",
     workspace_return: "Hosts & workspaces",
 };
 
@@ -6031,6 +6095,22 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     picker_no_match: "无匹配项",
     clear_filter: "清除筛选",
     new_terminal: "新建终端",
+    host_field_notes: "备注",
+    host_notes_placeholder: "可选多行备注；悬停时显示完整内容",
+    host_color_label: "颜色",
+    host_color_none: "不设颜色",
+    host_color_random: "随机",
+    hosts_bulk_edit: "批量编辑",
+    hosts_connect_selected: "连接所选",
+    hosts_connect_selected_hint: "在独立标签页中打开所选 SSH 主机",
+    hosts_opened_count: "已打开 {count} 台主机",
+    hosts_group_open_all: "打开全部",
+    hosts_group_expand_branch: "展开分组",
+    hosts_group_collapse_branch: "折叠分组",
+    hosts_bulk_title: "批量编辑 {count} 台主机",
+    hosts_bulk_unchanged: "不修改",
+    settings_host_search_exact: "主机搜索精准匹配",
+    settings_host_search_exact_hint: "只匹配完整的字面词；不命中部分子串与拼音首字母",
     workspace_return: "返回主机与工作区",
 };
 
