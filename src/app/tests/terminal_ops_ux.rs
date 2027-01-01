@@ -138,10 +138,9 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
 ) {
     let dir = TempDir::new("t8-snippet-switch-stop");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
-    seed(
-        &dir.store(),
-        vec![stored_host("srv-a", "10.0.6.1", 22, "ops", None)],
-    );
+    let host = stored_host("srv-a", "10.0.6.1", 22, "ops", None);
+    let host_id = host.id();
+    seed(&dir.store(), vec![host]);
     let mut sbook = SnippetBook::new();
     let sid = sbook
         .create("Three Steps", "echo one\necho two\necho three")
@@ -258,6 +257,66 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
     assert!(
         !sent_b_after_end.contains("echo two") && !sent_b_after_end.contains("echo three"),
         "disconnected session must not send remaining lines: {sent_b_after_end:?}"
+    );
+
+    // R2: the command composer asks the window for the current host's history,
+    // shows only that host's commands, and hands its text to the snippet editor.
+    vcx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.activate_in(session_a, window, cx);
+            view.record_command_history_for_test(
+                CommandHistoryEntry::new(
+                    "echo srv-a",
+                    Some(host_id),
+                    Some("srv-a".to_owned()),
+                    CommandHistorySource::Manual,
+                    1_700_000_101,
+                ),
+                cx,
+            );
+            view.record_command_history_for_test(
+                CommandHistoryEntry::new(
+                    "echo local",
+                    None,
+                    Some("Local shell".to_owned()),
+                    CommandHistorySource::Manual,
+                    1_700_000_102,
+                ),
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, app| {
+        let pane = view.read(app).pane_for_test(session_a).unwrap().clone();
+        pane.update(app, |pane, cx| pane.toggle_composer(window, cx));
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    let pane = vcx.update(|_, app| view.read(app).pane_for_test(session_a).unwrap().clone());
+    assert_eq!(
+        vcx.update(|_, app| pane.read(app).composer_history_for_test().to_vec()),
+        vec!["echo srv-a".to_owned()],
+        "only the current host's history is offered"
+    );
+    vcx.update(|_, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_composer_text_for_test("echo from composer", cx);
+        });
+    });
+    redraw(vcx);
+    click(vcx, "terminal.composer.save_snippet");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("snippet.editor").is_some(),
+        "the composer's text opens the snippet editor"
+    );
+    click(vcx, "snippet.editor.save");
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("snippet.editor").is_none(),
+        "the prefilled snippet saves"
     );
     the_delete_question_of_a_command_fits_a_small_window(vcx, &view);
 }

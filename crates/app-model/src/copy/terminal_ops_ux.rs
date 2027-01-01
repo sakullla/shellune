@@ -153,6 +153,18 @@ locale_table! {
         snippet_quick_bar_empty: "No saved snippets yet. Create one from the Snippets library.", "暂无快捷命令，可在快捷命令库中添加。";
         snippet_quick_bar_close: "Hide bar", "收起";
 
+        // Command composer in the terminal pane (R2)
+        composer_menu_entry: "Command input…", "命令输入框…";
+        composer_title: "Command input", "命令输入框";
+        composer_placeholder: "Type commands, one per line…", "输入命令，每行一条…";
+        composer_delay_label: "Line interval (ms)", "行间间隔（毫秒）";
+        composer_send: "Send lines", "逐行发送";
+        composer_save_snippet: "Save as snippet", "保存为片段";
+        composer_close: "Close command input", "关闭命令输入框";
+        composer_history_hint: "↑/↓ host history · Esc restores the draft", "↑/↓ 主机历史 · Esc 恢复原草稿";
+        composer_send_hint: "⌘/Ctrl+Enter sends", "⌘/Ctrl+Enter 发送";
+        composer_empty: "Type a command first.", "请先输入命令。";
+
         // Host multi-tags & safe ssh quick connect (R6)
         host_tags_label: "Tags", "标签";
         host_tags_hint: "Up to 16 tags, 32 characters each.", "最多 16 个标签，单个不超过 32 个字符。";

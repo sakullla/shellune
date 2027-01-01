@@ -1002,7 +1002,7 @@ impl LineAnchor {
 /// The scrollback and the command blocks read the same options, so one query means
 /// the same thing in both places. Literal text is the default; the two switches
 /// only narrow or widen that same comparison.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchOptions {
     /// Whether letters must also match in case.
     ///
@@ -1011,6 +1011,18 @@ pub struct SearchOptions {
     pub case_sensitive: bool,
     /// Whether the query is a regular expression instead of literal text.
     pub regex: bool,
+    /// Whether a match must sit on word boundaries (R2).
+    pub whole_word: bool,
+    /// Whether scrollback matches are limited to the current selection (R2).
+    pub in_selection: bool,
+    /// Whether stepping past the last match wraps to the first, and back (R2).
+    pub wrap: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self::literal()
+    }
 }
 
 impl SearchOptions {
@@ -1020,6 +1032,9 @@ impl SearchOptions {
         Self {
             case_sensitive: false,
             regex: false,
+            whole_word: false,
+            in_selection: false,
+            wrap: true,
         }
     }
 }
@@ -1052,6 +1067,31 @@ impl std::error::Error for SearchFailure {}
 /// disagree with it.
 pub(crate) struct Matcher {
     pattern: Regex,
+    whole_word: bool,
+}
+
+/// Whether `character` counts as a word character for whole-word matching.
+fn is_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// Whether the match `text[start..end]` sits on word boundaries.
+///
+/// A query that starts or ends with punctuation is only bounded on the side that
+/// touches a word character, so patterns such as `-n` still match in `-n` and
+/// ` -n ` alike.
+fn whole_word_match(text: &str, start: usize, end: usize) -> bool {
+    let Some(first) = text[start..end].chars().next() else {
+        return false;
+    };
+    let Some(last) = text[start..end].chars().next_back() else {
+        return false;
+    };
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    let left = !is_word_char(first) || before.is_none_or(|character| !is_word_char(character));
+    let right = !is_word_char(last) || after.is_none_or(|character| !is_word_char(character));
+    left && right
 }
 
 impl Matcher {
@@ -1064,7 +1104,10 @@ impl Matcher {
         RegexBuilder::new(&source)
             .case_insensitive(!options.case_sensitive)
             .build()
-            .map(|pattern| Self { pattern })
+            .map(|pattern| Self {
+                pattern,
+                whole_word: options.whole_word,
+            })
             .map_err(|error| SearchFailure {
                 query: query.to_owned(),
                 reason: one_line(&error),
@@ -1077,15 +1120,17 @@ impl Matcher {
     /// every character, and counting those would report places with nothing in
     /// them as results.
     fn find_all<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let whole_word = self.whole_word;
         self.pattern
             .find_iter(text)
             .filter(|found| !found.is_empty())
             .map(|found| (found.start(), found.end()))
+            .filter(move |&(start, end)| !whole_word || whole_word_match(text, start, end))
     }
 
     /// Whether `text` holds at least one non-empty match.
     pub(crate) fn is_match(&self, text: &str) -> bool {
-        self.pattern.find_iter(text).any(|found| !found.is_empty())
+        self.find_all(text).next().is_some()
     }
 }
 
@@ -3690,12 +3735,32 @@ impl TerminalCore {
             return Ok(Vec::new());
         }
         let matcher = Matcher::compile(query, options)?;
+        let selection = if options.in_selection {
+            match self.selection_range() {
+                Some(range) => Some(range),
+                // "Only in the selection" with nothing selected can match nothing.
+                None => return Ok(Vec::new()),
+            }
+        } else {
+            None
+        };
         let top = self.term.grid().topmost_line().0;
         let bottom = self.term.grid().bottommost_line().0;
         let mut matches = Vec::new();
         for line in top..=bottom {
+            let bounds = selection
+                .as_ref()
+                .and_then(|range| self.selection_line_bytes(line, range));
+            if selection.is_some() && bounds.is_none() {
+                continue;
+            }
             let text = self.line_text(Line(line));
             for (column, end) in matcher.find_all(&text) {
+                if let Some((start_byte, end_byte)) = bounds
+                    && (column < start_byte || end > end_byte)
+                {
+                    continue;
+                }
                 matches.push(matched(
                     HistoryPosition {
                         line,
@@ -3707,6 +3772,53 @@ impl TerminalCore {
             }
         }
         Ok(matches)
+    }
+
+    /// The byte range of the selected cells on `line`, if the selection covers it.
+    ///
+    /// A block selection keeps its columns on every line; an ordinary selection
+    /// takes the full width of the rows between its first and last. The byte range
+    /// uses the same offsets as [`Self::line_cell_offsets`], so a match is compared
+    /// with the selection in one coordinate system.
+    fn selection_line_bytes(
+        &self,
+        line: i32,
+        selection: &SelectionRange,
+    ) -> Option<(usize, usize)> {
+        if line < selection.start.line.0 || line > selection.end.line.0 {
+            return None;
+        }
+        let offsets = self.line_cell_offsets(line);
+        let last = offsets.len().checked_sub(1)?;
+        let clamp = |column: usize| column.min(last);
+        let (start_column, end_column) = if selection.is_block {
+            (
+                clamp(selection.start.column.0.min(selection.end.column.0)),
+                clamp(selection.start.column.0.max(selection.end.column.0)),
+            )
+        } else if line == selection.start.line.0 && line == selection.end.line.0 {
+            (
+                clamp(selection.start.column.0),
+                clamp(selection.end.column.0),
+            )
+        } else if line == selection.start.line.0 {
+            (clamp(selection.start.column.0), last)
+        } else if line == selection.end.line.0 {
+            (0, clamp(selection.end.column.0))
+        } else {
+            (0, last)
+        };
+        let start_byte = if start_column > 0 && self.wide_char_spacer_at(line, start_column) {
+            offsets[start_column - 1].start
+        } else {
+            offsets[start_column].start
+        };
+        let end_byte = if end_column > 0 && self.wide_char_spacer_at(line, end_column) {
+            offsets[end_column - 1].end
+        } else {
+            offsets[end_column].end
+        };
+        (end_byte > start_byte).then_some((start_byte, end_byte))
     }
 
     /// Scrolls so `line` is the top of the viewport, without moving the cursor.
@@ -5431,6 +5543,52 @@ mod tests {
         assert!(
             history.iter().any(|hit| hit.text == block.output),
             "the block output is the grid line, got {history:?}"
+        );
+
+        // R2: whole-word and selection-limited matching narrow the same history.
+        let whole_word = SearchOptions {
+            whole_word: true,
+            ..SearchOptions::literal()
+        };
+        assert!(
+            terminal
+                .search_history("hell", whole_word)
+                .expect("a literal query compiles")
+                .is_empty(),
+            "whole word rejects the middle of hello"
+        );
+        let exact = terminal
+            .search_history("hello", whole_word)
+            .expect("a literal query compiles");
+        assert!(!exact.is_empty());
+        assert!(exact.iter().all(|hit| hit.text.contains("hello")));
+        assert!(exact.iter().any(|hit| hit.text == "hello"));
+        terminal.begin_selection(1, 0, Side::Left, SelectionType::Simple);
+        terminal.extend_selection(1, 5, Side::Right);
+        let inside = terminal
+            .search_history(
+                "hello",
+                SearchOptions {
+                    in_selection: true,
+                    ..SearchOptions::literal()
+                },
+            )
+            .expect("a literal query compiles");
+        assert_eq!(inside.len(), 1, "only the selected row is searched");
+        assert_eq!(inside[0].text, "hello");
+        terminal.clear_selection();
+        assert!(
+            terminal
+                .search_history(
+                    "hello",
+                    SearchOptions {
+                        in_selection: true,
+                        ..SearchOptions::literal()
+                    },
+                )
+                .expect("a literal query compiles")
+                .is_empty(),
+            "without a selection, selection-only search matches nothing"
         );
 
         assert_eq!(

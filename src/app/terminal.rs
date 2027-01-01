@@ -60,8 +60,9 @@ use crate::app::copy::Locale;
 use crate::app::glyphs;
 use crate::app::icons::Icon;
 use crate::app::keymap::{
-    TerminalContextMenu, TerminalFocusBlocks, TerminalFontDecrease, TerminalFontIncrease,
-    TerminalFontReset, TerminalInlineAi, TerminalJumpBottom, TerminalToolsMenu,
+    TerminalCommandComposer, TerminalContextMenu, TerminalFocusBlocks, TerminalFontDecrease,
+    TerminalFontIncrease, TerminalFontReset, TerminalInlineAi, TerminalJumpBottom,
+    TerminalToolsMenu,
 };
 use crate::app::serial::{
     CloseReport, NewlineFormat, PortScan, SerialLink, SerialPane, SerialTarget, describe_for,
@@ -115,6 +116,15 @@ const SESSION_SLOT_MIN_SHARE: f32 = 0.45;
 /// The tallest the search results panel grows, in logical pixels before zoom, and the
 /// floor it keeps at every text size.
 const SEARCH_PANEL_MAX_HEIGHT: f32 = 180.0;
+
+/// The tallest the command composer grows before it scrolls, in logical pixels.
+const COMPOSER_MAX_HEIGHT: f32 = 150.0;
+
+/// The delay the composer starts with between lines, in milliseconds (R2).
+const DEFAULT_COMPOSER_DELAY_MS: u32 = 100;
+
+/// The width of the composer's interval field in logical pixels, before zoom.
+const COMPOSER_DELAY_WIDTH: f32 = 64.0;
 
 /// The ceiling on the search results panel at large text, so the grid stays readable
 /// behind it.
@@ -2062,6 +2072,11 @@ pub enum PaneRequest {
         cwd: Option<String>,
         intent: BlockAiIntent,
     },
+    /// Open the snippet editor prefilled with text from the command composer or
+    /// the terminal selection (R2).
+    SaveSnippet(String),
+    /// Ask the window for the current host's command history for the composer (R2).
+    CommandComposerHistory,
     /// Save the current terminal selection as a new Runbook note draft.
     SaveSelectionToNote(String),
     /// Save one command block (command + output + exit status + cwd) as a new Runbook note draft.
@@ -2604,6 +2619,14 @@ pub struct TerminalPane {
     /// Enter or Space.
     search_part: SearchPart,
     search_query: String,
+    /// Recent queries of this pane's session, newest first, in memory only (R2).
+    search_history: Vec<String>,
+    /// The entry of `search_history` the query field is showing, while browsing.
+    search_history_at: Option<usize>,
+    /// The query typed before browsing `search_history`, put back on leaving it.
+    search_history_draft: String,
+    /// The command composer above the grid, while it is open (R2).
+    composer: Option<CommandComposer>,
     /// Standardized single-line text field backing the find bar (R4).
     search_field: gpui::Entity<crate::app::text_field::TextField>,
     /// True while the enclosing workbench draws the unified bottom status bar
@@ -3297,6 +3320,8 @@ pub struct TerminalShortcuts {
     pub font_increase: Option<String>,
     pub font_decrease: Option<String>,
     pub font_reset: Option<String>,
+    /// Toggle the command composer above the grid (R2).
+    pub composer: Option<String>,
 }
 
 impl TerminalShortcuts {
@@ -3314,6 +3339,7 @@ impl TerminalShortcuts {
             font_increase: keymap.label("terminal.font_increase"),
             font_decrease: keymap.label("terminal.font_decrease"),
             font_reset: keymap.label("terminal.font_reset"),
+            composer: keymap.label("terminal.command_composer"),
         }
     }
 
@@ -3740,6 +3766,23 @@ struct LineSender {
     reviewed: Option<std::sync::Arc<[EventTag]>>,
 }
 
+/// The open command composer above the grid (R2).
+///
+/// Its fields live here rather than in the window so it travels with the pane it
+/// types into; the history is a snapshot asked of the window when it opens.
+struct CommandComposer {
+    area: gpui::Entity<crate::app::text_area::TextArea>,
+    delay: gpui::Entity<crate::app::text_field::TextField>,
+    /// Current-host commands, newest first, for ↑/↓ recall.
+    history: Vec<String>,
+    /// Which history entry is showing; `None` while the draft is showing.
+    history_at: Option<usize>,
+    /// The draft the reader had before browsing history.
+    draft: String,
+    /// Keeps the pane repainting whenever the editor text changes.
+    _watch: gpui::Subscription,
+}
+
 /// One resolved directory/file candidate for async path completion (R5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PathCandidate {
@@ -3776,6 +3819,12 @@ pub enum SearchPart {
     Case,
     /// The regex switch.
     Regex,
+    /// The whole-word switch.
+    WholeWord,
+    /// The search-in-selection switch.
+    Selection,
+    /// The wrap-around switch.
+    Wrap,
     /// Toggle between this pane and the current window.
     Window,
     /// Repeat a window search after terminal output, a reconnect or a tab change.
@@ -3987,6 +4036,7 @@ enum ContextCommand {
     Paste,
     SelectAll,
     Search,
+    Composer,
     JumpBottom,
     Clear,
     AskAi,
@@ -4009,6 +4059,7 @@ enum ToolCommand {
     FontIncrease,
     FontReset,
     Charset(TerminalCharset),
+    Composer,
 }
 
 /// Stable selector of one encoding row in the terminal tools menu (R2).
@@ -4098,6 +4149,14 @@ pub struct SearchBarState {
     pub case_sensitive: bool,
     /// Whether the query is read as an expression.
     pub regex: bool,
+    /// Whether matches must stand on word boundaries.
+    pub whole_word: bool,
+    /// Whether matches are limited to the selection.
+    pub in_selection: bool,
+    /// Whether stepping wraps at the ends.
+    pub wrap: bool,
+    /// How many queries this session remembers (R2).
+    pub history: usize,
     /// What the bar says beside the query.
     pub note: SearchNote,
     /// How many command blocks the list below the bar is drawing.
@@ -4266,6 +4325,10 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_history: Vec::new(),
+            search_history_at: None,
+            search_history_draft: String::new(),
+            composer: None,
             search_field: Self::new_search_field(locale, cx),
             workbench_bar_managed: std::cell::Cell::new(false),
             unified_bar_hidden: std::cell::Cell::new(0),
@@ -4458,6 +4521,10 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_history: Vec::new(),
+            search_history_at: None,
+            search_history_draft: String::new(),
+            composer: None,
             search_field: Self::new_search_field(locale, cx),
             workbench_bar_managed: std::cell::Cell::new(false),
             unified_bar_hidden: std::cell::Cell::new(0),
@@ -4647,6 +4714,10 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_history: Vec::new(),
+            search_history_at: None,
+            search_history_draft: String::new(),
+            composer: None,
             search_field: Self::new_search_field(locale, cx),
             workbench_bar_managed: std::cell::Cell::new(false),
             unified_bar_hidden: std::cell::Cell::new(0),
@@ -4833,6 +4904,10 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_history: Vec::new(),
+            search_history_at: None,
+            search_history_draft: String::new(),
+            composer: None,
             search_field: Self::new_search_field(locale, cx),
             workbench_bar_managed: std::cell::Cell::new(false),
             unified_bar_hidden: std::cell::Cell::new(0),
@@ -5122,6 +5197,10 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_history: Vec::new(),
+            search_history_at: None,
+            search_history_draft: String::new(),
+            composer: None,
             search_field: Self::new_search_field(locale, cx),
             workbench_bar_managed: std::cell::Cell::new(false),
             unified_bar_hidden: std::cell::Cell::new(0),
@@ -5403,6 +5482,10 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_history: Vec::new(),
+            search_history_at: None,
+            search_history_draft: String::new(),
+            composer: None,
             search_field: Self::new_search_field(locale, cx),
             workbench_bar_managed: std::cell::Cell::new(false),
             unified_bar_hidden: std::cell::Cell::new(0),
@@ -6004,6 +6087,10 @@ impl TerminalPane {
             search_focused: false,
             search_part: SearchPart::Query,
             search_query: String::new(),
+            search_history: Vec::new(),
+            search_history_at: None,
+            search_history_draft: String::new(),
+            composer: None,
             search_field: Self::new_search_field(locale, cx),
             workbench_bar_managed: std::cell::Cell::new(false),
             unified_bar_hidden: std::cell::Cell::new(0),
@@ -6078,6 +6165,65 @@ impl TerminalPane {
     #[must_use]
     pub fn selection_text_for_test(&self) -> Option<String> {
         self.core.selection_text()
+    }
+
+    /// Selects columns `start..=end` of one viewport row, for input tests (R2).
+    #[cfg(test)]
+    pub fn select_row_for_test(&mut self, row: usize, start: usize, end: usize) {
+        self.core
+            .begin_selection(row, start, Side::Left, SelectionType::Simple);
+        self.core.extend_selection(row, end, Side::Right);
+    }
+
+    /// Drops the selection, for input tests (R2).
+    #[cfg(test)]
+    pub fn clear_selection_for_test(&mut self) {
+        self.core.clear_selection();
+    }
+
+    /// The composer's editor text, for tests (R2).
+    #[cfg(test)]
+    #[must_use]
+    pub fn composer_text_for_test(&self, cx: &gpui::App) -> Option<String> {
+        self.composer
+            .as_ref()
+            .map(|composer| composer.area.read(cx).text().to_owned())
+    }
+
+    /// Replaces the composer's editor text, for tests (R2).
+    #[cfg(test)]
+    pub fn set_composer_text_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(composer) = &self.composer {
+            let area = composer.area.clone();
+            area.update(cx, |area, cx| area.replace_all(text, cx));
+        }
+    }
+
+    /// Replaces the composer's interval field, for tests (R2).
+    #[cfg(test)]
+    pub fn set_composer_delay_for_test(&mut self, delay_ms: u32, cx: &mut Context<Self>) {
+        if let Some(composer) = &self.composer {
+            let delay = composer.delay.clone();
+            delay.update(cx, |field, cx| field.set_text(delay_ms.to_string(), cx));
+        }
+    }
+
+    /// The composer's remembered history, for tests (R2).
+    #[cfg(test)]
+    #[must_use]
+    pub fn composer_history_for_test(&self) -> &[String] {
+        self.composer
+            .as_ref()
+            .map_or(&[], |composer| composer.history.as_slice())
+    }
+
+    /// Whether the composer is showing the draft rather than a history entry (R2).
+    #[cfg(test)]
+    #[must_use]
+    pub fn composer_browsing_history_for_test(&self) -> bool {
+        self.composer
+            .as_ref()
+            .is_some_and(|composer| composer.history_at.is_some())
     }
 
     /// The session process this pane shows.
@@ -6275,6 +6421,7 @@ impl TerminalPane {
         let sanitized = single_line_query(&raw);
         if sanitized != self.search_query {
             self.search_query = sanitized;
+            self.search_history_at = None;
             self.search_cursor = self.search_query.len();
             self.search_selection = None;
             self.search_error = None;
@@ -8182,6 +8329,11 @@ impl TerminalPane {
                     cx.stop_propagation();
                     return;
                 }
+                "up" | "down" if plain && self.window_search.is_none() => {
+                    self.step_search_history(keystroke.key == "up", cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 "enter" if plain => {
                     if modifiers.shift {
                         self.previous_search_hit(cx);
@@ -8339,6 +8491,21 @@ impl TerminalPane {
                 }
                 "r" if bar_alt && !modifiers.shift => {
                     self.toggle_regex(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "b" if bar_alt && !modifiers.shift => {
+                    self.toggle_whole_word(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "s" if bar_alt && !modifiers.shift => {
+                    self.toggle_in_selection(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "l" if bar_alt && !modifiers.shift => {
+                    self.toggle_wrap(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -9244,6 +9411,177 @@ impl TerminalPane {
             .map(|sender| (sender.sent, sender.lines.len()))
     }
 
+    /// Whether the command composer above the grid is open (R2).
+    #[must_use]
+    pub fn composer_open(&self) -> bool {
+        self.composer.is_some()
+    }
+
+    /// Opens or closes the command composer (R2).
+    pub(crate) fn toggle_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.is_some() {
+            self.close_composer(window, cx);
+        } else {
+            self.open_composer(window, cx);
+        }
+    }
+
+    fn open_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.is_some() {
+            if let Some(composer) = &self.composer {
+                window.focus(composer.area.read(cx).focus_handle());
+            }
+            return;
+        }
+        let ux = crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale);
+        let placeholder = ux.composer_placeholder;
+        let area = cx.new(|cx| {
+            let mut area = crate::app::text_area::TextArea::new("", px(COMPOSER_MAX_HEIGHT), cx);
+            area.set_monospace(true, cx);
+            area.set_placeholder(placeholder, cx);
+            area
+        });
+        let delay = cx.new(|cx| {
+            let mut field = crate::app::text_field::TextField::new("", cx);
+            field.set_bare(true, cx);
+            field.set_text(DEFAULT_COMPOSER_DELAY_MS.to_string(), cx);
+            field
+        });
+        let watch = cx.observe(&area, |_pane, _area, cx| cx.notify());
+        self.composer = Some(CommandComposer {
+            area: area.clone(),
+            delay,
+            history: Vec::new(),
+            history_at: None,
+            draft: String::new(),
+            _watch: watch,
+        });
+        cx.emit(PaneRequest::CommandComposerHistory);
+        window.focus(area.read(cx).focus_handle());
+        cx.notify();
+    }
+
+    fn close_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.take().is_some() {
+            window.focus(&self.focus);
+            cx.notify();
+        }
+    }
+
+    /// Fills the composer's current-host history, newest first (R2).
+    pub(crate) fn set_composer_history(&mut self, commands: Vec<String>, cx: &mut Context<Self>) {
+        if let Some(composer) = self.composer.as_mut()
+            && composer.history != commands
+        {
+            composer.history = commands;
+            composer.history_at = None;
+            cx.notify();
+        }
+    }
+
+    /// Recalls an older (↑) or newer (↓) command of the host history (R2).
+    fn step_composer_history(&mut self, older: bool, cx: &mut Context<Self>) {
+        let Some(composer) = self.composer.as_mut() else {
+            return;
+        };
+        if composer.history.is_empty() {
+            return;
+        }
+        let area = composer.area.clone();
+        if older {
+            if composer.history_at.is_none() {
+                composer.draft = area.read(cx).text().to_owned();
+                composer.history_at = Some(0);
+            } else if let Some(at) = composer.history_at {
+                composer.history_at = Some((at + 1).min(composer.history.len() - 1));
+            }
+        } else {
+            let Some(at) = composer.history_at else {
+                return;
+            };
+            if at == 0 {
+                composer.history_at = None;
+                let draft = std::mem::take(&mut composer.draft);
+                area.update(cx, |area, cx| area.replace_all(&draft, cx));
+                return;
+            }
+            composer.history_at = Some(at - 1);
+        }
+        if let Some(at) = composer.history_at {
+            let entry = composer.history[at].clone();
+            area.update(cx, |area, cx| area.replace_all(&entry, cx));
+        }
+    }
+
+    /// Puts the original draft back after browsing history (R2).
+    fn restore_composer_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(composer) = self.composer.as_mut() else {
+            return;
+        };
+        if composer.history_at.take().is_none() {
+            return;
+        }
+        let draft = std::mem::take(&mut composer.draft);
+        composer
+            .area
+            .update(cx, |area, cx| area.replace_all(&draft, cx));
+        cx.notify();
+    }
+
+    /// Sends the composer's lines with its interval, reusing the snippet sender (R2).
+    pub(crate) fn composer_send(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(composer) = self.composer.as_ref() else {
+            return false;
+        };
+        let raw = composer.area.read(cx).text().to_owned();
+        let text = crate::app::snippets::body_for_terminal(&raw);
+        if text.trim().is_empty() {
+            return false;
+        }
+        let delay = composer
+            .delay
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .unwrap_or(DEFAULT_COMPOSER_DELAY_MS)
+            .min(10_000);
+        let lines = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        self.start_line_sender(lines, delay, false, None, cx)
+    }
+
+    /// The text "save as snippet" would take: the composer's content, or the
+    /// terminal selection when the composer is empty (R2).
+    #[must_use]
+    pub(crate) fn composer_snippet_text(&self, cx: &gpui::App) -> Option<String> {
+        if let Some(composer) = &self.composer {
+            let text = composer
+                .area
+                .read(cx)
+                .text()
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+        let selected = self.core.selection_text()?;
+        let selected = selected.trim_end_matches(['\r', '\n']).to_owned();
+        (!selected.trim().is_empty()).then_some(selected)
+    }
+
+    fn composer_save_snippet(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.composer_snippet_text(cx) {
+            cx.emit(PaneRequest::SaveSnippet(text));
+        }
+    }
+
     /// Applies precompiled global custom keyword highlight rules to this pane (R5).
     pub fn set_global_custom_highlights(
         &mut self,
@@ -9322,6 +9660,167 @@ impl TerminalPane {
 
     /// Progress banner above the terminal grid while sending a multi-line snippet line by line (R6).
     /// The top strip that offers to repair only this local session's encoding (R2).
+    /// The command composer above the grid, while it is open (R2).
+    ///
+    /// Nothing is drawn and no height is claimed while it is closed. The editor
+    /// grows with its lines up to [`COMPOSER_MAX_HEIGHT`]; ↑/↓ walk the current
+    /// host's history, ↑/↓/Esc are caught before the editor so a multiline draft is
+    /// restored instead of the caret moving, and the line interval is editable.
+    fn composer_strip(&self, metrics: Metrics, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let composer = self.composer.as_ref()?;
+        let ops = crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale);
+        let has_text = !composer.area.read(cx).text().trim().is_empty();
+        let has_snippet = self.composer_snippet_text(cx).is_some();
+        let can_send = has_text && self.state.accepts_input();
+        let area = composer.area.clone();
+        let delay = composer.delay.clone();
+        let send_state = if can_send {
+            components::ControlState::Resting
+        } else {
+            components::ControlState::Disabled
+        };
+        let mut send = components::compact_button_with_state(
+            ops.composer_send,
+            components::Variant::Primary,
+            send_state,
+            metrics,
+        )
+        .id("terminal.composer.send")
+        .debug_selector(|| "terminal.composer.send".to_owned())
+        .tooltip(components::tooltip(SharedString::from(
+            ops.composer_send_hint,
+        )));
+        if can_send {
+            send = send.on_click(cx.listener(|this, _event, _window, cx| {
+                this.composer_send(cx);
+            }));
+        }
+        let save_state = if has_snippet {
+            components::ControlState::Resting
+        } else {
+            components::ControlState::Disabled
+        };
+        let mut save = components::compact_button_with_state(
+            ops.composer_save_snippet,
+            components::Variant::Ghost,
+            save_state,
+            metrics,
+        )
+        .id("terminal.composer.save_snippet")
+        .debug_selector(|| "terminal.composer.save_snippet".to_owned());
+        if has_snippet {
+            save = save.on_click(cx.listener(|this, _event, _window, cx| {
+                this.composer_save_snippet(cx);
+            }));
+        }
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_SECONDARY))
+                    .debug_selector(|| "terminal.composer.title".to_owned())
+                    .child(ops.composer_title),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                    .child(ops.composer_delay_label),
+            )
+            .child(
+                div()
+                    .w(px(COMPOSER_DELAY_WIDTH))
+                    .flex_none()
+                    .font_family(monospace_family())
+                    .child(delay)
+                    .debug_selector(|| "terminal.composer.delay".to_owned()),
+            )
+            .child(send)
+            .child(save)
+            .child(
+                components::icon_only_button(Icon::Close, metrics)
+                    .id("terminal.composer.close")
+                    .debug_selector(|| "terminal.composer.close".to_owned())
+                    .tooltip(components::tooltip(SharedString::from(ops.composer_close)))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.close_composer(window, cx);
+                    })),
+            );
+        let editor = div()
+            .min_w_0()
+            .w_full()
+            .debug_selector(|| "terminal.composer.editor".to_owned())
+            .key_context(crate::app::TERMINAL_KEY_CONTEXT)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let keystroke = &event.keystroke;
+                let modifiers = &keystroke.modifiers;
+                if this
+                    .composer
+                    .as_ref()
+                    .is_some_and(|composer| composer.area.read(cx).is_composing())
+                {
+                    return;
+                }
+                let plain =
+                    !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift;
+                if plain && matches!(keystroke.key.as_str(), "up" | "down") {
+                    this.step_composer_history(keystroke.key == "up", cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if plain && keystroke.key == "escape" {
+                    let browsing = this
+                        .composer
+                        .as_ref()
+                        .is_some_and(|composer| composer.history_at.is_some());
+                    if browsing {
+                        this.restore_composer_draft(cx);
+                    } else {
+                        this.close_composer(window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if keystroke.key == "enter"
+                    && (modifiers.platform || modifiers.control)
+                    && !event.is_held
+                {
+                    this.composer_send(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(area);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(metrics.scale(spacing::HALF))
+                .px(metrics.scale(spacing::BASE))
+                .py(metrics.scale(spacing::TIGHT))
+                .bg(theme::swatch(shell_palette::CHROME))
+                .border_b_1()
+                .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
+                .text_size(metrics.caption_size())
+                .debug_selector(|| "terminal.composer".to_owned())
+                .child(header)
+                .child(editor)
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                        .child(ops.composer_history_hint),
+                ),
+        )
+    }
+
     fn charset_notice_strip(&self, metrics: Metrics, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if !self.charset_notice_visible() {
             return None;
@@ -10208,6 +10707,9 @@ impl TerminalPane {
             SearchPart::Next,
             SearchPart::Case,
             SearchPart::Regex,
+            SearchPart::WholeWord,
+            SearchPart::Selection,
+            SearchPart::Wrap,
             SearchPart::Window,
         ];
         if !self.search_query.is_empty() {
@@ -10246,6 +10748,9 @@ impl TerminalPane {
             SearchPart::Next => self.next_search_hit(cx),
             SearchPart::Case => self.toggle_case_sensitive(cx),
             SearchPart::Regex => self.toggle_regex(cx),
+            SearchPart::WholeWord => self.toggle_whole_word(cx),
+            SearchPart::Selection => self.toggle_in_selection(cx),
+            SearchPart::Wrap => self.toggle_wrap(cx),
             SearchPart::Window => self.toggle_window_search(window, cx),
             SearchPart::Refresh => self.refresh_window_results(window, cx),
             SearchPart::Clear => self.clear_search_query(window, cx),
@@ -10314,6 +10819,10 @@ impl TerminalPane {
         }
         rows.push(MenuRow::Divider);
         rows.push(MenuRow::Context(ContextCommand::Search, can_search));
+        rows.push(MenuRow::Context(
+            ContextCommand::Composer,
+            !self.alternate_screen(),
+        ));
         if scrolled_back {
             rows.push(MenuRow::Context(ContextCommand::JumpBottom, true));
         }
@@ -10379,6 +10888,8 @@ impl TerminalPane {
             MenuRow::Tool(ToolCommand::Charset(TerminalCharset::Big5), true),
             MenuRow::Tool(ToolCommand::Charset(TerminalCharset::ShiftJis), true),
             MenuRow::Tool(ToolCommand::Charset(TerminalCharset::Latin1), true),
+            MenuRow::Divider,
+            MenuRow::Tool(ToolCommand::Composer, !self.alternate_screen()),
         ]
     }
 
@@ -10605,6 +11116,10 @@ impl TerminalPane {
                 self.close_menus(cx);
                 self.toggle_search(window, cx);
             }
+            ContextCommand::Composer => {
+                self.close_menus(cx);
+                self.toggle_composer(window, cx);
+            }
             ContextCommand::JumpBottom => {
                 self.close_menus(cx);
                 self.reveal_input(cx);
@@ -10660,7 +11175,7 @@ impl TerminalPane {
     fn run_tool_command(
         &mut self,
         command: ToolCommand,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match command {
@@ -10681,6 +11196,11 @@ impl TerminalPane {
                 self.more_menu = None;
                 self.menu_cursor = None;
                 self.set_charset(charset, cx);
+            }
+            ToolCommand::Composer => {
+                self.more_menu = None;
+                self.menu_cursor = None;
+                self.toggle_composer(window, cx);
             }
         }
         cx.notify();
@@ -10779,6 +11299,10 @@ impl TerminalPane {
             self.block_more_open = false;
             self.block_filter_menu_open = false;
             cx.notify();
+            return true;
+        }
+        if self.composer.is_some() {
+            self.close_composer(_window, cx);
             return true;
         }
         if self.search_open {
@@ -10910,6 +11434,7 @@ impl TerminalPane {
         self.block_filter_cursor = 0;
         if !self.search_query.is_empty() {
             self.search_query.clear();
+            self.search_history_at = None;
             self.search_cursor = 0;
             self.search_selection = None;
             self.search_evicted = false;
@@ -11656,6 +12181,7 @@ impl TerminalPane {
             });
         }
         self.search_query.clear();
+        self.search_history_at = None;
         self.search_cursor = 0;
         self.search_selection = None;
         self.refresh_search(false);
@@ -11673,6 +12199,8 @@ impl TerminalPane {
         self.search_open = true;
         self.search_focused = true;
         self.search_part = SearchPart::Query;
+        self.search_history_at = None;
+        self.search_history_draft.clear();
         self.search_selection = None;
         self.search_seed_selected = false;
         self.search_evicted = false;
@@ -11725,6 +12253,10 @@ impl TerminalPane {
         self.search_open = false;
         self.search_focused = false;
         self.search_part = SearchPart::Query;
+        let query = self.search_query.clone();
+        self.record_search_history(&query);
+        self.search_history_at = None;
+        self.search_history_draft.clear();
         self.search_selection = None;
         self.marked = None;
         self.search_hits = Vec::new();
@@ -12100,12 +12632,18 @@ impl TerminalPane {
                 return;
             }
         }
+        let query = self.search_query.clone();
+        self.record_search_history(&query);
         let count = i32::try_from(self.search_hits.len()).unwrap_or(0);
         if count == 0 {
             return;
         }
         let current = i32::try_from(self.search_at).unwrap_or(0);
-        let next = (current + step).rem_euclid(count);
+        let next = if self.search_options.wrap {
+            (current + step).rem_euclid(count)
+        } else {
+            (current + step).clamp(0, count - 1)
+        };
         self.search_at = usize::try_from(next).unwrap_or(0);
         self.search_evicted = false;
         self.note_search_hit();
@@ -12127,6 +12665,83 @@ impl TerminalPane {
         cx.notify();
     }
 
+    /// Turns whole-word matching over and shows the matches it leaves (R2).
+    fn toggle_whole_word(&mut self, cx: &mut Context<Self>) {
+        self.search_options.whole_word = !self.search_options.whole_word;
+        self.refresh_search(true);
+        cx.notify();
+    }
+
+    /// Limits the match to the current selection, or searches the whole pane again (R2).
+    fn toggle_in_selection(&mut self, cx: &mut Context<Self>) {
+        self.search_options.in_selection = !self.search_options.in_selection;
+        self.refresh_search(true);
+        cx.notify();
+    }
+
+    /// Turns wrap-around stepping over, or back (R2).
+    fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        self.search_options.wrap = !self.search_options.wrap;
+        cx.notify();
+    }
+
+    /// Remembers a query from this session, newest first and never on disk (R2).
+    fn record_search_history(&mut self, query: &str) {
+        if query.is_empty() {
+            return;
+        }
+        if self
+            .search_history
+            .first()
+            .is_some_and(|last| last == query)
+        {
+            return;
+        }
+        self.search_history.retain(|entry| entry != query);
+        self.search_history.insert(0, query.to_owned());
+        const MAX_SEARCH_HISTORY: usize = 32;
+        self.search_history.truncate(MAX_SEARCH_HISTORY);
+    }
+
+    /// Moves the query through this session's history with ↑ and ↓ (R2).
+    ///
+    /// Up walks towards older queries after saving what was typed; Down walks back
+    /// and restores that draft past the newest entry. The query field follows the
+    /// same way a typed query would.
+    fn step_search_history(&mut self, older: bool, cx: &mut Context<Self>) {
+        if self.search_history.is_empty() {
+            return;
+        }
+        if older {
+            if self.search_history_at.is_none() {
+                self.search_history_draft = self.search_query.clone();
+                self.search_history_at = Some(0);
+            } else if let Some(at) = self.search_history_at {
+                self.search_history_at = Some((at + 1).min(self.search_history.len() - 1));
+            }
+        } else {
+            let Some(at) = self.search_history_at else {
+                return;
+            };
+            if at == 0 {
+                self.search_history_at = None;
+                self.search_query = std::mem::take(&mut self.search_history_draft);
+            } else {
+                self.search_history_at = Some(at - 1);
+            }
+        }
+        if let Some(at) = self.search_history_at {
+            self.search_query = self.search_history[at].clone();
+        }
+        self.search_cursor = self.search_query.len();
+        self.search_selection = None;
+        self.search_error = None;
+        self.search_evicted = false;
+        self.sync_to_search_field(cx);
+        self.refresh_search(true);
+        cx.notify();
+    }
+
     /// The state the find bar draws, for tests that assert what a person sees.
     #[cfg(test)]
     #[must_use]
@@ -12137,6 +12752,10 @@ impl TerminalPane {
             query: self.search_query.clone(),
             case_sensitive: self.search_options.case_sensitive,
             regex: self.search_options.regex,
+            whole_word: self.search_options.whole_word,
+            in_selection: self.search_options.in_selection,
+            wrap: self.search_options.wrap,
+            history: self.search_history.len(),
             note: self.search_note(),
             blocks: self
                 .core
@@ -13120,6 +13739,13 @@ impl TerminalPane {
                 Icon::Search,
                 self.shortcuts.search.clone(),
                 "terminal.menu.search",
+            ),
+            ContextCommand::Composer => (
+                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale)
+                    .composer_menu_entry,
+                Icon::Pencil,
+                self.shortcuts.composer.clone(),
+                "terminal.menu.composer",
             ),
             ContextCommand::JumpBottom => (
                 ux.terminal_jump_bottom_short,
@@ -14468,6 +15094,32 @@ impl TerminalPane {
             }));
             entries.push(entry.into_any_element());
         }
+        let ops = crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale);
+        entries.push(components::menu_divider(metrics).into_any_element());
+        let composer_index = 14;
+        let composer = components::menu_entry_selected(
+            ops.composer_menu_entry,
+            "terminal.more.composer",
+            Some(Icon::Pencil),
+            !self.alternate_screen(),
+            false,
+            selected(composer_index),
+            metrics,
+        )
+        .when_some(self.shortcuts.composer.clone(), |entry, shortcut| {
+            entry.child(components::menu_shortcut(
+                SharedString::from(shortcut),
+                metrics,
+            ))
+        });
+        let composer = if !self.alternate_screen() {
+            composer.on_click(cx.listener(|this, _event, window, cx| {
+                this.run_tool_command(ToolCommand::Composer, window, cx);
+            }))
+        } else {
+            composer
+        };
+        entries.push(composer.into_any_element());
         entries
     }
 
@@ -17678,6 +18330,8 @@ impl Render for TerminalPane {
             // Why the session ended stands above the grid it ended on, not over it: the
             // grid moves down and keeps its last screen (ADR-6).
             .children(banner)
+            // The command input sits above the grid and claims no height while closed (R2).
+            .children(self.composer_strip(tools, cx))
             // A local shell whose encoding is not UTF-8 offers a session-only repair (R2).
             .children(self.charset_notice_strip(tools, cx))
             // Where the login script is, with its Cancel, stands above the grid too (R3).
@@ -17739,7 +18393,19 @@ impl Render for TerminalPane {
             // The tools menu is drawn in focus mode too: the keyboard shortcut opens
             // it there, and a menu whose keys are answered must be the menu the user
             // sees - an invisible owner would swallow every key it walks (ADR-5).
-            .children(self.more_menu(window, cx));
+            .children(self.more_menu(window, cx))
+            .on_action(
+                cx.listener(|this, _: &TerminalCommandComposer, window, cx| {
+                    if (this.overlay_owns_keyboard() || this.alternate_screen())
+                        && !this.composer_open()
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    this.toggle_composer(window, cx);
+                    cx.stop_propagation();
+                }),
+            );
         theme::set_appearance(window_appearance);
         pane
     }

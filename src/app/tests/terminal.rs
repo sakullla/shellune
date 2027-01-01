@@ -139,6 +139,186 @@ fn a_terminal_draws_what_its_shell_wrote_and_sends_what_is_typed(cx: &mut TestAp
             "{key}"
         );
     }
+
+    // R2: the command composer is closed by default and claims no height; the
+    // tools menu opens it, the editor holds the keyboard, and closing gives it
+    // back to the grid.
+    assert!(!cx.update(|_, app| pane.read(app).composer_open()));
+    assert!(cx.debug_bounds("terminal.composer").is_none());
+    let full_viewport = bounds_of(cx, "terminal.viewport").size.height;
+    redraw(cx);
+    click(cx, "terminal.more");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("terminal.more.composer").is_some(),
+        "the tools menu offers the composer"
+    );
+    click(cx, "terminal.more.composer");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.update(|_, app| pane.read(app).composer_open()));
+    assert!(cx.debug_bounds("terminal.composer").is_some());
+    assert!(
+        bounds_of(cx, "terminal.viewport").size.height < full_viewport,
+        "the open composer takes room above the grid"
+    );
+
+    // The multiline editor has the keyboard: typing and Enter edit the draft
+    // instead of reaching the shell.
+    cx.simulate_input("echo one");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("echo two");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).composer_text_for_test(app)),
+        Some("echo one\necho two".to_owned())
+    );
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).sent().to_vec()),
+        want,
+        "typing in the composer sends nothing yet"
+    );
+
+    // ↑/↓ walk the current host's history; Esc restores the draft that was typed
+    // before browsing and leaves the composer open.
+    cx.update(|_, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_composer_history(vec!["echo latest".to_owned(), "echo older".to_owned()], cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).composer_text_for_test(app)),
+        Some("echo latest".to_owned())
+    );
+    assert!(cx.update(|_, app| pane.read(app).composer_browsing_history_for_test()));
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).composer_text_for_test(app)),
+        Some("echo older".to_owned())
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| pane.read(app).composer_open()));
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).composer_text_for_test(app)),
+        Some("echo one\necho two".to_owned()),
+        "Esc restores the original draft"
+    );
+    assert!(!cx.update(|_, app| pane.read(app).composer_browsing_history_for_test()));
+
+    // Sending walks the lines with the interval, shows progress and can be
+    // stopped midway; the third line never reaches the shell.
+    cx.update(|_, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_composer_text_for_test("echo one\necho two\necho three", cx);
+            pane.set_composer_delay_for_test(100, cx);
+        });
+    });
+    cx.run_until_parked();
+    let before_send = cx.update(|_, app| pane.read(app).sent().len());
+    click(cx, "terminal.composer.send");
+    cx.run_until_parked();
+    redraw(cx);
+    let sent_after_first = cx.update(|_, app| {
+        String::from_utf8_lossy(&pane.read(app).sent()[before_send..]).into_owned()
+    });
+    assert!(
+        sent_after_first.contains("echo one\r") && !sent_after_first.contains("echo two"),
+        "{sent_after_first:?}"
+    );
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).line_sender_progress()),
+        Some((1, 3))
+    );
+    assert!(cx.debug_bounds("terminal.line_sender").is_some());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    cx.run_until_parked();
+    let sent_after_second = cx.update(|_, app| {
+        String::from_utf8_lossy(&pane.read(app).sent()[before_send..]).into_owned()
+    });
+    assert!(
+        sent_after_second.contains("echo two\r") && !sent_after_second.contains("echo three"),
+        "{sent_after_second:?}"
+    );
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).line_sender_progress()),
+        Some((2, 3))
+    );
+    click(cx, "terminal.line_sender.stop");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).line_sender_progress()),
+        None,
+        "Stop aborts the remaining lines"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    let sent_after_stop = cx.update(|_, app| {
+        String::from_utf8_lossy(&pane.read(app).sent()[before_send..]).into_owned()
+    });
+    assert!(
+        !sent_after_stop.contains("echo three"),
+        "the stopped send never writes the rest: {sent_after_stop:?}"
+    );
+
+    // Saving as a snippet prefers the composer text and falls back to the
+    // terminal selection when the composer is empty.
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).composer_snippet_text(app)),
+        Some("echo one\necho two\necho three".to_owned())
+    );
+    cx.update(|_, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_composer_text_for_test("", cx);
+            pane.select_row_for_test(0, 0, 3);
+            cx.notify();
+        });
+    });
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).composer_snippet_text(app)),
+        Some("hell".to_owned()),
+        "an empty composer saves the selection instead"
+    );
+
+    // Closing returns focus to the grid; the composer's shortcut toggles it too.
+    click(cx, "terminal.composer.close");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(!cx.update(|_, app| pane.read(app).composer_open()));
+    assert!(cx.debug_bounds("terminal.composer").is_none());
+    assert_eq!(
+        bounds_of(cx, "terminal.viewport").size.height,
+        full_viewport,
+        "closing gives the grid its full height back"
+    );
+    let before_closing_keys = cx.update(|_, app| pane.read(app).sent().len());
+    cx.simulate_keystrokes("q");
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).sent()[before_closing_keys..].to_vec()),
+        b"q".to_vec(),
+        "after closing, typing reaches the shell again"
+    );
+    cx.dispatch_action(crate::app::keymap::TerminalCommandComposer);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, app| pane.read(app).composer_open()),
+        "the shortcut opens the composer"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|_, app| pane.read(app).composer_open()));
+    let before_escape_keys = cx.update(|_, app| pane.read(app).sent().len());
+    cx.simulate_keystrokes("r");
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).sent()[before_escape_keys..].to_vec()),
+        b"r".to_vec()
+    );
 }
 
 #[gpui::test]
@@ -417,19 +597,21 @@ async fn chinese_text_is_sent_as_utf8_and_composition_is_not_sent_early(cx: &mut
     );
 
     // A locale already repaired to UTF-8 by startup asks for no notice, while a
-    // shell that really starts under a legacy locale names its decoder (R2).
+    // shell that really starts under a legacy locale names its decoder (R2). An
+    // empty stronger variable keeps the host process's own locale out of the case.
+    let locale = |value: &str| {
+        vec![
+            ("LC_ALL".to_owned(), String::new()),
+            ("LC_CTYPE".to_owned(), String::new()),
+            ("LANG".to_owned(), value.to_owned()),
+        ]
+    };
     assert_eq!(
-        crate::app::terminal::local_shell_charset_repair(&[(
-            "LANG".to_owned(),
-            "en_US.UTF-8".to_owned()
-        )]),
+        crate::app::terminal::local_shell_charset_repair(&locale("en_US.UTF-8")),
         None
     );
     assert_eq!(
-        crate::app::terminal::local_shell_charset_repair(&[(
-            "LANG".to_owned(),
-            "zh_CN.GBK".to_owned()
-        )]),
+        crate::app::terminal::local_shell_charset_repair(&locale("zh_CN.GBK")),
         Some(shellune_terminal::TerminalCharset::Gbk)
     );
 
@@ -764,6 +946,153 @@ async fn the_find_bar_walks_its_parts_activates_them_and_leaks_nothing(cx: &mut 
         expected,
         "after the bar closes, typing reaches the program"
     );
+
+    // R2: whole-word, in-selection, wrap-around switches and this session's
+    // in-memory query history share the same compact find bar.
+    click(cx, "terminal.search");
+    cx.run_until_parked();
+    click(cx, "terminal.search.clear");
+    cx.run_until_parked();
+    assert_eq!(search_state_of(&pane, cx).query, "");
+    cx.simulate_input("lin");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 40
+        },
+        "a substring matches every line"
+    );
+    click(cx, "terminal.search.whole_word");
+    cx.run_until_parked();
+    assert!(search_state_of(&pane, cx).whole_word);
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Empty,
+        "whole word does not match the middle of needle"
+    );
+    cx.simulate_input("e");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 40
+        },
+        "whole-word line matches every line"
+    );
+
+    // Search inside the first visible row only: every row holds one `line`.
+    let before_selection = search_state_of(&pane, cx).note;
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.select_row_for_test(0, 0, 39);
+            cx.notify();
+        });
+    });
+    click(cx, "terminal.search.selection");
+    cx.run_until_parked();
+    assert!(search_state_of(&pane, cx).in_selection);
+    assert_ne!(
+        search_state_of(&pane, cx).note,
+        before_selection,
+        "the selection narrows the matches"
+    );
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 1
+        }
+    );
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.clear_selection_for_test();
+            cx.notify();
+        });
+    });
+    click(cx, "terminal.search.selection");
+    cx.run_until_parked();
+    assert!(!search_state_of(&pane, cx).in_selection);
+    // Start again from the top of the matches for the wrap checks.
+    click(cx, "terminal.search.clear");
+    cx.run_until_parked();
+    cx.simulate_input("line");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 40
+        }
+    );
+
+    // Wrap-around: from the first match Previous reaches the last; with wrap off
+    // the ends hold still instead.
+    assert!(search_state_of(&pane, cx).wrap);
+    click(cx, "terminal.search.previous");
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 40,
+            total: 40
+        }
+    );
+    click(cx, "terminal.search.wrap");
+    cx.run_until_parked();
+    assert!(!search_state_of(&pane, cx).wrap);
+    click(cx, "terminal.search.next");
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 40,
+            total: 40
+        },
+        "wrap off stops at the last match"
+    );
+    click(cx, "terminal.search.previous");
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 39,
+            total: 40
+        }
+    );
+    click(cx, "terminal.search.wrap");
+    cx.run_until_parked();
+    click(cx, "terminal.search.next");
+    click(cx, "terminal.search.next");
+    assert_eq!(
+        search_state_of(&pane, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 40
+        },
+        "wrap on returns from the last match to the first"
+    );
+
+    // This session remembers queries in memory; ↑ recalls one and ↓ restores
+    // the draft that was typed before browsing.
+    click(cx, "terminal.search.clear");
+    cx.run_until_parked();
+    assert!(search_state_of(&pane, cx).history >= 1);
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(search_state_of(&pane, cx).query, "line");
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&pane, cx).query,
+        "",
+        "Down restores the draft before the history entry"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!search_state_of(&pane, cx).open);
+    cx.simulate_keystrokes("y");
+    expected.extend_from_slice(b"y");
+    assert_eq!(sent_bytes(&pane, cx), expected);
 }
 
 /// The shortcut starts the broadcast with every terminal of the tab and only those,

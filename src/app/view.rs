@@ -9218,6 +9218,47 @@ impl ShelluneView {
         self.reconnect_serial_in_place(session, None, Some(baud), cx);
     }
 
+    /// Commands recorded for the host (or local shell) of the session `id`, newest
+    /// first, for the command composer's ↑/↓ recall (R2).
+    fn composer_history_for_session(&self, id: SessionId) -> Vec<String> {
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        let (host_id, label) = match self.workspace.session(id).map(|session| session.kind()) {
+            Some(SessionKind::Remote { host }) => {
+                let label = self
+                    .book
+                    .host(*host)
+                    .map(|host| host.name().to_owned())
+                    .or_else(|| {
+                        self.unsaved
+                            .iter()
+                            .find(|(session, _)| *session == id)
+                            .map(|(_, host)| host.target())
+                    })
+                    .unwrap_or_else(|| host.to_string());
+                (self.book.host(*host).map(|_| *host), label)
+            }
+            Some(SessionKind::Local { .. }) => (None, ops.history_local_shell.to_owned()),
+            _ => (
+                None,
+                self.workspace
+                    .session(id)
+                    .map(|session| session.title().to_owned())
+                    .unwrap_or_else(|| ops.history_local_shell.to_owned()),
+            ),
+        };
+        self.command_history
+            .entries()
+            .iter()
+            .filter(|entry| match host_id {
+                Some(host) => entry.host_id == Some(host),
+                None => {
+                    entry.host_id.is_none() && entry.host_label.as_deref() == Some(label.as_str())
+                }
+            })
+            .map(|entry| entry.command.clone())
+            .collect()
+    }
+
     /// Uploads what a remote terminal was given, then types where it went.
     ///
     /// The files go to the folder the file view shows, or, before it was opened,
@@ -9444,10 +9485,23 @@ impl ShelluneView {
             } => {
                 let run = run.map(|run| (pane.entity_id(), run));
                 self.record_pane_command_history(id, command, automated, cwd, exit_code, run, cx);
+                if pane.read(cx).composer_open() {
+                    let commands = self.composer_history_for_session(id);
+                    pane.update(cx, |pane, cx| pane.set_composer_history(commands, cx));
+                }
                 return;
             }
             terminal::PaneRequest::FinishCommandHistory { run, exit_code } => {
                 self.finish_pane_command_history(pane.entity_id(), run, exit_code, cx);
+                return;
+            }
+            terminal::PaneRequest::SaveSnippet(text) => {
+                self.open_snippet_editor_prefilled(&text, cx);
+                return;
+            }
+            terminal::PaneRequest::CommandComposerHistory => {
+                let commands = self.composer_history_for_session(id);
+                pane.update(cx, |pane, cx| pane.set_composer_history(commands, cx));
                 return;
             }
             terminal::PaneRequest::HighlightSelection(text) => {

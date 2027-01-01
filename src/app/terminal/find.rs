@@ -236,6 +236,11 @@ impl TerminalPane {
                             cx.stop_propagation();
                             return;
                         }
+                        if matches!(key, "up" | "down") && plain && this.window_search.is_none() {
+                            this.step_search_history(key == "up", cx);
+                            cx.stop_propagation();
+                            return;
+                        }
                         if key == "k" && ctrl_only && !modifiers.shift {
                             this.search_field_kill_to_end(window, cx);
                             cx.stop_propagation();
@@ -283,6 +288,21 @@ impl TerminalPane {
                         }
                         if key == "w" && bar_alt && !modifiers.shift {
                             this.toggle_window_search(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "b" && bar_alt && !modifiers.shift {
+                            this.toggle_whole_word(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "s" && bar_alt && !modifiers.shift {
+                            this.toggle_in_selection(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "l" && bar_alt && !modifiers.shift {
+                            this.toggle_wrap(cx);
                             cx.stop_propagation();
                             return;
                         }
@@ -440,6 +460,42 @@ impl TerminalPane {
                         cx,
                     )
                     .shadow(part_ring(SearchPart::Regex)),
+                )
+                .child(
+                    Self::search_switch(
+                        "W",
+                        with_key(strings.terminal_search_whole_word, "Alt+B"),
+                        self.search_options.whole_word,
+                        metrics,
+                        "terminal.search.whole_word",
+                        Self::toggle_whole_word,
+                        cx,
+                    )
+                    .shadow(part_ring(SearchPart::WholeWord)),
+                )
+                .child(
+                    Self::search_switch(
+                        "S",
+                        with_key(strings.terminal_search_selection, "Alt+S"),
+                        self.search_options.in_selection,
+                        metrics,
+                        "terminal.search.selection",
+                        Self::toggle_in_selection,
+                        cx,
+                    )
+                    .shadow(part_ring(SearchPart::Selection)),
+                )
+                .child(
+                    Self::search_switch(
+                        "↻",
+                        with_key(strings.terminal_search_wrap, "Alt+L"),
+                        self.search_options.wrap,
+                        metrics,
+                        "terminal.search.wrap",
+                        Self::toggle_wrap,
+                        cx,
+                    )
+                    .shadow(part_ring(SearchPart::Wrap)),
                 ),
         )
         .child(

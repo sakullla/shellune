@@ -1343,6 +1343,12 @@ pub struct Strings {
     pub terminal_search_case: &'static str,
     /// Switch: the query is a regular expression instead of literal text.
     pub terminal_search_regex: &'static str,
+    /// Switch: a match must stand on word boundaries.
+    pub terminal_search_whole_word: &'static str,
+    /// Switch: only search the current selection.
+    pub terminal_search_selection: &'static str,
+    /// Switch: stepping wraps around at the ends of the matches.
+    pub terminal_search_wrap: &'static str,
     /// Closes the history search.
     pub terminal_search_close: &'static str,
     /// The keys the bar answers while it holds the keyboard.
@@ -2048,8 +2054,11 @@ pub static ENGLISH: Strings = Strings {
     terminal_search_previous: "Previous match",
     terminal_search_case: "Match case",
     terminal_search_regex: "Regular expression",
+    terminal_search_whole_word: "Whole word",
+    terminal_search_selection: "Search in selection",
+    terminal_search_wrap: "Wrap around",
     terminal_search_close: "Close search",
-    terminal_search_keys: "Enter next · Shift+Enter previous · Esc close",
+    terminal_search_keys: "Enter next · Shift+Enter previous · ↑↓ history · Esc close",
     terminal_search_keyboard_terminal: "Keys go to the terminal",
     terminal_paste_title: "Confirm paste",
     terminal_paste_target: "Target session",
@@ -2709,8 +2718,11 @@ pub static CHINESE: Strings = Strings {
     terminal_search_previous: "上一个匹配",
     terminal_search_case: "区分大小写",
     terminal_search_regex: "正则表达式",
+    terminal_search_whole_word: "全词匹配",
+    terminal_search_selection: "仅在选区中查找",
+    terminal_search_wrap: "循环查找",
     terminal_search_close: "关闭搜索",
-    terminal_search_keys: "Enter 下一个 · Shift+Enter 上一个 · Esc 关闭",
+    terminal_search_keys: "Enter 下一个 · Shift+Enter 上一个 · ↑↓ 历史 · Esc 关闭",
     terminal_search_keyboard_terminal: "键盘已回到终端",
     terminal_paste_title: "确认粘贴",
     terminal_paste_target: "目标会话",

@@ -503,6 +503,13 @@ async fn escape_closes_only_the_topmost_layer_one_key_at_a_time(cx: &mut TestApp
     click(cx, "terminal.search");
     cx.simulate_input("needle");
     cx.run_until_parked();
+    // R2: Alt shortcuts toggle the new find switches from the query field.
+    cx.simulate_keystrokes("alt-b");
+    assert!(search_state_of(&pane, cx).whole_word);
+    cx.simulate_keystrokes("alt-s");
+    assert!(search_state_of(&pane, cx).in_selection);
+    cx.simulate_keystrokes("alt-l");
+    assert!(!search_state_of(&pane, cx).wrap);
     cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
     let before = sent_bytes(&pane, cx);
 

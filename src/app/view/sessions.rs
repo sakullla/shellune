@@ -532,6 +532,7 @@ impl ShelluneView {
             rows.push(MoreRow::Action(MoreAction::CommandHistory));
         }
         if self.pane_for(id).is_some() {
+            rows.push(MoreRow::Action(MoreAction::Composer));
             rows.push(MoreRow::Action(MoreAction::Broadcast));
         }
         rows.extend(submenu(MoreSubmenu::Logs));
@@ -694,6 +695,11 @@ impl ShelluneView {
                 "session.more.command_history",
                 Icon::Clock,
             ),
+            MoreAction::Composer => (
+                ops.composer_menu_entry,
+                "session.more.composer",
+                Icon::Pencil,
+            ),
             MoreAction::LogStart => (ux.terminal_log_start, "session.more.log_start", Icon::Play),
             MoreAction::LogStop => (ux.terminal_log_stop, "session.more.log_stop", Icon::Stop),
             MoreAction::LogHistory => (redesign.view_logs, "session.more.log_history", Icon::Clock),
@@ -772,6 +778,7 @@ impl ShelluneView {
             MoreAction::Broadcast => "broadcast.toggle",
             MoreAction::BottomDrawer => "drawer.toggle",
             MoreAction::CommandHistory => "history.open",
+            MoreAction::Composer => "terminal.command_composer",
             MoreAction::Split(SplitAxis::LeftRight) => "pane.split-right",
             MoreAction::Split(SplitAxis::TopBottom) => "pane.split-down",
             MoreAction::Close => "tab.close",
@@ -917,6 +924,14 @@ impl ShelluneView {
                     self.stop_inactive_line_senders(cx);
                 }
                 self.open_command_history_modal(cx);
+            }
+            MoreAction::Composer => {
+                if let Some(pane) = self.pane_for(id).cloned() {
+                    if self.workspace.layout_mut().focus_session(id) {
+                        self.active = Some(id);
+                    }
+                    pane.update(cx, |pane, cx| pane.toggle_composer(window, cx));
+                }
             }
             MoreAction::LogStart => self.start_session_log(id, cx),
             MoreAction::LogStop => self.stop_session_log(id, cx),
@@ -1541,6 +1556,8 @@ pub(super) enum MoreAction {
     Snippets,
     ToggleSnippetQuickBar,
     CommandHistory,
+    /// Toggle the terminal pane's command composer (R2).
+    Composer,
     LogStart,
     LogStop,
     LogHistory,
