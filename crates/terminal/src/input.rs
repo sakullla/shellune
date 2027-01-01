@@ -15,6 +15,204 @@
 
 use alacritty_terminal::term::TermMode;
 
+use crate::charset::{TerminalCharset, encode_charset_text};
+
+/// Which byte Backspace sends to the session (R2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BackspaceMode {
+    /// DEL (`0x7f`), the default every session had before the choice existed.
+    #[default]
+    Del,
+    /// BS (`0x08`).
+    Bs,
+}
+
+impl BackspaceMode {
+    /// Every choice, in the order a chooser shows them.
+    pub const ALL: [Self; 2] = [Self::Del, Self::Bs];
+
+    /// The stored name.
+    #[must_use]
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Del => "del",
+            Self::Bs => "bs",
+        }
+    }
+
+    /// Parses a stored or typed name; unknown names keep the default.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "bs" => Self::Bs,
+            _ => Self::Del,
+        }
+    }
+
+    /// Short label for a form control.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Del => "DEL",
+            Self::Bs => "BS",
+        }
+    }
+}
+
+/// What the Delete key sends (R2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DeleteMode {
+    /// The usual `ESC [ 3 ~` sequence, the default before the choice existed.
+    #[default]
+    Sequence,
+    /// DEL (`0x7f`).
+    Del,
+    /// BS (`0x08`).
+    Bs,
+}
+
+impl DeleteMode {
+    /// Every choice, in the order a chooser shows them.
+    pub const ALL: [Self; 3] = [Self::Sequence, Self::Del, Self::Bs];
+
+    /// The stored name.
+    #[must_use]
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Sequence => "default",
+            Self::Del => "del",
+            Self::Bs => "bs",
+        }
+    }
+
+    /// Parses a stored or typed name; unknown names keep the default.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "del" => Self::Del,
+            "bs" => Self::Bs,
+            _ => Self::Sequence,
+        }
+    }
+
+    /// Short label for a form control.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sequence => "ESC[3~",
+            Self::Del => "DEL",
+            Self::Bs => "BS",
+        }
+    }
+}
+
+/// What the Return key sends (R2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EnterMode {
+    /// A single carriage return (`\r`), the default before the choice existed.
+    #[default]
+    Cr,
+    /// A carriage return and line feed (`\r\n`).
+    CrLf,
+}
+
+impl EnterMode {
+    /// Every choice, in the order a chooser shows them.
+    pub const ALL: [Self; 2] = [Self::Cr, Self::CrLf];
+
+    /// The stored name.
+    #[must_use]
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Cr => "cr",
+            Self::CrLf => "crlf",
+        }
+    }
+
+    /// Parses a stored or typed name; unknown names keep the default.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "crlf" => Self::CrLf,
+            _ => Self::Cr,
+        }
+    }
+
+    /// Short label for a form control.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cr => "CR",
+            Self::CrLf => "CRLF",
+        }
+    }
+
+    /// The line break the terminal sends.
+    #[must_use]
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Cr => b"\r",
+            Self::CrLf => b"\r\n",
+        }
+    }
+}
+
+/// How one session encodes keys, text and line breaks (R2).
+///
+/// The default is exactly the byte behaviour every session had before per-host
+/// settings existed: UTF-8, DEL for Backspace, `ESC [ 3 ~` for Delete and CR for
+/// Enter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputPolicy {
+    /// The session's character encoding.
+    pub charset: TerminalCharset,
+    /// Which byte Backspace sends.
+    pub backspace: BackspaceMode,
+    /// What Delete sends.
+    pub delete: DeleteMode,
+    /// What Return sends.
+    pub enter: EnterMode,
+}
+
+impl InputPolicy {
+    /// Reads the optional host settings into one policy, keeping the defaults for
+    /// anything absent or unknown.
+    #[must_use]
+    pub fn from_names(
+        charset: Option<&str>,
+        backspace: Option<&str>,
+        delete: Option<&str>,
+        enter: Option<&str>,
+    ) -> Self {
+        Self {
+            charset: charset
+                .and_then(TerminalCharset::from_name)
+                .unwrap_or_default(),
+            backspace: backspace.map_or_else(BackspaceMode::default, BackspaceMode::from_name),
+            delete: delete.map_or_else(DeleteMode::default, DeleteMode::from_name),
+            enter: enter.map_or_else(EnterMode::default, EnterMode::from_name),
+        }
+    }
+
+    /// Encodes one key with this session's mappings.
+    #[must_use]
+    pub fn encode_key(self, key: Key, modifiers: KeyModifiers, mode: TermMode) -> Option<Vec<u8>> {
+        encode_key_with_policy(key, modifiers, mode, self)
+    }
+
+    /// Encodes typed or pasted text with this session's encoding and line endings.
+    #[must_use]
+    pub fn encode_text(self, text: &str) -> Vec<u8> {
+        encode_text_with_policy(text, self)
+    }
+
+    /// Encodes a paste with this session's encoding and line endings.
+    #[must_use]
+    pub fn encode_paste(self, text: &str, mode: TermMode) -> Vec<u8> {
+        encode_paste_with_policy(text, mode, self)
+    }
+}
+
 /// Modifier keys held during a key press.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyModifiers {
@@ -171,12 +369,23 @@ impl Key {
     }
 }
 
-/// The bytes a key press sends.
+/// The bytes a key press sends with the default input policy.
 ///
 /// `None` means the key produces no bytes here: a plain printable character, a
 /// combination reserved for a shell shortcut, or a key the terminal does not map.
 #[must_use]
 pub fn encode_key(key: Key, modifiers: KeyModifiers, mode: TermMode) -> Option<Vec<u8>> {
+    encode_key_with_policy(key, modifiers, mode, InputPolicy::default())
+}
+
+/// The bytes a key press sends under a session's own input policy (R2).
+#[must_use]
+pub fn encode_key_with_policy(
+    key: Key,
+    modifiers: KeyModifiers,
+    mode: TermMode,
+    policy: InputPolicy,
+) -> Option<Vec<u8>> {
     match key {
         Key::Character(character) => encode_character(character, modifiers),
         Key::Space => {
@@ -186,7 +395,7 @@ pub fn encode_key(key: Key, modifiers: KeyModifiers, mode: TermMode) -> Option<V
                 None
             }
         }
-        Key::Enter => Some(with_prefix(b"\r".to_vec(), modifiers)),
+        Key::Enter => Some(with_prefix(policy.enter.bytes().to_vec(), modifiers)),
         Key::Tab => {
             if modifiers.shift {
                 Some(b"\x1b[Z".to_vec())
@@ -197,7 +406,14 @@ pub fn encode_key(key: Key, modifiers: KeyModifiers, mode: TermMode) -> Option<V
             }
         }
         Key::Backspace => Some(with_prefix(
-            vec![if modifiers.control { 0x08 } else { 0x7f }],
+            vec![if modifiers.control {
+                0x08
+            } else {
+                match policy.backspace {
+                    BackspaceMode::Del => 0x7f,
+                    BackspaceMode::Bs => 0x08,
+                }
+            }],
             modifiers,
         )),
         Key::Escape => Some(vec![0x1b]),
@@ -208,7 +424,11 @@ pub fn encode_key(key: Key, modifiers: KeyModifiers, mode: TermMode) -> Option<V
         Key::Home => Some(home_end(b'H', modifiers, mode)),
         Key::End => Some(home_end(b'F', modifiers, mode)),
         Key::Insert => Some(tilde_key(2, modifiers)),
-        Key::Delete => Some(tilde_key(3, modifiers)),
+        Key::Delete => match policy.delete {
+            DeleteMode::Sequence => Some(tilde_key(3, modifiers)),
+            DeleteMode::Del => Some(with_prefix(vec![0x7f], modifiers)),
+            DeleteMode::Bs => Some(with_prefix(vec![0x08], modifiers)),
+        },
         Key::PageUp => Some(tilde_key(5, modifiers)),
         Key::PageDown => Some(tilde_key(6, modifiers)),
         Key::Function(number) => function_key(number, modifiers),
@@ -221,7 +441,13 @@ pub fn encode_key(key: Key, modifiers: KeyModifiers, mode: TermMode) -> Option<V
 /// character, so multi-line text is normalised before it is sent.
 #[must_use]
 pub fn encode_text(text: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(text.len());
+    encode_text_with_policy(text, InputPolicy::default())
+}
+
+/// Text typed through the text-input path under a session's own input policy (R2).
+#[must_use]
+pub fn encode_text_with_policy(text: &str, policy: InputPolicy) -> Vec<u8> {
+    let mut plain = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         match character {
@@ -230,16 +456,27 @@ pub fn encode_text(text: &str) -> Vec<u8> {
                 if characters.peek() == Some(&'\n') {
                     characters.next();
                 }
-                bytes.push(b'\r');
+                plain.push('\r');
             }
-            '\n' => bytes.push(b'\r'),
-            character => {
-                let mut buffer = [0u8; 4];
-                bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
-            }
+            '\n' => plain.push('\r'),
+            character => plain.push(character),
         }
     }
-    bytes
+    if policy.enter == EnterMode::CrLf {
+        // Every normalised line break becomes CRLF for a session that asked for it.
+        let mut normalized = String::with_capacity(plain.len() + 8);
+        let mut characters = plain.chars().peekable();
+        while let Some(character) = characters.next() {
+            if character == '\r' && characters.peek() != Some(&'\n') {
+                normalized.push('\r');
+                normalized.push('\n');
+            } else {
+                normalized.push(character);
+            }
+        }
+        return encode_charset_text(policy.charset, &normalized);
+    }
+    encode_charset_text(policy.charset, &plain)
 }
 
 /// Whether a paste must be confirmed before any byte is written.
@@ -287,7 +524,13 @@ pub fn paste_preview(text: &str, max_lines: usize) -> (usize, String) {
 /// mangles pasted code.
 #[must_use]
 pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
-    let body = encode_text(text);
+    encode_paste_with_policy(text, mode, InputPolicy::default())
+}
+
+/// Pasted text under a session's own input policy (R2).
+#[must_use]
+pub fn encode_paste_with_policy(text: &str, mode: TermMode, policy: InputPolicy) -> Vec<u8> {
+    let body = encode_text_with_policy(text, policy);
     if mode.contains(TermMode::BRACKETED_PASTE) {
         let mut bytes = b"\x1b[200~".to_vec();
         bytes.extend_from_slice(&body);
@@ -296,6 +539,24 @@ pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
     } else {
         body
     }
+}
+
+/// Converts line feeds received from a serial device to CRLF when asked (R2).
+///
+/// An existing CRLF pair is left as it is, so enabling the conversion never doubles
+/// the carriage return of a device that already sends both bytes.
+#[must_use]
+pub fn normalize_received_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+    let mut previous = None;
+    for &byte in bytes {
+        if byte == b'\n' && previous != Some(b'\r') {
+            out.push(b'\r');
+        }
+        out.push(byte);
+        previous = Some(byte);
+    }
+    out
 }
 
 fn encode_character(character: char, modifiers: KeyModifiers) -> Option<Vec<u8>> {
@@ -478,5 +739,35 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // Per-session mappings (R2): the default policy keeps every byte above,
+        // and a custom host policy changes only Backspace, Delete, Enter and text.
+        let policy = InputPolicy::default();
+        assert_eq!(policy.charset, TerminalCharset::Utf8);
+        for key in [Key::Backspace, Key::Delete, Key::Enter] {
+            assert_eq!(
+                encode_key_with_policy(key, NONE, normal, policy),
+                encode_key(key, NONE, normal)
+            );
+        }
+        let custom = InputPolicy::from_names(Some("gbk"), Some("bs"), Some("del"), Some("crlf"));
+        assert_eq!(
+            encode_key_with_policy(Key::Backspace, NONE, normal, custom),
+            Some(vec![0x08])
+        );
+        assert_eq!(
+            encode_key_with_policy(Key::Delete, NONE, normal, custom),
+            Some(vec![0x7f])
+        );
+        assert_eq!(
+            encode_key_with_policy(Key::Enter, NONE, normal, custom),
+            Some(b"\r\n".to_vec())
+        );
+        assert_eq!(
+            encode_text_with_policy("中\n", custom),
+            vec![0xd6, 0xd0, b'\r', b'\n']
+        );
+        assert_eq!(normalize_received_lf(b"a\nb\r\nc"), b"a\r\nb\r\nc");
+        crate::charset::tests::assert_charset_behaviour();
     }
 }

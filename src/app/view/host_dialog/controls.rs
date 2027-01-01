@@ -12,6 +12,10 @@ pub(in crate::app::view) enum HostSwitch {
     Reconnect,
     Transfer,
     Integration,
+    Charset,
+    Backspace,
+    Delete,
+    Enter,
 }
 
 impl HostSwitch {
@@ -24,6 +28,10 @@ impl HostSwitch {
             Self::Reconnect => "hosts.editor.auto_reconnect",
             Self::Transfer => "hosts.editor.protocol",
             Self::Integration => "hosts.editor.shell_integration",
+            Self::Charset => "hosts.field.charset",
+            Self::Backspace => "hosts.field.backspace",
+            Self::Delete => "hosts.field.delete",
+            Self::Enter => "hosts.field.enter",
         }
     }
 }
@@ -54,7 +62,7 @@ pub(in crate::app::view) struct HostEditorControls {
     pub(super) action_cursor: Cell<Option<usize>>,
     pub(super) discard: Cell<bool>,
     pub(super) diagnostics: ScrollHandle,
-    switches: [FocusHandle; 7],
+    switches: [FocusHandle; 11],
     switch_cursor: Cell<Option<(HostSwitch, usize)>>,
     revealed: Rc<Cell<Option<HostFocus>>>,
 }

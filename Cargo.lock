@@ -6743,6 +6743,7 @@ version = "0.11.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
+ "encoding_rs",
  "flate2",
  "libc",
  "png 0.18.1",

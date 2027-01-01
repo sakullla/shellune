@@ -313,6 +313,127 @@ async fn chinese_text_is_sent_as_utf8_and_composition_is_not_sent_early(cx: &mut
         "你好你好".as_bytes().to_vec(),
         "the committed text is sent and not repeated"
     );
+
+    // Default key mappings keep the bytes every session had before host settings (R2).
+    let before_default = cx.update(|_window, app| pane.read(app).sent().len());
+    for (key, bytes) in [
+        ("backspace", &b"\x7f"[..]),
+        ("delete", b"\x1b[3~"),
+        ("enter", b"\r"),
+    ] {
+        cx.simulate_keystrokes(key);
+        let sent = cx.update(|_window, app| pane.read(app).sent().to_vec());
+        assert!(
+            sent.ends_with(bytes),
+            "default {key} sends {bytes:?}, got {:?}",
+            &sent[before_default.min(sent.len())..]
+        );
+    }
+
+    // A host with GBK and custom key mappings decodes output and encodes input (R2).
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_input_policy(
+                shellune_terminal::InputPolicy::from_names(
+                    Some("gbk"),
+                    Some("bs"),
+                    Some("del"),
+                    Some("crlf"),
+                ),
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).charset()),
+        shellune_terminal::TerminalCharset::Gbk
+    );
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(&[0xd6, 0xd0, 0xce, 0xc4, b'\r', b'\n'], cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).visible_text())
+            .iter()
+            .any(|line| line == "中文"),
+        "GBK output is decoded into the grid"
+    );
+    let before_custom = cx.update(|_window, app| pane.read(app).sent().len());
+    cx.simulate_input("中");
+    let sent = cx.update(|_window, app| pane.read(app).sent().to_vec());
+    assert_eq!(
+        &sent[before_custom..],
+        &[0xd6, 0xd0],
+        "typed text is encoded in the session encoding"
+    );
+    for (key, bytes) in [
+        ("backspace", &b"\x08"[..]),
+        ("delete", b"\x7f"),
+        ("enter", b"\r\n"),
+    ] {
+        let before = cx.update(|_window, app| pane.read(app).sent().len());
+        cx.simulate_keystrokes(key);
+        let sent = cx.update(|_window, app| pane.read(app).sent().to_vec());
+        assert_eq!(
+            &sent[before.min(sent.len())..],
+            bytes,
+            "custom {key} sends {bytes:?}"
+        );
+    }
+
+    // Switching back at run time resets partial state and decodes the next bytes
+    // as UTF-8; already shown text stays as it is.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_charset(shellune_terminal::TerminalCharset::Gbk, cx);
+            pane.feed_for_test(&[0xd6], cx);
+            pane.set_charset(shellune_terminal::TerminalCharset::Utf8, cx);
+            pane.feed_for_test("文\r\n".as_bytes(), cx);
+        });
+    });
+    cx.run_until_parked();
+    let visible = cx.update(|_window, app| pane.read(app).visible_text());
+    assert!(
+        visible.iter().any(|line| line == "中文") && visible.iter().any(|line| line == "文"),
+        "switching encoding keeps old text and decodes new output: {visible:?}"
+    );
+    let before_utf8 = cx.update(|_window, app| pane.read(app).sent().len());
+    cx.simulate_input("文");
+    let sent = cx.update(|_window, app| pane.read(app).sent().to_vec());
+    assert_eq!(&sent[before_utf8..], "文".as_bytes());
+
+    // The terminal tools menu can switch the encoding of this session at run time (R2).
+    redraw(cx);
+    click(cx, "terminal.more");
+    redraw(cx);
+    assert!(cx.debug_bounds("terminal.more.charset.gbk").is_some());
+    click(cx, "terminal.more.charset.gbk");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).charset()),
+        shellune_terminal::TerminalCharset::Gbk
+    );
+
+    // A local shell whose encoding is not UTF-8 offers a top notice; the action
+    // repairs only this session and does not touch any saved preference (R2).
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_charset(shellune_terminal::TerminalCharset::Gbk, cx);
+            pane.show_local_charset_notice(cx);
+        });
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("terminal.charset_notice").is_some());
+    click(cx, "terminal.charset_fix");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).charset()),
+        shellune_terminal::TerminalCharset::Utf8
+    );
+    assert!(!cx.update(|_window, app| pane.read(app).charset_notice_visible()));
+    assert!(cx.debug_bounds("terminal.charset_notice").is_none());
 }
 
 #[gpui::test]
@@ -746,7 +867,11 @@ async fn broadcast_input_reaches_the_chosen_terminals_and_never_the_desktop(
     );
 
     // Across tabs, two connections to one host carry the numbers of the tab strip.
-    let host = HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("a valid host");
+    let mut host = HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("a valid host");
+    host.set_charset(Some("gbk"));
+    host.set_backspace_mode(Some("bs"));
+    host.set_delete_mode(Some("del"));
+    host.set_enter_mode(Some("crlf"));
     let mut scripts = Vec::new();
     let mut singles = Vec::new();
     for _ in 0..2 {
@@ -760,6 +885,22 @@ async fn broadcast_input_reaches_the_chosen_terminals_and_never_the_desktop(
         }));
         cx.run_until_parked();
     }
+    assert_eq!(
+        cx.update(|_window, app| {
+            view.read(app)
+                .pane_of(singles[0])
+                .expect("the SSH pane exists")
+                .read(app)
+                .input_policy()
+        }),
+        shellune_terminal::InputPolicy::from_names(
+            Some("gbk"),
+            Some("bs"),
+            Some("del"),
+            Some("crlf")
+        ),
+        "a pane created from a host uses that host's encoding and key mapping"
+    );
     focus_broadcast_pane(cx, &view, singles[1]);
     cx.simulate_keystrokes(&key);
     cx.run_until_parked();
@@ -873,6 +1014,21 @@ async fn kitty_images_read_local_files_only_in_a_local_pane(cx: &mut TestAppCont
     assert_eq!(
         scx.update(|_window, app| serial.read(app).stored_images_for_test()),
         (0, 0)
+    );
+    // A serial device may ask for received LF bytes to be shown as CRLF (R2).
+    assert!(!scx.update(|_window, app| serial.read(app).serial_receive_lf_as_crlf()));
+    scx.update(|_window, app| {
+        serial.update(app, |pane, cx| {
+            pane.set_serial_receive_lf_as_crlf(true);
+            pane.feed_live_for_test(b"one\ntwo", cx);
+        });
+    });
+    scx.run_until_parked();
+    let rows = scx.update(|_window, app| serial.read(app).visible_text());
+    assert_eq!(rows[0], "one");
+    assert_eq!(
+        rows[1], "two",
+        "received LF starts the next row at column zero"
     );
     // Pixels a remote program sends itself are still drawn.
     scx.update(|_window, app| {

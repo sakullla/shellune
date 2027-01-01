@@ -338,6 +338,44 @@ fn normalize_connection_tags(
     })
 }
 
+/// A stored terminal encoding choice (R2), kept small inside every host record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum HostCharsetChoice {
+    #[serde(rename = "gb18030")]
+    Gb18030,
+    #[serde(rename = "gbk")]
+    Gbk,
+    #[serde(rename = "big5")]
+    Big5,
+    #[serde(rename = "shift_jis")]
+    ShiftJis,
+    #[serde(rename = "latin1")]
+    Latin1,
+}
+
+/// A stored Backspace mapping choice (R2); DEL is the absent default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum HostBackspaceChoice {
+    #[serde(rename = "bs")]
+    Bs,
+}
+
+/// A stored Delete mapping choice (R2); `ESC [ 3 ~` is the absent default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum HostDeleteChoice {
+    #[serde(rename = "del")]
+    Del,
+    #[serde(rename = "bs")]
+    Bs,
+}
+
+/// A stored Enter mapping choice (R2); CR is the absent default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum HostEnterChoice {
+    #[serde(rename = "crlf")]
+    CrLf,
+}
+
 /// A saved SSH host.
 ///
 /// Fields are private so every mutation goes through a validating constructor or
@@ -494,6 +532,20 @@ pub struct HostConfig {
     /// Optional accent colour chosen for the host in the lists and tabs (R1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     color: Option<TabAccent>,
+    /// Optional terminal character encoding for sessions to this host (R2).
+    ///
+    /// Absent means UTF-8, which is what files written before the choice keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    charset: Option<HostCharsetChoice>,
+    /// Which byte Backspace sends: absent means DEL (`0x7f`) (R2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backspace_mode: Option<HostBackspaceChoice>,
+    /// Which byte Delete sends: absent means the usual `ESC [ 3 ~` (R2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delete_mode: Option<HostDeleteChoice>,
+    /// Which line break Enter sends: absent means CR (R2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enter_mode: Option<HostEnterChoice>,
 }
 
 /// The stored shape of a host.
@@ -575,6 +627,18 @@ struct HostConfigWire {
     /// Absent in files written before host colours existed.
     #[serde(default)]
     color: Option<TabAccent>,
+    /// Absent in files written before a host could choose an encoding.
+    #[serde(default)]
+    charset: Option<String>,
+    /// Absent in files written before a host could remap Backspace.
+    #[serde(default)]
+    backspace_mode: Option<String>,
+    /// Absent in files written before a host could remap Delete.
+    #[serde(default)]
+    delete_mode: Option<String>,
+    /// Absent in files written before a host could remap Enter.
+    #[serde(default)]
+    enter_mode: Option<String>,
 }
 
 impl TryFrom<HostConfigWire> for HostConfig {
@@ -648,7 +712,44 @@ impl TryFrom<HostConfigWire> for HostConfig {
             tags,
             notes,
             color: wire.color,
+            charset: normalize_host_charset(wire.charset),
+            backspace_mode: normalize_backspace_mode(wire.backspace_mode),
+            delete_mode: normalize_delete_mode(wire.delete_mode),
+            enter_mode: normalize_enter_mode(wire.enter_mode),
         })
+    }
+}
+
+fn normalize_host_charset(value: Option<String>) -> Option<HostCharsetChoice> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "gb18030" => Some(HostCharsetChoice::Gb18030),
+        "gbk" => Some(HostCharsetChoice::Gbk),
+        "big5" => Some(HostCharsetChoice::Big5),
+        "shift_jis" | "shiftjis" | "sjis" => Some(HostCharsetChoice::ShiftJis),
+        "latin1" | "latin-1" | "iso-8859-1" => Some(HostCharsetChoice::Latin1),
+        _ => None,
+    }
+}
+
+fn normalize_backspace_mode(value: Option<String>) -> Option<HostBackspaceChoice> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "bs" => Some(HostBackspaceChoice::Bs),
+        _ => None,
+    }
+}
+
+fn normalize_delete_mode(value: Option<String>) -> Option<HostDeleteChoice> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "del" => Some(HostDeleteChoice::Del),
+        "bs" => Some(HostDeleteChoice::Bs),
+        _ => None,
+    }
+}
+
+fn normalize_enter_mode(value: Option<String>) -> Option<HostEnterChoice> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "crlf" => Some(HostEnterChoice::CrLf),
+        _ => None,
     }
 }
 
@@ -721,6 +822,10 @@ impl HostConfig {
             tags: Vec::new(),
             notes: None,
             color: None,
+            charset: None,
+            backspace_mode: None,
+            delete_mode: None,
+            enter_mode: None,
         })
     }
 
@@ -770,6 +875,10 @@ impl HostConfig {
             tags: Vec::new(),
             notes: None,
             color: None,
+            charset: None,
+            backspace_mode: None,
+            delete_mode: None,
+            enter_mode: None,
         })
     }
 
@@ -1294,7 +1403,13 @@ impl HostConfig {
     /// Whether the record uses anything only a format 3 host file can hold (R6).
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
-        !self.tags.is_empty() || self.notes.is_some() || self.color.is_some()
+        !self.tags.is_empty()
+            || self.notes.is_some()
+            || self.color.is_some()
+            || self.charset.is_some()
+            || self.backspace_mode.is_some()
+            || self.delete_mode.is_some()
+            || self.enter_mode.is_some()
     }
 
     /// Optional free-form multi-line notes, shown on hover (R1).
@@ -1326,6 +1441,60 @@ impl HostConfig {
     /// Sets or clears this host's accent colour (R1).
     pub fn set_color(&mut self, color: Option<TabAccent>) {
         self.color = color;
+    }
+
+    /// The terminal encoding chosen for this host, or `None` for UTF-8 (R2).
+    #[must_use]
+    pub fn charset(&self) -> Option<&'static str> {
+        self.charset.map(|choice| match choice {
+            HostCharsetChoice::Gb18030 => "gb18030",
+            HostCharsetChoice::Gbk => "gbk",
+            HostCharsetChoice::Big5 => "big5",
+            HostCharsetChoice::ShiftJis => "shift_jis",
+            HostCharsetChoice::Latin1 => "latin1",
+        })
+    }
+
+    /// Sets or clears the terminal encoding. UTF-8 and unknown names clear it, so
+    /// records written before the field existed stay byte-identical (R2).
+    pub fn set_charset(&mut self, charset: Option<&str>) {
+        self.charset = normalize_host_charset(charset.map(str::to_owned));
+    }
+
+    /// Which byte Backspace sends, or `None` for DEL (`0x7f`) (R2).
+    #[must_use]
+    pub fn backspace_mode(&self) -> Option<&'static str> {
+        self.backspace_mode.map(|_| "bs")
+    }
+
+    /// Chooses which byte Backspace sends (R2).
+    pub fn set_backspace_mode(&mut self, mode: Option<&str>) {
+        self.backspace_mode = normalize_backspace_mode(mode.map(str::to_owned));
+    }
+
+    /// Which byte Delete sends, or `None` for the usual `ESC [ 3 ~` (R2).
+    #[must_use]
+    pub fn delete_mode(&self) -> Option<&'static str> {
+        self.delete_mode.map(|choice| match choice {
+            HostDeleteChoice::Del => "del",
+            HostDeleteChoice::Bs => "bs",
+        })
+    }
+
+    /// Chooses which byte Delete sends (R2).
+    pub fn set_delete_mode(&mut self, mode: Option<&str>) {
+        self.delete_mode = normalize_delete_mode(mode.map(str::to_owned));
+    }
+
+    /// Which line break Enter sends, or `None` for CR (R2).
+    #[must_use]
+    pub fn enter_mode(&self) -> Option<&'static str> {
+        self.enter_mode.map(|_| "crlf")
+    }
+
+    /// Chooses which line break Enter sends (R2).
+    pub fn set_enter_mode(&mut self, mode: Option<&str>) {
+        self.enter_mode = normalize_enter_mode(mode.map(str::to_owned));
     }
 
     /// The tags attached to this host, in saved order (R6).
@@ -2723,6 +2892,11 @@ pub struct SerialConfig {
     /// Optional tags for filtering and organization (R3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+    /// Whether received LF bytes are shown as CRLF (R2).
+    ///
+    /// Off by default so a binary protocol and an untouched record keep their bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    receive_lf_as_crlf: bool,
 }
 
 /// The stored shape of a serial connection.
@@ -2763,6 +2937,9 @@ struct SerialConfigWire {
     /// Absent in format 1 and format 2 files.
     #[serde(default)]
     tags: Vec<String>,
+    /// Absent in files written before received line feeds could be converted (R2).
+    #[serde(default)]
+    receive_lf_as_crlf: bool,
 }
 
 fn default_baud() -> u32 {
@@ -2798,6 +2975,7 @@ impl TryFrom<SerialConfigWire> for SerialConfig {
             login_script: wire.login_script,
             triggers: wire.triggers,
             tags: normalize_connection_tags(wire.tags)?,
+            receive_lf_as_crlf: wire.receive_lf_as_crlf,
         })
     }
 }
@@ -2829,6 +3007,7 @@ impl SerialConfig {
             login_script: Vec::new(),
             triggers: Vec::new(),
             tags: Vec::new(),
+            receive_lf_as_crlf: false,
         })
     }
 
@@ -3015,6 +3194,17 @@ impl SerialConfig {
         self.newline = (newline != SerialNewline::AsTyped).then_some(newline);
     }
 
+    /// Whether an LF received from the device is displayed as CRLF (R2).
+    #[must_use]
+    pub fn receive_lf_as_crlf(&self) -> bool {
+        self.receive_lf_as_crlf
+    }
+
+    /// Chooses whether received LF bytes are converted to CRLF (R2).
+    pub fn set_receive_lf_as_crlf(&mut self, receive: bool) {
+        self.receive_lf_as_crlf = receive;
+    }
+
     /// Sets or clears the grouping label.
     pub fn set_group(&mut self, group: Option<impl Into<String>>) {
         self.group = normalize_optional_text(group.map(Into::into));
@@ -3090,7 +3280,7 @@ impl SerialConfig {
     /// Whether this record uses a field only a format 3 host book can hold (R3).
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
-        !self.tags.is_empty()
+        !self.tags.is_empty() || self.receive_lf_as_crlf
     }
 }
 
@@ -4900,7 +5090,49 @@ mod sign_in_tests {
         .expect("old records read");
         assert_eq!(old.notes(), None);
         assert_eq!(old.color(), None);
+        assert_eq!(old.charset(), None);
+        assert_eq!(old.backspace_mode(), None);
+        assert_eq!(old.delete_mode(), None);
+        assert_eq!(old.enter_mode(), None);
         assert!(!old.needs_format_v3());
+
+        // Terminal encoding and key mapping are optional, normalize defaults away and
+        // round-trip through the stored record (R2).
+        let mut terminal = host();
+        terminal.set_charset(Some("GBK"));
+        terminal.set_backspace_mode(Some("bs"));
+        terminal.set_delete_mode(Some("del"));
+        terminal.set_enter_mode(Some("crlf"));
+        assert_eq!(terminal.charset(), Some("gbk"));
+        assert_eq!(terminal.backspace_mode(), Some("bs"));
+        assert_eq!(terminal.delete_mode(), Some("del"));
+        assert_eq!(terminal.enter_mode(), Some("crlf"));
+        assert!(terminal.needs_format_v3());
+        let stored = serde_json::to_value(&terminal).expect("encodes");
+        assert_eq!(stored["charset"], "gbk");
+        assert_eq!(stored["backspace_mode"], "bs");
+        assert_eq!(stored["delete_mode"], "del");
+        assert_eq!(stored["enter_mode"], "crlf");
+        let read: HostConfig = serde_json::from_value(stored).expect("reads");
+        assert_eq!(read.charset(), Some("gbk"));
+        assert_eq!(read.backspace_mode(), Some("bs"));
+        assert_eq!(read.delete_mode(), Some("del"));
+        assert_eq!(read.enter_mode(), Some("crlf"));
+        terminal.set_charset(Some("utf-8"));
+        terminal.set_backspace_mode(Some("del"));
+        terminal.set_delete_mode(Some("default"));
+        terminal.set_enter_mode(Some("cr"));
+        assert_eq!(terminal.charset(), None);
+        assert_eq!(terminal.backspace_mode(), None);
+        assert_eq!(terminal.delete_mode(), None);
+        assert_eq!(terminal.enter_mode(), None);
+        assert!(!terminal.needs_format_v3());
+        let mut serial = SerialConfig::new("console", "COM3").expect("serial");
+        assert!(!serial.receive_lf_as_crlf());
+        assert!(!serial.needs_format_v3());
+        serial.set_receive_lf_as_crlf(true);
+        assert!(serial.receive_lf_as_crlf());
+        assert!(serial.needs_format_v3());
 
         let mut groups = GroupBook::new();
         let prod = GroupPath::parse("Prod").expect("path");
@@ -5357,6 +5589,16 @@ mod connection_tests {
             ("vnc", "credential_id", json!(CredentialId::new()), None),
             ("vnc", "group_path", json!("Prod/East"), None),
             ("serial", "newline", json!("crlf"), Some(json!("as_typed"))),
+            (
+                "serial",
+                "receive_lf_as_crlf",
+                json!(true),
+                Some(json!(false)),
+            ),
+            ("ssh", "charset", json!("gbk"), None),
+            ("ssh", "backspace_mode", json!("bs"), None),
+            ("ssh", "delete_mode", json!("del"), None),
+            ("ssh", "enter_mode", json!("crlf"), None),
             ("telnet", "tags", json!(["core-net"]), Some(json!([]))),
         ];
         let mut failures = Vec::new();

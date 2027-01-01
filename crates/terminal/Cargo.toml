@@ -28,6 +28,9 @@ shellune-core = { path = "../core" }
 alacritty_terminal = { workspace = true }
 portable-pty = { workspace = true }
 regex = { workspace = true }
+# Decoding legacy terminal encodings (GB18030, GBK, Big5, Shift_JIS) before the
+# UTF-8 grid parser and encoding typed text back for a session (R2).
+encoding_rs = "0.8.44"
 smol_str = { version = "0.2.2", default-features = false }
 serde = { workspace = true }
 thiserror = { workspace = true }

@@ -697,7 +697,10 @@ fn lost_session_commands_stay_unknown_across_ssh_local_close_and_serial(
 
     // 3) Reopened serial line keeps its terminal while leaving the lost command unknown.
     let dir = TempDir::new("t8-history-serial");
-    let record = serial_record("bench", "COM3");
+    let mut record = serial_record("bench", "COM3");
+    if let shellune_core::ConnectionRecord::Serial(config) = &mut record {
+        config.set_receive_lf_as_crlf(true);
+    }
     let mut book = HostBook::new();
     book.insert_connection(record.clone()).expect("saved");
     dir.store().save(&book).expect("the book saves");
@@ -712,6 +715,10 @@ fn lost_session_commands_stay_unknown_across_ssh_local_close_and_serial(
     cx.run_until_parked();
     submit_reviewed(cx, &view, id, "sleep 100");
     let pane = terminal_of(cx, &view, id);
+    assert!(
+        cx.update(|_w, app| pane.read(app).serial_receive_lf_as_crlf()),
+        "the saved serial record's received-LF setting reaches the pane"
+    );
     let (link, _device, _peer) = scripted_serial();
     cx.update(|_w, app| {
         view.update(app, |view, cx| {

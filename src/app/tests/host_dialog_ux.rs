@@ -291,6 +291,11 @@ async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut Tes
     );
     click(vcx, "hosts.color.iris");
     assert!(vcx.debug_bounds("hosts.color.random").is_some());
+    click(vcx, "hosts.editor.tab.network");
+    click(vcx, "hosts.field.charset.gbk");
+    click(vcx, "hosts.field.backspace.bs");
+    click(vcx, "hosts.field.delete.del");
+    click(vcx, "hosts.field.enter.crlf");
     click(vcx, "hosts.save");
     vcx.run_until_parked();
 
@@ -299,6 +304,10 @@ async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut Tes
         .expect("the host stays saved");
     assert_eq!(saved.notes(), Some("Line one\nLine two"));
     assert_eq!(saved.color(), Some(shellune_core::TabAccent::Iris));
+    assert_eq!(saved.charset(), Some("gbk"));
+    assert_eq!(saved.backspace_mode(), Some("bs"));
+    assert_eq!(saved.delete_mode(), Some("del"));
+    assert_eq!(saved.enter_mode(), Some("crlf"));
     let reloaded = HostStore::at(dir.path()).load().expect("reload hosts");
     assert_eq!(
         reloaded.host(id).and_then(HostConfig::notes),
@@ -307,6 +316,19 @@ async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut Tes
     assert_eq!(
         reloaded.host(id).and_then(HostConfig::color),
         Some(shellune_core::TabAccent::Iris)
+    );
+    assert_eq!(reloaded.host(id).and_then(HostConfig::charset), Some("gbk"));
+    assert_eq!(
+        reloaded.host(id).and_then(HostConfig::backspace_mode),
+        Some("bs")
+    );
+    assert_eq!(
+        reloaded.host(id).and_then(HostConfig::delete_mode),
+        Some("del")
+    );
+    assert_eq!(
+        reloaded.host(id).and_then(HostConfig::enter_mode),
+        Some("crlf")
     );
 
     redraw(vcx);
@@ -331,6 +353,17 @@ async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut Tes
     let session = vcx
         .update(|_, app| view.read(app).open_tabs().last().copied())
         .expect("a tab opened");
+    let policy = vcx.update(|_, app| {
+        view.read(app)
+            .pane_of(session)
+            .map(|pane| pane.read(app).input_policy())
+    });
+    if let Some(policy) = policy {
+        assert_eq!(policy.charset, shellune_terminal::TerminalCharset::Gbk);
+        assert_eq!(policy.backspace, shellune_terminal::BackspaceMode::Bs);
+        assert_eq!(policy.delete, shellune_terminal::DeleteMode::Del);
+        assert_eq!(policy.enter, shellune_terminal::EnterMode::CrLf);
+    }
     let accent = vcx.update(|_, app| {
         let view = view.read(app);
         let tab = view.workspace().tab_of_session(session).expect("tab id");

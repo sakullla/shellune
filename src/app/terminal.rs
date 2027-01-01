@@ -42,11 +42,12 @@ use shellune_terminal::highlight::{LinkRefusal, is_openable_http_url, osc8_targe
 use shellune_terminal::shell::ShellEnvironmentNote;
 use shellune_terminal::{
     BlockFilter, BlockStatus, CellSize, CommandBlock, CommandBlockId, CopyPart, CursorShape,
-    DetectedLink, ExitReport, GridSize, Key, KeyModifiers, LocalSession, MouseAction,
+    DetectedLink, ExitReport, GridSize, InputPolicy, Key, KeyModifiers, LocalSession, MouseAction,
     MouseButton as TerminalMouseButton, MouseModifiers, PtyEvent, RenderedCell, RerunCheck, Rgb,
-    SelectionType, ShownPalette, Side, Snapshot, TermMode, TerminalCore, TerminalEffects,
-    encode_alternate_scroll, encode_key, encode_mouse, encode_paste, encode_text, grid_for,
-    mouse_reporting, palette, paste_needs_confirmation, sanitize_font_size, step_font_size,
+    SelectionType, ShownPalette, Side, Snapshot, TermMode, TerminalCharset, TerminalCore,
+    TerminalEffects, encode_alternate_scroll, encode_key_with_policy, encode_mouse,
+    encode_paste_with_policy, encode_text_with_policy, grid_for, mouse_reporting,
+    normalize_received_lf, palette, paste_needs_confirmation, sanitize_font_size, step_font_size,
 };
 use shellune_terminal::{
     FinishedCommand, LinkKind, LogFormat, LogReport, ProgramNotice, SessionLog,
@@ -2708,6 +2709,12 @@ pub struct TerminalPane {
     /// change, and a note that disappeared would leave the user with an unexplained
     /// locale or an unexplained missing program.
     environment_notes: Vec<ShellEnvironmentNote>,
+    /// The session encoding and key mapping in force (R2).
+    input_policy: InputPolicy,
+    /// Whether the local shell's non-UTF-8 locale should offer a session-only repair (R2).
+    charset_notice: bool,
+    /// Whether received serial LF bytes are shown as CRLF (R2).
+    serial_receive_lf_as_crlf: bool,
     /// What a serial pane remembers beside its session (R21).
     ///
     /// Kept in the pane rather than in [`SerialLink`] because it outlives the port: the
@@ -3996,6 +4003,19 @@ enum ToolCommand {
     FontDecrease,
     FontIncrease,
     FontReset,
+    Charset(TerminalCharset),
+}
+
+/// Stable selector of one encoding row in the terminal tools menu (R2).
+fn charset_menu_selector(charset: TerminalCharset) -> &'static str {
+    match charset {
+        TerminalCharset::Utf8 => "terminal.more.charset.utf8",
+        TerminalCharset::Gb18030 => "terminal.more.charset.gb18030",
+        TerminalCharset::Gbk => "terminal.more.charset.gbk",
+        TerminalCharset::Big5 => "terminal.more.charset.big5",
+        TerminalCharset::ShiftJis => "terminal.more.charset.shift_jis",
+        TerminalCharset::Latin1 => "terminal.more.charset.latin1",
+    }
 }
 
 /// One control of a terminal's font row in a menu.
@@ -4086,6 +4106,29 @@ struct ActiveLog {
     _tick: gpui::Task<()>,
 }
 
+/// Whether a local shell's inherited locale asks for a repair notice (R2).
+///
+/// The note the shell environment already recorded is the first evidence; on the
+/// platforms that do not probe a login environment, the process locale is checked
+/// with the same rule the shell startup uses.
+fn local_charset_repair_needed(
+    notes: &[ShellEnvironmentNote],
+    variables: &[(String, String)],
+) -> bool {
+    if notes.contains(&ShellEnvironmentNote::LocaleReplaced) {
+        return true;
+    }
+    shellune_terminal::shell::plan_locale(&|key| {
+        variables
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(key).ok())
+    })
+    .replaced
+}
+
 impl TerminalPane {
     /// Wraps a local process after its PTY has opened on the background executor.
     #[allow(clippy::too_many_arguments)]
@@ -4108,6 +4151,8 @@ impl TerminalPane {
             font_size,
         );
         let environment_notes = session.environment().notes().to_vec();
+        let charset_notice =
+            local_charset_repair_needed(&environment_notes, session.environment().variables());
         let mut pane = Self {
             tag,
             core,
@@ -4261,8 +4306,14 @@ impl TerminalPane {
             program_title: None,
             title_changed: false,
             environment_notes,
+            input_policy: InputPolicy::default(),
+            charset_notice: false,
+            serial_receive_lf_as_crlf: false,
             serial: None,
         };
+        if charset_notice {
+            pane.show_local_charset_notice(cx);
+        }
         pane.start_polling(cx);
         pane
     }
@@ -4445,6 +4496,9 @@ impl TerminalPane {
             program_title: None,
             title_changed: false,
             environment_notes: Vec::new(),
+            input_policy: InputPolicy::default(),
+            charset_notice: false,
+            serial_receive_lf_as_crlf: false,
             serial: None,
         };
         pane.start_polling(cx);
@@ -4629,6 +4683,9 @@ impl TerminalPane {
             program_title: None,
             title_changed: false,
             environment_notes: Vec::new(),
+            input_policy: InputPolicy::default(),
+            charset_notice: false,
+            serial_receive_lf_as_crlf: false,
             serial: None,
         };
         pane.start_polling(cx);
@@ -4810,10 +4867,84 @@ impl TerminalPane {
             program_title: None,
             title_changed: false,
             environment_notes: Vec::new(),
+            input_policy: InputPolicy::default(),
+            charset_notice: false,
+            serial_receive_lf_as_crlf: false,
             serial: None,
         };
         pane.start_polling(cx);
         pane
+    }
+
+    /// The input policy this pane encodes keys and text with (R2).
+    #[must_use]
+    pub fn input_policy(&self) -> InputPolicy {
+        self.input_policy
+    }
+
+    /// The character encoding this pane decodes session output with (R2).
+    #[must_use]
+    pub fn charset(&self) -> TerminalCharset {
+        self.input_policy.charset
+    }
+
+    /// Replaces the session input policy, resetting the decoder state when the
+    /// encoding changes so the next bytes are decoded with the new choice (R2).
+    pub fn set_input_policy(&mut self, policy: InputPolicy, cx: &mut Context<Self>) {
+        if self.input_policy == policy {
+            return;
+        }
+        let charset_changed = self.input_policy.charset != policy.charset;
+        self.input_policy = policy;
+        if charset_changed {
+            self.core.set_charset(policy.charset);
+        }
+        self.charset_notice = false;
+        cx.notify();
+    }
+
+    /// Switches the session encoding at run time (R2).
+    pub fn set_charset(&mut self, charset: TerminalCharset, cx: &mut Context<Self>) {
+        let mut policy = self.input_policy();
+        policy.charset = charset;
+        self.set_input_policy(policy, cx);
+    }
+
+    /// Whether the local-shell encoding notice is shown (R2).
+    #[must_use]
+    pub fn charset_notice_visible(&self) -> bool {
+        self.charset_notice
+    }
+
+    /// Shows the local-shell encoding notice for a session (R2).
+    pub fn show_local_charset_notice(&mut self, cx: &mut Context<Self>) {
+        if !self.charset_notice {
+            self.charset_notice = true;
+            cx.notify();
+        }
+    }
+
+    /// Repairs only this session by switching it to UTF-8 and discarding any
+    /// incomplete legacy sequence, without changing any saved setting (R2).
+    pub fn repair_charset_current_session(&mut self, cx: &mut Context<Self>) {
+        let mut policy = self.input_policy;
+        policy.charset = TerminalCharset::Utf8;
+        self.input_policy = policy;
+        self.core.set_charset(TerminalCharset::Utf8);
+        self.charset_notice = false;
+        cx.notify();
+    }
+
+    /// Whether received serial LF bytes are converted to CRLF (R2).
+    #[cfg(test)]
+    #[must_use]
+    pub fn serial_receive_lf_as_crlf(&self) -> bool {
+        self.serial_receive_lf_as_crlf
+    }
+
+    /// Chooses whether received serial LF bytes are converted to CRLF (R2).
+    pub fn set_serial_receive_lf_as_crlf(&mut self, receive: bool) {
+        self.serial_receive_lf_as_crlf = receive;
     }
 
     /// Returns the currently active serial device path for this pane, if any (R11).
@@ -5016,6 +5147,9 @@ impl TerminalPane {
             program_title: None,
             title_changed: false,
             environment_notes: Vec::new(),
+            input_policy: InputPolicy::default(),
+            charset_notice: false,
+            serial_receive_lf_as_crlf: false,
             serial: None,
         };
         pane.start_polling(cx);
@@ -5287,6 +5421,9 @@ impl TerminalPane {
             program_title: None,
             title_changed: false,
             environment_notes: Vec::new(),
+            input_policy: InputPolicy::default(),
+            charset_notice: false,
+            serial_receive_lf_as_crlf: false,
             serial: Some(SerialPane::with_format(
                 device, settings, local_echo, newline,
             )),
@@ -5887,6 +6024,9 @@ impl TerminalPane {
             program_title: None,
             title_changed: false,
             environment_notes: Vec::new(),
+            input_policy: InputPolicy::default(),
+            charset_notice: false,
+            serial_receive_lf_as_crlf: false,
             serial: None,
         }
     }
@@ -6769,6 +6909,11 @@ impl TerminalPane {
         while !events.is_empty() {
             for event in coalesce_output(events) {
                 if let SourceEvent::Data(bytes) = event {
+                    let bytes = if self.serial.is_some() && self.serial_receive_lf_as_crlf {
+                        normalize_received_lf(&bytes)
+                    } else {
+                        bytes
+                    };
                     if streaming_text && bytes.contains(&0x1b) {
                         streaming_text = false;
                     }
@@ -6865,6 +7010,11 @@ impl TerminalPane {
     fn handle_event(&mut self, event: SourceEvent, cx: &mut Context<Self>) -> bool {
         match event {
             SourceEvent::Data(bytes) => {
+                let bytes = if self.serial.is_some() && self.serial_receive_lf_as_crlf {
+                    normalize_received_lf(&bytes)
+                } else {
+                    bytes
+                };
                 let bytes = self.inband_output(&bytes, cx);
                 self.feed_output(&bytes, cx);
                 self.state.accepts_input()
@@ -7412,7 +7562,9 @@ impl TerminalPane {
         if self.protocol_input_barrier() {
             return false;
         }
-        let bytes = text.expose().as_bytes();
+        let encoded =
+            shellune_terminal::encode_charset_text(self.input_policy.charset, text.expose());
+        let bytes = encoded.as_slice();
         let Some(serial) = self.serial.as_ref() else {
             let accepted = self.write(bytes, cx);
             if accepted {
@@ -8179,8 +8331,10 @@ impl TerminalPane {
                     // Consume any control, alt, navigation or function key so it can
                     // never fall through to the shell. Plain printable characters stay
                     // un-stopped so GPUI's input handler commits them into the query.
-                    let encoded = Key::from_name(&keystroke.key)
-                        .is_some_and(|key| encode_key(key, modifiers, self.core.mode()).is_some());
+                    let encoded = Key::from_name(&keystroke.key).is_some_and(|key| {
+                        encode_key_with_policy(key, modifiers, self.core.mode(), self.input_policy)
+                            .is_some()
+                    });
                     if modifiers.control || modifiers.alt || encoded {
                         cx.stop_propagation();
                     }
@@ -8329,7 +8483,8 @@ impl TerminalPane {
         {
             if keystroke.key == "right" {
                 let text = suffix.to_owned();
-                self.write_input(text.as_bytes(), cx);
+                let bytes = encode_text_with_policy(&text, self.input_policy);
+                self.write_input(&bytes, cx);
                 // What the suggestion typed here is typed into the other members as
                 // text: their own histories would complete something else (R1).
                 self.offer_broadcast(BroadcastInput::Text(text), cx);
@@ -8341,7 +8496,8 @@ impl TerminalPane {
             return;
         }
         if let Some(key) = Key::from_name(&keystroke.key)
-            && let Some(bytes) = encode_key(key, modifiers, self.core.mode())
+            && let Some(bytes) =
+                encode_key_with_policy(key, modifiers, self.core.mode(), self.input_policy)
         {
             self.write_input(&bytes, cx);
             // The key itself, not these bytes, is what the other members receive: each
@@ -8401,13 +8557,14 @@ impl TerminalPane {
                     platform: keystroke.modifiers.platform,
                 };
                 if let Some(key) = Key::from_name(&keystroke.key)
-                    && let Some(bytes) = encode_key(key, modifiers, self.core.mode())
+                    && let Some(bytes) =
+                        encode_key_with_policy(key, modifiers, self.core.mode(), self.input_policy)
                 {
                     self.write_input(&bytes, cx);
                 }
             }
             BroadcastInput::Text(text) => {
-                let bytes = encode_text(text);
+                let bytes = encode_text_with_policy(text, self.input_policy);
                 self.write_input(&bytes, cx);
             }
             BroadcastInput::Paste(text) => {
@@ -8423,7 +8580,8 @@ impl TerminalPane {
 
     /// Sends text to the program as if it had been typed.
     pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.write_input(text.as_bytes(), cx);
+        let bytes = encode_text_with_policy(text, self.input_policy);
+        self.write_input(&bytes, cx);
     }
 
     /// Turns the colouring of addresses, links and failures in plain output on or off.
@@ -9140,6 +9298,49 @@ impl TerminalPane {
     }
 
     /// Progress banner above the terminal grid while sending a multi-line snippet line by line (R6).
+    /// The top strip that offers to repair only this local session's encoding (R2).
+    fn charset_notice_strip(&self, metrics: Metrics, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if !self.charset_notice_visible() {
+            return None;
+        }
+        let ux = crate::app::copy::ux_for(self.locale);
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(metrics.scale(spacing::TIGHT))
+                .px(metrics.scale(spacing::BASE))
+                .py(metrics.scale(spacing::HALF))
+                .bg(theme::swatch(shell_palette::CHROME))
+                .border_b_1()
+                .border_color(theme::faded(theme::swatch(shell_palette::BORDER), 0.8))
+                .text_size(metrics.caption_size())
+                .debug_selector(|| "terminal.charset_notice".to_owned())
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .flex_1()
+                        .text_color(Tone::Warning.text())
+                        .child(ux.terminal_charset_notice),
+                )
+                .child(
+                    components::compact_button(
+                        ux.terminal_charset_fix,
+                        components::Variant::Ghost,
+                        metrics,
+                    )
+                    .id("terminal.charset_fix")
+                    .debug_selector(|| "terminal.charset_fix".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.repair_charset_current_session(cx);
+                    })),
+                ),
+        )
+    }
+
     fn line_sender_strip(&self, metrics: Metrics, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let (sent, total) = self.line_sender_progress()?;
         let ops = crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(self.locale);
@@ -9355,7 +9556,8 @@ impl TerminalPane {
         if candidate.insert_suffix.is_empty() {
             return false;
         }
-        self.write_input(candidate.insert_suffix.as_bytes(), cx);
+        let bytes = encode_text_with_policy(&candidate.insert_suffix, self.input_policy);
+        self.write_input(&bytes, cx);
         self.offer_broadcast(BroadcastInput::Text(candidate.insert_suffix), cx);
         true
     }
@@ -9510,7 +9712,8 @@ impl TerminalPane {
                             cx.stop_propagation();
                             this.clear_path_completion();
                             if !suffix.is_empty() {
-                                this.write_input(suffix.as_bytes(), cx);
+                                let bytes = encode_text_with_policy(&suffix, this.input_policy);
+                                this.write_input(&bytes, cx);
                                 this.offer_broadcast(BroadcastInput::Text(suffix.clone()), cx);
                             }
                             cx.notify();
@@ -9833,7 +10036,7 @@ impl TerminalPane {
     }
 
     fn write_paste(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        let bytes = encode_paste(text, self.core.mode());
+        let bytes = encode_paste_with_policy(text, self.core.mode(), self.input_policy);
         self.write_input(&bytes, cx)
     }
 
@@ -9849,16 +10052,18 @@ impl TerminalPane {
     /// bracketed paste send the bracketed paste payload first and `\r` in a separate
     /// write while recording one logical submission.
     fn write_snippet(&mut self, text: &str, execute: bool, cx: &mut Context<Self>) -> bool {
+        let enter = self.input_policy.enter.bytes().to_vec();
         if execute {
             let clean_single_line =
                 !text.contains(['\r', '\n']) && !text.bytes().any(|b| b < 0x20 || b == 0x7f);
             if clean_single_line {
-                let mut bytes = shellune_terminal::encode_text(text);
-                bytes.push(b'\r');
+                let mut bytes = encode_text_with_policy(text, self.input_policy);
+                bytes.extend_from_slice(&enter);
                 return self.write_input(&bytes, cx);
             }
             if self.core.mode().contains(TermMode::BRACKETED_PASTE) && self.serial.is_none() {
-                let paste_bytes = encode_paste(text, self.core.mode());
+                let paste_bytes =
+                    encode_paste_with_policy(text, self.core.mode(), self.input_policy);
                 if paste_bytes.is_empty() || !self.state.accepts_input() {
                     return false;
                 }
@@ -9869,19 +10074,19 @@ impl TerminalPane {
                 if self.protocol_input_barrier() {
                     return false;
                 }
-                let accepted = self.write(&paste_bytes, cx) && self.write(b"\r", cx);
+                let accepted = self.write(&paste_bytes, cx) && self.write(&enter, cx);
                 if accepted {
                     let mut combined = paste_bytes;
-                    combined.push(b'\r');
+                    combined.extend_from_slice(&enter);
                     self.record_accepted_input(&combined);
                     self.core.note_command_input(&combined);
                 }
                 return accepted;
             }
         }
-        let mut bytes = encode_paste(text, self.core.mode());
+        let mut bytes = encode_paste_with_policy(text, self.core.mode(), self.input_policy);
         if execute {
-            bytes.push(b'\r');
+            bytes.extend_from_slice(&enter);
         }
         self.write_input(&bytes, cx)
     }
@@ -10144,6 +10349,13 @@ impl TerminalPane {
             MenuRow::Tool(ToolCommand::FontDecrease, can_shrink),
             MenuRow::Tool(ToolCommand::FontReset, font_changed),
             MenuRow::Tool(ToolCommand::FontIncrease, can_grow),
+            MenuRow::Divider,
+            MenuRow::Tool(ToolCommand::Charset(TerminalCharset::Utf8), true),
+            MenuRow::Tool(ToolCommand::Charset(TerminalCharset::Gb18030), true),
+            MenuRow::Tool(ToolCommand::Charset(TerminalCharset::Gbk), true),
+            MenuRow::Tool(ToolCommand::Charset(TerminalCharset::Big5), true),
+            MenuRow::Tool(ToolCommand::Charset(TerminalCharset::ShiftJis), true),
+            MenuRow::Tool(ToolCommand::Charset(TerminalCharset::Latin1), true),
         ]
     }
 
@@ -10442,6 +10654,11 @@ impl TerminalPane {
             ToolCommand::FontDecrease => self.run_font_step(FontStep::Decrease, cx),
             ToolCommand::FontIncrease => self.run_font_step(FontStep::Increase, cx),
             ToolCommand::FontReset => self.run_font_step(FontStep::Reset, cx),
+            ToolCommand::Charset(charset) => {
+                self.more_menu = None;
+                self.menu_cursor = None;
+                self.set_charset(charset, cx);
+            }
         }
         cx.notify();
     }
@@ -14201,12 +14418,34 @@ impl TerminalPane {
             Some(5) => Some(FontStep::Increase),
             _ => None,
         };
-        vec![
+        let mut entries = vec![
             copy.into_any_element(),
             mode.into_any_element(),
             components::menu_divider(metrics).into_any_element(),
             self.font_row(metrics, step, cx),
-        ]
+            components::menu_divider(metrics).into_any_element(),
+        ];
+        for (offset, charset) in TerminalCharset::ALL.into_iter().enumerate() {
+            let index = 7 + offset;
+            let selector = charset_menu_selector(charset);
+            let entry = components::menu_entry_selected(
+                charset.label(),
+                selector,
+                None,
+                true,
+                false,
+                selected(index),
+                metrics,
+            )
+            .when(self.charset() == charset, |entry| {
+                entry.child(components::menu_check(metrics))
+            })
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.run_tool_command(ToolCommand::Charset(charset), window, cx);
+            }));
+            entries.push(entry.into_any_element());
+        }
+        entries
     }
 
     /// The font row of this terminal for a menu - smaller, the size, larger - in the
@@ -17416,6 +17655,8 @@ impl Render for TerminalPane {
             // Why the session ended stands above the grid it ended on, not over it: the
             // grid moves down and keeps its last screen (ADR-6).
             .children(banner)
+            // A local shell whose encoding is not UTF-8 offers a session-only repair (R2).
+            .children(self.charset_notice_strip(tools, cx))
             // Where the login script is, with its Cancel, stands above the grid too (R3).
             .children(self.login_strip(tools, cx))
             // A transfer inside the stream says what it does and how to stop it (R8).
@@ -17624,7 +17865,7 @@ impl EntityInputHandler for TerminalPane {
         // (R21). Without this a device that does not echo would leave a typist blind,
         // because every printable character and every space arrives here - the key path
         // only sees the characters that are not plain text.
-        let bytes = encode_text(text);
+        let bytes = encode_text_with_policy(text, self.input_policy);
         self.write_input(&bytes, cx);
         // The other members of a broadcast group get the commit as text, so each
         // encodes it as its own program expects (R1).

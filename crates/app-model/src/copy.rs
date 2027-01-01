@@ -4097,6 +4097,22 @@ pub struct UxStrings {
     pub host_color_none: &'static str,
     /// Host form: pick a random colour (R1)
     pub host_color_random: &'static str,
+    /// Host form: terminal settings group title (R2)
+    pub host_terminal_group: &'static str,
+    /// Host form: character encoding choice label (R2)
+    pub host_charset_label: &'static str,
+    /// Host form: Backspace mapping label (R2)
+    pub host_backspace_label: &'static str,
+    /// Host form: Delete mapping label (R2)
+    pub host_delete_label: &'static str,
+    /// Host form: Enter mapping label (R2)
+    pub host_enter_label: &'static str,
+    /// Serial form: received LF conversion label (R2)
+    pub host_serial_receive_lf: &'static str,
+    /// Terminal notice when the local shell encoding is not UTF-8 (R2)
+    pub terminal_charset_notice: &'static str,
+    /// Terminal notice action to repair only the current session (R2)
+    pub terminal_charset_fix: &'static str,
     /// Hosts selection bar: bulk edit action (R1)
     pub hosts_bulk_edit: &'static str,
     /// Hosts selection bar: connect selected action (R1)
@@ -4773,6 +4789,14 @@ impl UxStrings {
             self.host_color_label,
             self.host_color_none,
             self.host_color_random,
+            self.host_terminal_group,
+            self.host_charset_label,
+            self.host_backspace_label,
+            self.host_delete_label,
+            self.host_enter_label,
+            self.host_serial_receive_lf,
+            self.terminal_charset_notice,
+            self.terminal_charset_fix,
             self.hosts_bulk_edit,
             self.hosts_connect_selected,
             self.hosts_connect_selected_hint,
@@ -5439,6 +5463,14 @@ included",
     host_color_label: "Color",
     host_color_none: "None",
     host_color_random: "Random",
+    host_terminal_group: "Terminal",
+    host_charset_label: "Character encoding",
+    host_backspace_label: "Backspace sends",
+    host_delete_label: "Delete sends",
+    host_enter_label: "Enter sends",
+    host_serial_receive_lf: "Show received LF as CRLF",
+    terminal_charset_notice: "The local shell is not using UTF-8; text may look garbled. Repairing affects only this session.",
+    terminal_charset_fix: "Fix this session",
     hosts_bulk_edit: "Bulk edit",
     hosts_connect_selected: "Connect selected",
     hosts_connect_selected_hint: "Open the selected SSH hosts in separate tabs",
@@ -6100,6 +6132,14 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     host_color_label: "颜色",
     host_color_none: "不设颜色",
     host_color_random: "随机",
+    host_terminal_group: "终端",
+    host_charset_label: "字符集编码",
+    host_backspace_label: "Backspace 发送",
+    host_delete_label: "Delete 发送",
+    host_enter_label: "Enter 发送",
+    host_serial_receive_lf: "接收的 LF 显示为 CRLF",
+    terminal_charset_notice: "本地 Shell 编码不是 UTF-8，文字可能显示异常；修复只影响当前会话。",
+    terminal_charset_fix: "仅修复当前会话",
     hosts_bulk_edit: "批量编辑",
     hosts_connect_selected: "连接所选",
     hosts_connect_selected_hint: "在独立标签页中打开所选 SSH 主机",

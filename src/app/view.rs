@@ -35,7 +35,7 @@ use shellune_storage::{
     ImportOutcome, ImportPreview, ImportedHost, McpSettingsStore, NoteStore, PreferencesProblem,
     PreferencesStore, SecretStore, SnippetStore, StorageError, TrustStore,
 };
-use shellune_terminal::GridSize;
+use shellune_terminal::{GridSize, InputPolicy};
 
 use self::file_browser::RowCommand;
 use self::overlays::{CommandHistoryModal, CustomHighlightsModal};
@@ -8821,8 +8821,18 @@ impl ShelluneView {
                     return;
                 }
                 let terminal_appearance = view.terminal_appearance_now(cx);
+                let receive_lf_as_crlf = view
+                    .workspace
+                    .session(session)
+                    .and_then(|s| match s.kind() {
+                        SessionKind::Serial { host } => view.book.connection(*host),
+                        _ => None,
+                    })
+                    .is_some_and(|record| {
+                        matches!(record, ConnectionRecord::Serial(config) if config.receive_lf_as_crlf())
+                    });
                 let pane = cx.new(|pane_cx| {
-                    TerminalPane::from_serial(
+                    let mut pane = TerminalPane::from_serial(
                         &target,
                         opened,
                         tag,
@@ -8831,7 +8841,9 @@ impl ShelluneView {
                         terminal_appearance,
                         view.workspace.locale(),
                         pane_cx,
-                    )
+                    );
+                    pane.set_serial_receive_lf_as_crlf(receive_lf_as_crlf);
+                    pane
                 });
                 if let Some(failure) = pane.read(cx).state().failure() {
                     view.workspace.session_failed(session, failure);
@@ -8896,8 +8908,12 @@ impl ShelluneView {
         let device = device.to_owned();
         let settings = settings.to_owned();
         let terminal_appearance = self.terminal_appearance_now(cx);
+        let receive_lf_as_crlf = matches!(
+            record,
+            ConnectionRecord::Serial(config) if config.receive_lf_as_crlf()
+        );
         let pane = cx.new(|pane_cx| {
-            TerminalPane::start_serial_with(
+            let mut pane = TerminalPane::start_serial_with(
                 link,
                 &device,
                 &settings,
@@ -8908,7 +8924,9 @@ impl ShelluneView {
                 terminal_appearance,
                 locale,
                 pane_cx,
-            )
+            );
+            pane.set_serial_receive_lf_as_crlf(receive_lf_as_crlf);
+            pane
         });
         if self.workspace.session_connected(session.id())
             && self.book.contains_connection(record.id())
@@ -9161,8 +9179,14 @@ impl ShelluneView {
         let font_size = self.workspace.local_font_size();
         let locale = self.workspace.locale();
         let terminal_appearance = self.terminal_appearance_now(cx);
+        let input_policy = InputPolicy::from_names(
+            host.charset(),
+            host.backspace_mode(),
+            host.delete_mode(),
+            host.enter_mode(),
+        );
         let pane = cx.new(move |pane_cx| {
-            TerminalPane::start_remote(
+            let mut pane = TerminalPane::start_remote(
                 session,
                 tag,
                 target,
@@ -9171,7 +9195,9 @@ impl ShelluneView {
                 terminal_appearance,
                 locale,
                 pane_cx,
-            )
+            );
+            pane.set_input_policy(input_policy, pane_cx);
+            pane
         });
         self.workspace.session_verified_and_authenticated(id);
         self.workspace.session_connected(id);
@@ -13223,6 +13249,10 @@ impl ShelluneView {
                 }
                 visible.push(controls.switch_stop(HostSwitch::Reconnect));
                 visible.push(controls.switch_stop(HostSwitch::Transfer));
+                visible.push(controls.switch_stop(HostSwitch::Charset));
+                visible.push(controls.switch_stop(HostSwitch::Backspace));
+                visible.push(controls.switch_stop(HostSwitch::Delete));
+                visible.push(controls.switch_stop(HostSwitch::Enter));
             }
             host_dialog::HostEditorTab::Automation => {
                 visible.push(TabStop::Field(fields.startup.clone()));
@@ -16662,6 +16692,12 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let mode = self.workspace.layout().session_mode(id);
         let terminal_appearance = self.terminal_appearance_now(cx);
+        let input_policy = InputPolicy::from_names(
+            host.charset(),
+            host.backspace_mode(),
+            host.delete_mode(),
+            host.enter_mode(),
+        );
         let pane = cx.new(move |pane_cx| {
             let mut pane = match link {
                 AttemptLink::Remote(session) => TerminalPane::start_remote(
@@ -16686,6 +16722,7 @@ impl ShelluneView {
                 ),
             };
             pane.apply_presentation(mode);
+            pane.set_input_policy(input_policy, pane_cx);
             pane
         });
         // The login script and the triggers read the output from its first byte, so a

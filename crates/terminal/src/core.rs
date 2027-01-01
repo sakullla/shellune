@@ -48,6 +48,7 @@ use crate::blocks::{
     HistoryCompletionBounds, IntegrationEvent, IntegrationSplitter, OutputTail, RerunCheck,
     Segment, WorkingDirectory,
 };
+use crate::charset::{CharsetDecoder, TerminalCharset};
 use crate::highlight::CompiledCustomRules;
 use crate::metrics::GridSize;
 use crate::palette;
@@ -1483,6 +1484,10 @@ pub struct TerminalCore {
     /// Whether the last byte the grid parser was given is ESC, so a `c` that starts
     /// the next read completes a full reset (RIS) split across two reads.
     escape_pending: bool,
+    /// The session encoding whose bytes are decoded into UTF-8 before parsing (R2).
+    charset: TerminalCharset,
+    /// Streaming decoder state for [`Self::charset`], kept across chunks.
+    decoder: CharsetDecoder,
     /// OSC 133 / 633 markers, held when a chunk splits one.
     splitter: IntegrationSplitter,
     /// The working directory the shell last stated with OSC 7 (R15).
@@ -1604,6 +1609,8 @@ impl TerminalCore {
             grid,
             title: None,
             escape_pending: false,
+            charset: TerminalCharset::Utf8,
+            decoder: CharsetDecoder::default(),
             splitter: IntegrationSplitter::new(),
             directory: None,
             directory_trusted: false,
@@ -1658,6 +1665,22 @@ impl TerminalCore {
     #[must_use]
     pub fn scrollback_limit(&self) -> usize {
         self.scrollback
+    }
+
+    /// The encoding session output is decoded from (R2).
+    #[must_use]
+    pub fn charset(&self) -> TerminalCharset {
+        self.charset
+    }
+
+    /// Switches the output encoding at run time (R2).
+    ///
+    /// Any incomplete sequence from the previous encoding is discarded and the
+    /// bytes that arrive afterwards are decoded with the new one; text already on
+    /// the grid is left as it is displayed.
+    pub fn set_charset(&mut self, charset: TerminalCharset) {
+        self.charset = charset;
+        self.decoder.set_charset(charset);
     }
 
     /// Updates the scrollback line limit, clamped to `MIN_SCROLLBACK..=MAX_SCROLLBACK`.
@@ -1756,7 +1779,15 @@ impl TerminalCore {
         if bytes.is_empty() {
             return TerminalEffects::default();
         }
-        let effects = self.feed_segments(bytes);
+        let decoded = if self.charset == TerminalCharset::Utf8 {
+            Cow::Borrowed(bytes)
+        } else {
+            Cow::Owned(self.decoder.decode(bytes))
+        };
+        if decoded.is_empty() {
+            return TerminalEffects::default();
+        }
+        let effects = self.feed_segments(&decoded);
         if !self.images.is_empty() {
             self.drop_stale_images();
         }

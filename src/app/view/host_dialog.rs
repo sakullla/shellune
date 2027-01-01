@@ -22,6 +22,7 @@ use shellune_core::{
     RdpCertificatePolicy, SecretString, SerialFlow, SerialParity, SerialStopBits, TabAccent,
     TransferProtocol, VncSecurity, X11Forwarding,
 };
+use shellune_terminal::{BackspaceMode, DeleteMode, EnterMode, TerminalCharset};
 
 use super::connection::MethodForm;
 use super::proxy_form::{ProxyForm, StopKey};
@@ -4187,6 +4188,122 @@ impl ShelluneView {
         )
     }
 
+    /// The terminal encoding and key mapping of a host (R2).
+    ///
+    /// Every default is stored as no choice at all, so an untouched host keeps the
+    /// byte behaviour it always had; only a deliberate non-default is written.
+    fn terminal_input_section(
+        &self,
+        draft: &HostDraft,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ux = copy::ux();
+        let chars = draft.charset();
+        let charset_row = self.host_switch(
+            HostSwitch::Charset,
+            chars,
+            [
+                (TerminalCharset::Utf8, "utf8", chars.label()),
+                (
+                    TerminalCharset::Gb18030,
+                    "gb18030",
+                    TerminalCharset::Gb18030.label(),
+                ),
+                (TerminalCharset::Gbk, "gbk", TerminalCharset::Gbk.label()),
+                (TerminalCharset::Big5, "big5", TerminalCharset::Big5.label()),
+                (
+                    TerminalCharset::ShiftJis,
+                    "shift_jis",
+                    TerminalCharset::ShiftJis.label(),
+                ),
+                (
+                    TerminalCharset::Latin1,
+                    "latin1",
+                    TerminalCharset::Latin1.label(),
+                ),
+            ],
+            window,
+            cx,
+            |view, value, _| {
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.charset() != value
+                {
+                    draft.set_charset(value);
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
+        let backspace = draft.backspace_mode();
+        let backspace_row = self.host_switch(
+            HostSwitch::Backspace,
+            backspace,
+            [
+                (BackspaceMode::Del, "del", BackspaceMode::Del.label()),
+                (BackspaceMode::Bs, "bs", BackspaceMode::Bs.label()),
+            ],
+            window,
+            cx,
+            |view, value, _| {
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.backspace_mode() != value
+                {
+                    draft.set_backspace_mode(value);
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
+        let delete = draft.delete_mode();
+        let delete_row = self.host_switch(
+            HostSwitch::Delete,
+            delete,
+            [
+                (
+                    DeleteMode::Sequence,
+                    "default",
+                    DeleteMode::Sequence.label(),
+                ),
+                (DeleteMode::Del, "del", DeleteMode::Del.label()),
+                (DeleteMode::Bs, "bs", DeleteMode::Bs.label()),
+            ],
+            window,
+            cx,
+            |view, value, _| {
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.delete_mode() != value
+                {
+                    draft.set_delete_mode(value);
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
+        let enter = draft.enter_mode();
+        let enter_row = self.host_switch(
+            HostSwitch::Enter,
+            enter,
+            [
+                (EnterMode::Cr, "cr", EnterMode::Cr.label()),
+                (EnterMode::CrLf, "crlf", EnterMode::CrLf.label()),
+            ],
+            window,
+            cx,
+            |view, value, _| {
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.enter_mode() != value
+                {
+                    draft.set_enter_mode(value);
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
+        self.host_section(ux.host_terminal_group)
+            .debug_selector(|| "hosts.group.terminal".to_owned())
+            .child(self.host_switch_section(ux.host_charset_label, charset_row))
+            .child(self.host_switch_section(ux.host_backspace_label, backspace_row))
+            .child(self.host_switch_section(ux.host_delete_label, delete_row))
+            .child(self.host_switch_section(ux.host_enter_label, enter_row))
+    }
+
     /// The host's default X11 forwarding mode (R11).
     ///
     /// Off stays the default: asking a server for a display channel is a decision with
@@ -5107,7 +5224,11 @@ impl ShelluneView {
             + usize::from(!draft.text(HostField::ProxyCommand).trim().is_empty())
             + usize::from(draft.connection().choice() != ConnectionChoice::Inherit)
             + usize::from(draft.auto_reconnect().is_some())
-            + usize::from(draft.protocol() != TransferProtocol::Sftp);
+            + usize::from(draft.protocol() != TransferProtocol::Sftp)
+            + usize::from(draft.charset() != TerminalCharset::default())
+            + usize::from(draft.backspace_mode() != BackspaceMode::default())
+            + usize::from(draft.delete_mode() != DeleteMode::default())
+            + usize::from(draft.enter_mode() != EnterMode::default());
         let automation_count =
             usize::from(!draft.text(HostField::StartupCommand).trim().is_empty())
                 + usize::from(draft.shell_integration())
@@ -5218,7 +5339,9 @@ impl ShelluneView {
                         .child(self.ssh_auto_reconnect_section(&draft, window, cx)),
                 )
                 .child(self.host_rule())
-                .child(self.copy_protocol_section(&draft, window, strings, cx)),
+                .child(self.copy_protocol_section(&draft, window, strings, cx))
+                .child(self.host_rule())
+                .child(self.terminal_input_section(&draft, window, cx)),
             HostEditorTab::Automation => page
                 .child(
                     group(strings.host_startup_label)
@@ -5435,6 +5558,7 @@ impl ShelluneView {
                     + usize::from(draft.stop_bits() != SerialStopBits::default())
                     + usize::from(draft.flow() != SerialFlow::default())
                     + usize::from(draft.local_echo())
+                    + usize::from(draft.receive_lf_as_crlf())
             }
             _ => 0,
         };
@@ -6199,29 +6323,53 @@ impl ShelluneView {
                 }
                 ConnectionFormField::LocalEcho => {
                     let echo = draft.local_echo();
+                    let receive_lf = draft.receive_lf_as_crlf();
                     has_options = true;
-                    options = options.child(
-                        checkbox(
-                            "connection.local_echo",
-                            strings.connection_field_local_echo,
-                            echo,
-                            metrics,
+                    options = options
+                        .child(
+                            checkbox(
+                                "connection.local_echo",
+                                strings.connection_field_local_echo,
+                                echo,
+                                metrics,
+                            )
+                            .debug_selector(|| "connection.field.local_echo".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    let next = this
+                                        .hosts
+                                        .protocol_draft()
+                                        .is_some_and(|draft| !draft.local_echo());
+                                    if let Some(draft) = this.hosts.protocol_draft_mut() {
+                                        draft.set_local_echo(next);
+                                        this.mark_host_draft_dirty();
+                                    }
+                                    cx.notify();
+                                },
+                            )),
                         )
-                        .debug_selector(|| "connection.field.local_echo".to_owned())
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                let next = this
-                                    .hosts
-                                    .protocol_draft()
-                                    .is_some_and(|draft| !draft.local_echo());
-                                if let Some(draft) = this.hosts.protocol_draft_mut() {
-                                    draft.set_local_echo(next);
-                                    this.mark_host_draft_dirty();
-                                }
-                                cx.notify();
-                            },
-                        )),
-                    );
+                        .child(
+                            checkbox(
+                                "connection.receive_lf",
+                                copy::ux_for(self.workspace.locale()).host_serial_receive_lf,
+                                receive_lf,
+                                metrics,
+                            )
+                            .debug_selector(|| "connection.field.receive_lf".to_owned())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    let next = this
+                                        .hosts
+                                        .protocol_draft()
+                                        .is_some_and(|draft| !draft.receive_lf_as_crlf());
+                                    if let Some(draft) = this.hosts.protocol_draft_mut() {
+                                        draft.set_receive_lf_as_crlf(next);
+                                        this.mark_host_draft_dirty();
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        );
                 }
                 ConnectionFormField::Device => {
                     basic = basic.child(line(

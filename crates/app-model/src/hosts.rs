@@ -23,6 +23,7 @@ use shellune_storage::{
 };
 
 use crate::copy::{Strings, UxStrings};
+use shellune_terminal::{BackspaceMode, DeleteMode, EnterMode, InputPolicy, TerminalCharset};
 
 /// Which subset of the saved hosts the list shows.
 ///
@@ -985,6 +986,14 @@ pub struct HostDraft {
     notes: String,
     /// Accent colour chosen for the host (R1), or none.
     color: Option<TabAccent>,
+    /// Terminal encoding for sessions to this host (R2).
+    charset: TerminalCharset,
+    /// Which byte Backspace sends (R2).
+    backspace: BackspaceMode,
+    /// What Delete sends (R2).
+    delete: DeleteMode,
+    /// What Enter sends (R2).
+    enter: EnterMode,
     identity: String,
     /// How the host signs in.
     auth: AuthMethodKind,
@@ -1064,6 +1073,10 @@ impl HostDraft {
             tags: String::new(),
             notes: String::new(),
             color: None,
+            charset: TerminalCharset::default(),
+            backspace: BackspaceMode::default(),
+            delete: DeleteMode::default(),
+            enter: EnterMode::default(),
             identity: String::new(),
             // A new host signs in the way most servers expect without being told: the
             // agent, the usual keys, then a password if one is typed.
@@ -1111,6 +1124,19 @@ impl HostDraft {
             tags: host.tags().join(", "),
             notes: host.notes().unwrap_or_default().to_owned(),
             color: host.color(),
+            charset: host
+                .charset()
+                .and_then(TerminalCharset::from_name)
+                .unwrap_or_default(),
+            backspace: host
+                .backspace_mode()
+                .map_or_else(BackspaceMode::default, BackspaceMode::from_name),
+            delete: host
+                .delete_mode()
+                .map_or_else(DeleteMode::default, DeleteMode::from_name),
+            enter: host
+                .enter_mode()
+                .map_or_else(EnterMode::default, EnterMode::from_name),
             identity: host.identity_file().unwrap_or_default().to_owned(),
             // A host saved before the choice existed signs in with its key when it has
             // one, and with a password otherwise, which is what its form offered.
@@ -1184,6 +1210,69 @@ impl HostDraft {
         let changed = self.color != color;
         self.color = color;
         changed
+    }
+
+    /// The terminal encoding chosen in the form (R2).
+    #[must_use]
+    pub fn charset(&self) -> TerminalCharset {
+        self.charset
+    }
+
+    /// Chooses the terminal encoding (R2).
+    pub fn set_charset(&mut self, charset: TerminalCharset) -> bool {
+        let changed = self.charset != charset;
+        self.charset = charset;
+        changed
+    }
+
+    /// Which byte Backspace sends (R2).
+    #[must_use]
+    pub fn backspace_mode(&self) -> BackspaceMode {
+        self.backspace
+    }
+
+    /// Chooses which byte Backspace sends (R2).
+    pub fn set_backspace_mode(&mut self, mode: BackspaceMode) -> bool {
+        let changed = self.backspace != mode;
+        self.backspace = mode;
+        changed
+    }
+
+    /// What Delete sends (R2).
+    #[must_use]
+    pub fn delete_mode(&self) -> DeleteMode {
+        self.delete
+    }
+
+    /// Chooses what Delete sends (R2).
+    pub fn set_delete_mode(&mut self, mode: DeleteMode) -> bool {
+        let changed = self.delete != mode;
+        self.delete = mode;
+        changed
+    }
+
+    /// What Enter sends (R2).
+    #[must_use]
+    pub fn enter_mode(&self) -> EnterMode {
+        self.enter
+    }
+
+    /// Chooses what Enter sends (R2).
+    pub fn set_enter_mode(&mut self, mode: EnterMode) -> bool {
+        let changed = self.enter != mode;
+        self.enter = mode;
+        changed
+    }
+
+    /// The terminal input policy this form describes (R2).
+    #[must_use]
+    pub fn input_policy(&self) -> InputPolicy {
+        InputPolicy {
+            charset: self.charset,
+            backspace: self.backspace,
+            delete: self.delete,
+            enter: self.enter,
+        }
     }
 
     /// Parsed canonical group path currently entered in the form, when valid and non-empty.
@@ -1721,6 +1810,7 @@ impl HostDraft {
                 }
                 self.apply_tags(&mut host)?;
                 self.apply_notes_color(&mut host)?;
+                self.apply_terminal(&mut host);
                 // A blank field clears the path instead of storing an empty string, and
                 // the value is only ever the path to the key.
                 host.set_identity_file(self.identity_for_method());
@@ -1753,6 +1843,7 @@ impl HostDraft {
                 };
                 self.apply_tags(&mut host)?;
                 self.apply_notes_color(&mut host)?;
+                self.apply_terminal(&mut host);
                 host.set_identity_file(self.identity_for_method());
                 self.apply_sign_in(&mut host);
                 self.apply_route(&mut host)?;
@@ -1810,6 +1901,14 @@ impl HostDraft {
             .map_err(|error| localized_host_error(&error))?;
         host.set_color(self.color);
         Ok(())
+    }
+
+    /// Writes the terminal encoding and key mapping, clearing defaults (R2).
+    fn apply_terminal(&self, host: &mut HostConfig) {
+        host.set_charset(Some(self.charset.wire_name()));
+        host.set_backspace_mode(Some(self.backspace.wire_name()));
+        host.set_delete_mode(Some(self.delete.wire_name()));
+        host.set_enter_mode(Some(self.enter.wire_name()));
     }
 
     /// The jump hosts, in dial order.
@@ -5763,6 +5862,8 @@ pub struct ProtocolDraft {
     stop_bits: SerialStopBits,
     flow: SerialFlow,
     local_echo: bool,
+    /// Whether a received LF is shown as CRLF (R2).
+    receive_lf_as_crlf: bool,
     remember: bool,
     /// The proxy a desktop connection is carried through (R5).
     proxy: ProxyDraft,
@@ -5811,6 +5912,7 @@ impl ProtocolDraft {
             stop_bits: SerialStopBits::default(),
             flow: SerialFlow::default(),
             local_echo: false,
+            receive_lf_as_crlf: false,
             // Matches SSH's default: a password typed on a new connection is kept unless
             // the user unticks "Remember password" (R4).
             remember: true,
@@ -5927,6 +6029,7 @@ impl ProtocolDraft {
                 draft.stop_bits = config.stop_bits();
                 draft.flow = config.flow();
                 draft.local_echo = config.local_echo();
+                draft.receive_lf_as_crlf = config.receive_lf_as_crlf();
                 draft.login_script = config.login_script().to_vec();
                 draft.triggers = config.triggers().to_vec();
                 draft
@@ -6174,6 +6277,21 @@ impl ProtocolDraft {
             return false;
         }
         self.local_echo = echo;
+        true
+    }
+
+    /// Whether a received LF is shown as CRLF (R2).
+    #[must_use]
+    pub fn receive_lf_as_crlf(&self) -> bool {
+        self.receive_lf_as_crlf
+    }
+
+    /// Chooses whether a received LF is shown as CRLF (R2).
+    pub fn set_receive_lf_as_crlf(&mut self, receive: bool) -> bool {
+        if self.receive_lf_as_crlf == receive {
+            return false;
+        }
+        self.receive_lf_as_crlf = receive;
         true
     }
 
@@ -6492,6 +6610,7 @@ impl ProtocolDraft {
                 config.set_stop_bits(self.stop_bits).map_err(problem_of)?;
                 config.set_flow(self.flow);
                 config.set_local_echo(self.local_echo);
+                config.set_receive_lf_as_crlf(self.receive_lf_as_crlf);
                 config
                     .set_login_script(self.login_script.clone())
                     .map_err(|problem| automation_problem(&problem))?;
@@ -7017,6 +7136,10 @@ Host a3
             .set_notes(Some("主库备机\n维护窗口：周日".to_owned()))
             .expect("notes");
         numbers.set_color(Some(TabAccent::Teal));
+        numbers.set_charset(Some("gb18030"));
+        numbers.set_backspace_mode(Some("bs"));
+        numbers.set_delete_mode(Some("del"));
+        numbers.set_enter_mode(Some("crlf"));
         numbers.set_transfer_protocol(TransferProtocol::Scp);
         numbers.set_connection(Some(
             HostConnection::new(Some(20), Some(5), Some(8)).expect("valid numbers"),
@@ -7075,6 +7198,7 @@ Host a3
         serial.set_parity(SerialParity::Even);
         serial.set_flow(SerialFlow::Hardware);
         serial.set_local_echo(true);
+        serial.set_receive_lf_as_crlf(true);
         for (case, saved) in [
             ("RDP", ConnectionRecord::Rdp(rdp)),
             ("VNC", ConnectionRecord::Vnc(vnc)),
@@ -7091,6 +7215,36 @@ Host a3
             );
         }
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+
+        // The host form writes the terminal encoding and key mapping, and clears the
+        // defaults so an untouched host keeps its old record shape (R2).
+        let mut form = HostDraft::create();
+        form.set_text(HostField::Name, "gbk-box");
+        form.set_text(HostField::Address, "10.0.0.8");
+        form.set_text(HostField::User, "ops");
+        form.set_charset(TerminalCharset::Gbk);
+        form.set_backspace_mode(BackspaceMode::Bs);
+        form.set_delete_mode(DeleteMode::Del);
+        form.set_enter_mode(EnterMode::CrLf);
+        let edit = form.build(None).expect("the form builds");
+        assert_eq!(edit.host().charset(), Some("gbk"));
+        assert_eq!(edit.host().backspace_mode(), Some("bs"));
+        assert_eq!(edit.host().delete_mode(), Some("del"));
+        assert_eq!(edit.host().enter_mode(), Some("crlf"));
+        let reopened = HostDraft::edit(edit.host());
+        assert_eq!(reopened.charset(), TerminalCharset::Gbk);
+        assert_eq!(reopened.backspace_mode(), BackspaceMode::Bs);
+        assert_eq!(reopened.delete_mode(), DeleteMode::Del);
+        assert_eq!(reopened.enter_mode(), EnterMode::CrLf);
+        let mut plain = HostDraft::create();
+        plain.set_text(HostField::Name, "plain");
+        plain.set_text(HostField::Address, "10.0.0.9");
+        plain.set_text(HostField::User, "ops");
+        let plain = plain.build(None).expect("the form builds").host().clone();
+        assert_eq!(plain.charset(), None);
+        assert_eq!(plain.backspace_mode(), None);
+        assert_eq!(plain.delete_mode(), None);
+        assert_eq!(plain.enter_mode(), None);
 
         // Bulk edits change only the fields they name, validate like the host form,
         // and leave untouched hosts and fields alone (R1).
