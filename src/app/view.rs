@@ -1043,6 +1043,24 @@ impl LinkagePrefs {
     }
 }
 
+/// One recently closed tab, kept in memory so it can be reopened with its layout and
+/// local working directories (R7).
+struct ClosedTabSnapshot {
+    saved: shellune_core::WorkspaceTab,
+    local_shells: std::collections::BTreeMap<shellune_core::PaneId, LocalShell>,
+}
+
+/// Locked tabs waiting for one confirmation before they close (R7).
+struct LockedTabClose {
+    tabs: Vec<shellune_core::TabId>,
+    sessions: Vec<SessionId>,
+    /// Whether the confirmation closes whole tabs or only the listed sessions.
+    close_tabs: bool,
+}
+
+/// The most recently closed tabs remembered for reopening (R7).
+const MAX_CLOSED_TABS: usize = 10;
+
 /// The application shell view.
 pub struct ShelluneView {
     workspace: Workspace,
@@ -1514,6 +1532,22 @@ pub struct ShelluneView {
     hosts_view_mode_pref: Option<String>,
     /// Persisted exact literal host search toggle (R1).
     host_search_exact_pref: Option<bool>,
+    /// Persisted double-click tab action (`rename` | `duplicate` | `close`, R7).
+    tab_double_click_pref: Option<String>,
+    /// Persisted hover-to-switch tab delay in milliseconds; absent means off (R7).
+    tab_hover_switch_ms_pref: Option<u16>,
+    /// Persisted startup window restore choice (`keep` | `ask` | `discard`, R7).
+    restore_windows_pref: Option<String>,
+    /// The saved workspace waiting for the Ask startup choice (R7).
+    pending_restore_windows: Option<shellune_core::WorkspaceSnapshot>,
+    /// Recently closed tabs, newest first, in memory only (R7).
+    closed_tabs: std::collections::VecDeque<ClosedTabSnapshot>,
+    /// Locked tabs waiting for the close confirmation (R7).
+    closing_locked: Option<LockedTabClose>,
+    /// The tab the hover timer is waiting for, with its generation (R7).
+    tab_hover_pending: Option<(TabId, u64)>,
+    /// Monotonic generation invalidating an older hover timer (R7).
+    tab_hover_token: u64,
     /// Persisted unified left workbench sidebar mode (`expanded` | `rail` | `hidden`, R2).
     workbench_left_mode_pref: Option<String>,
     /// Persisted terminal viewport inner padding preset (`compact` | `regular` | `relaxed`, R4).
@@ -4860,6 +4894,14 @@ impl ShelluneView {
             ui_density_pref: None,
             hosts_view_mode_pref: None,
             host_search_exact_pref: None,
+            tab_double_click_pref: None,
+            tab_hover_switch_ms_pref: None,
+            restore_windows_pref: None,
+            pending_restore_windows: None,
+            closed_tabs: std::collections::VecDeque::new(),
+            closing_locked: None,
+            tab_hover_pending: None,
+            tab_hover_token: 0,
             workbench_left_mode_pref: None,
             terminal_padding_pref: None,
             bottom_drawer_open_pref: None,
@@ -5519,6 +5561,12 @@ impl ShelluneView {
         self.hosts_view_mode_pref.clone_from(&saved.hosts_view_mode);
         self.host_search_exact_pref = saved.host_search_exact;
         self.hosts.set_search_exact(saved.host_search_exact());
+        self.tab_double_click_pref
+            .clone_from(&saved.tab_double_click);
+        self.tab_hover_switch_ms_pref = saved.tab_hover_switch_ms;
+        self.restore_windows_pref.clone_from(&saved.restore_windows);
+        self.tab_hover_pending = None;
+        self.tab_hover_token = self.tab_hover_token.wrapping_add(1);
         let density = saved
             .ui_density
             .as_deref()
@@ -5715,6 +5763,9 @@ impl ShelluneView {
             bottom_drawer_height,
             bottom_drawer_tab,
             monitor_status_pill,
+            tab_double_click,
+            tab_hover_switch_ms,
+            restore_windows,
         } = prefs;
         let expected_theme = match self.theme_choice {
             theme::ThemeChoice::System => "system",
@@ -5832,6 +5883,9 @@ impl ShelluneView {
             && *bottom_drawer_height == self.bottom_drawer_height_pref
             && *bottom_drawer_tab == self.bottom_drawer_tab_pref
             && *monitor_status_pill == self.monitor_status_pill_pref
+            && *tab_double_click == self.tab_double_click_pref
+            && *tab_hover_switch_ms == self.tab_hover_switch_ms_pref
+            && *restore_windows == self.restore_windows_pref
     }
 
     /// The preferences as they stand now.
@@ -5981,6 +6035,9 @@ impl ShelluneView {
             bottom_drawer_height: self.bottom_drawer_height_pref,
             bottom_drawer_tab: self.bottom_drawer_tab_pref.clone(),
             monitor_status_pill: self.monitor_status_pill_pref,
+            tab_double_click: self.tab_double_click_pref.clone(),
+            tab_hover_switch_ms: self.tab_hover_switch_ms_pref,
+            restore_windows: self.restore_windows_pref.clone(),
         }
     }
 
@@ -9830,6 +9887,8 @@ impl ShelluneView {
         if !self.workspace.layout_mut().select_index(index) {
             return;
         }
+        self.tab_hover_pending = None;
+        self.tab_hover_token = self.tab_hover_token.wrapping_add(1);
         self.security_reset_reveal();
         self.tab_revealed.set(None);
         self.show_layout_tab(window, cx);
@@ -10072,6 +10131,15 @@ impl ShelluneView {
     /// the same way, so a tab can be closed while its connection is still being made,
     /// and the other sessions keep answering.
     pub fn close_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        if let Some(tab_id) = self.workspace.tab_of_session(id)
+            && self
+                .workspace
+                .layout()
+                .tab(tab_id)
+                .is_some_and(|tab| tab.pane_count() == 1 && tab.session_ids() == [id])
+        {
+            self.remember_closed_tab(tab_id, cx);
+        }
         self.end_session_resources(id, ResourceEnd::Closed, cx);
         // A host that was only saved as an unsaved quick connection goes with the
         // session it belonged to; the record of a session that is still open does not.
@@ -10658,6 +10726,17 @@ impl ShelluneView {
     }
 
     pub fn request_close_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        if let Some(tab) = self.workspace.tab_of_session(id)
+            && self.workspace.layout().tab_locked(tab)
+        {
+            self.closing_locked = Some(LockedTabClose {
+                tabs: Vec::new(),
+                sessions: vec![id],
+                close_tabs: false,
+            });
+            cx.notify();
+            return;
+        }
         if self.close_needs_confirmation(id) {
             self.closing = Some(id);
             cx.notify();
@@ -19470,6 +19549,83 @@ impl ShelluneView {
             color = color.next();
         }
         self.choose_host_color(Some(color), cx);
+    }
+
+    /// What double-clicking a tab does (R7).
+    pub(super) fn tab_double_click_action(&self) -> &'static str {
+        match self.tab_double_click_pref.as_deref() {
+            Some("duplicate") => "duplicate",
+            Some("close") => "close",
+            _ => "rename",
+        }
+    }
+
+    /// Effective hover-to-switch tab delay, or `None` when off (R7).
+    pub(super) fn tab_hover_switch_delay(&self) -> Option<u16> {
+        self.tab_hover_switch_ms_pref
+            .filter(|ms| (100..=5_000).contains(ms))
+    }
+
+    /// What startup does with saved windows (R7).
+    pub(super) fn restore_windows_action(&self) -> &'static str {
+        match self.restore_windows_pref.as_deref() {
+            Some("ask") => "ask",
+            Some("discard") => "discard",
+            _ => "keep",
+        }
+    }
+
+    /// Sets the tab double-click action and saves it locally (R7).
+    pub(crate) fn set_tab_double_click(&mut self, action: &str, cx: &mut Context<Self>) {
+        let next = match action {
+            "duplicate" => Some("duplicate".to_owned()),
+            "close" => Some("close".to_owned()),
+            _ => Some("rename".to_owned()),
+        };
+        if self.tab_double_click_pref == next {
+            return;
+        }
+        self.tab_double_click_pref = next;
+        if self.persist_preferences() {
+            self.note_data_changed(cx);
+        }
+        cx.notify();
+    }
+
+    /// Sets the hover-to-switch tab delay; `None` or an out-of-range value turns it off (R7).
+    pub(crate) fn set_tab_hover_switch_ms(
+        &mut self,
+        delay_ms: Option<u16>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = delay_ms.filter(|ms| (100..=5_000).contains(ms));
+        if self.tab_hover_switch_ms_pref == next {
+            return;
+        }
+        self.tab_hover_switch_ms_pref = next;
+        self.tab_hover_pending = None;
+        self.tab_hover_token = self.tab_hover_token.wrapping_add(1);
+        if self.persist_preferences() {
+            self.note_data_changed(cx);
+        }
+        cx.notify();
+    }
+
+    /// Sets the startup window restore choice and saves it locally (R7).
+    pub(crate) fn set_restore_windows(&mut self, action: &str, cx: &mut Context<Self>) {
+        let next = match action {
+            "ask" => Some("ask".to_owned()),
+            "discard" => Some("discard".to_owned()),
+            _ => Some("keep".to_owned()),
+        };
+        if self.restore_windows_pref == next {
+            return;
+        }
+        self.restore_windows_pref = next;
+        if self.persist_preferences() {
+            self.note_data_changed(cx);
+        }
+        cx.notify();
     }
 
     /// Switches host search between fuzzy/pinyin and exact literal word matching (R1).
@@ -29991,6 +30147,12 @@ impl ShelluneView {
             .tabs()
             .get(index)
             .and_then(|tab| tab.accent());
+        let locked = self
+            .workspace
+            .layout()
+            .tabs()
+            .get(index)
+            .is_some_and(|tab| tab.locked());
         let tab_id_for_drag = self
             .workspace
             .layout()
@@ -30008,6 +30170,9 @@ impl ShelluneView {
         if broadcasting {
             extra += metrics.scale(TAB_BROADCAST_ICON + TAB_BODY_GAP)
                 + metrics.space(spacing::HAIRLINE) * 2.0;
+        }
+        if locked {
+            extra += metrics.scale(TAB_LOCK_ICON + TAB_BODY_GAP);
         }
         let focus = tab_id_for_drag.map(|tab| self.tab_focus_handle(tab, cx));
         let keyboard_on = focus.as_ref().is_some_and(|focus| focus.is_focused(window));
@@ -30083,13 +30248,16 @@ impl ShelluneView {
                     return;
                 }
                 this.activate_in(id, window, cx);
-                if event.click_count() == 2
-                    && let Some(tab) = this.workspace.tab_of_session(id)
-                {
-                    this.open_tab_rename(tab, window, cx);
+                if event.click_count() == 2 {
+                    this.handle_tab_double_click(tab_id_for_drag, Some(id), window, cx);
                 }
             }),
         )
+        .when_some(tab_id_for_drag, |tab, tab_id| {
+            tab.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                this.tab_hover_changed(tab_id, *hovered, window, cx);
+            }))
+        })
         // A middle click closes a tab and a right click offers the other tab
         // actions, as in a browser or any other tabbed terminal.
         .on_mouse_down(
@@ -30121,6 +30289,25 @@ impl ShelluneView {
                 format!("session.tab.dot.{index}"),
             ))
             .children(avatar)
+            .when(locked, |body| {
+                body.child(
+                    div()
+                        .id(SharedString::from(format!("session.tab.lock.{index}")))
+                        .debug_selector(move || format!("session.tab.lock.{index}"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .tooltip(components::tooltip(
+                            copy::tabs_panes_ux::tabs_panes_ux_for(self.workspace.locale())
+                                .tab_locked_tip,
+                        ))
+                        .child(icons::icon(
+                            Icon::Lock,
+                            metrics.scale(TAB_LOCK_ICON),
+                            theme::swatch(palette::ACCENT),
+                        )),
+                )
+            })
             .child(tab_title_label(
                 title,
                 number,
@@ -30201,6 +30388,174 @@ impl ShelluneView {
         } else {
             tab.child(body).child(close)
         }
+    }
+
+    /// Runs the configured double-click action for a tab (R7).
+    pub(super) fn handle_tab_double_click(
+        &mut self,
+        tab: Option<TabId>,
+        anchor: Option<SessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.tab_double_click_action() {
+            "duplicate" => match anchor {
+                Some(id) => self.duplicate_session(id, window, cx),
+                None => {
+                    if let Some(tab) = tab {
+                        self.duplicate_pending_tab(tab, window, cx);
+                    }
+                }
+            },
+            "close" => {
+                if let Some(tab) = tab {
+                    self.close_tab_by_id(tab, cx);
+                } else if let Some(id) = anchor {
+                    self.request_close_tab_anchor(id, cx);
+                }
+            }
+            _ => {
+                if let Some(tab) = tab {
+                    self.open_tab_rename(tab, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Schedules or cancels hover-to-switch for one tab (R7).
+    pub(super) fn tab_hover_changed(
+        &mut self,
+        tab: TabId,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !hovered {
+            if self
+                .tab_hover_pending
+                .is_some_and(|(pending, _)| pending == tab)
+            {
+                self.tab_hover_pending = None;
+                self.tab_hover_token = self.tab_hover_token.wrapping_add(1);
+                cx.notify();
+            }
+            return;
+        }
+        let Some(delay) = self.tab_hover_switch_delay() else {
+            return;
+        };
+        if self.workspace.layout().active_tab_id() == Some(tab) {
+            return;
+        }
+        self.tab_hover_token = self.tab_hover_token.wrapping_add(1);
+        let token = self.tab_hover_token;
+        self.tab_hover_pending = Some((tab, token));
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(u64::from(delay)))
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.tab_hover_pending != Some((tab, token)) {
+                    return;
+                }
+                view.tab_hover_pending = None;
+                if view.tab_hover_switch_delay() != Some(delay) {
+                    return;
+                }
+                if let Some(index) = view
+                    .workspace
+                    .layout()
+                    .tabs()
+                    .iter()
+                    .position(|entry| entry.id() == tab)
+                    && view.workspace.layout().active_tab_id() != Some(tab)
+                {
+                    view.select_tab(index, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Remembers a tab that is being closed so it can be reopened (R7).
+    fn remember_closed_tab(&mut self, tab_id: TabId, cx: &gpui::App) {
+        let Some(saved) = self.workspace.layout().saved_tab(tab_id) else {
+            return;
+        };
+        let Some(tab) = self.workspace.layout().tab(tab_id) else {
+            return;
+        };
+        let mut local_shells = std::collections::BTreeMap::new();
+        for leaf in tab.leaves() {
+            let Some(session_id) = leaf.session() else {
+                continue;
+            };
+            let Some(kind) = self.workspace.session(session_id).map(|s| s.kind().clone()) else {
+                continue;
+            };
+            let SessionKind::Local { shell } = kind else {
+                continue;
+            };
+            let mut entry = self
+                .workspace
+                .local_entry(session_id)
+                .cloned()
+                .or_else(|| self.shell_of_session(session_id, shell));
+            if let Some(directory) = self
+                .pane_for(session_id)
+                .and_then(|pane| pane.read(cx).directory())
+                && let Some(shell) = entry.take()
+            {
+                entry = Some(shell.with_cwd(Some(std::path::PathBuf::from(directory))));
+            }
+            if let Some(entry) = entry {
+                local_shells.insert(leaf.id(), entry);
+            }
+        }
+        self.closed_tabs.push_front(ClosedTabSnapshot {
+            saved,
+            local_shells,
+        });
+        while self.closed_tabs.len() > MAX_CLOSED_TABS {
+            self.closed_tabs.pop_back();
+        }
+    }
+
+    /// Reopens the most recently closed tab with its split layout and directories (R7).
+    pub fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.closed_tabs.pop_front() else {
+            return;
+        };
+        let Some((tab_id, mapping)) = self.workspace.layout_mut().open_saved_tab(&snapshot.saved)
+        else {
+            return;
+        };
+        if self.workspace.destination() != Destination::LocalShells {
+            self.workspace.select(Destination::LocalShells);
+        }
+        self.session_terminal = true;
+        self.workbench_left.close_terminal_sidebar();
+        let old_of: std::collections::HashMap<shellune_core::PaneId, shellune_core::PaneId> =
+            mapping.into_iter().map(|(old, new)| (new, old)).collect();
+        let leaves: Vec<shellune_core::PaneId> = self
+            .workspace
+            .layout()
+            .tab(tab_id)
+            .map(|tab| tab.leaves().into_iter().map(|leaf| leaf.id()).collect())
+            .unwrap_or_default();
+        for pane in leaves {
+            if let Some(old) = old_of.get(&pane).copied()
+                && let Some(shell) = snapshot.local_shells.get(&old).cloned()
+            {
+                self.workspace.layout_mut().arm_adopt(pane);
+                self.start_shell(shell, cx);
+            } else {
+                self.connect_leaf(pane, None, cx);
+            }
+        }
+        self.checkpoint_layout();
+        self.show_layout_tab(window, cx);
+        cx.notify();
     }
 
     /// The keyboard handle of one tab of the strip, made the first time the tab is
@@ -33376,6 +33731,8 @@ const STRIP_ROUNDING_SLACK: gpui::Pixels = px(1.5);
 /// logical pixels before zoom.
 const STRIP_FADE_WIDTH: f32 = 48.0;
 const TAB_BROADCAST_ICON: f32 = 10.0;
+/// Edge of the lock mark on a locked tab, in logical pixels before zoom (R7).
+const TAB_LOCK_ICON: f32 = 10.0;
 
 /// The line box a tab's title is laid out in, in logical pixels before zoom.
 const TAB_TITLE_LINE_HEIGHT: f32 = 20.0;

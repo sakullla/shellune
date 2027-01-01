@@ -19,6 +19,8 @@ impl ExitDrafts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CloseScope {
     Session(SessionId),
+    LockedTabs,
+    RestoreWindows,
     Application,
 }
 
@@ -49,6 +51,10 @@ impl ShelluneView {
     pub(super) fn close_scope(&self) -> Option<CloseScope> {
         if self.app_close_question_active() {
             Some(CloseScope::Application)
+        } else if self.closing_locked.is_some() {
+            Some(CloseScope::LockedTabs)
+        } else if self.pending_restore_windows.is_some() {
+            Some(CloseScope::RestoreWindows)
         } else {
             self.closing
                 .filter(|id| self.close_needs_confirmation(*id))
@@ -65,7 +71,58 @@ impl ShelluneView {
         let zh = self.workspace.locale() == Locale::Chinese;
         let words = self.strings();
         let shared = copy::shared_for(self.workspace.locale());
+        let tabs_ux = copy::tabs_panes_ux::tabs_panes_ux_for(self.workspace.locale());
         let metrics = self.metrics();
+        if scope == CloseScope::RestoreWindows {
+            let count = self
+                .pending_restore_windows
+                .as_ref()
+                .map_or(0, |snapshot| snapshot.windows().len());
+            let body = div()
+                .px(metrics.space(spacing::LOOSE))
+                .pt(metrics.space(spacing::TIGHT))
+                .pb(metrics.space(spacing::BASE))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.label_size())
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .debug_selector(|| "startup.restore.body".to_owned())
+                        .child(copy::fill(
+                            tabs_ux.restore_windows_question_body,
+                            &[("count", &count.to_string())],
+                        )),
+                )
+                .into_any_element();
+            let (header, subtitle) = self.modal_header_asking(
+                tabs_ux.restore_windows_question.to_owned(),
+                None,
+                (Icon::Refresh, Tone::Warning),
+                "startup.restore.dismiss",
+                cx,
+                |view, cx| view.discard_restore_windows(cx),
+            );
+            let footer = self.confirmation_footer(
+                confirmation::Target::Close(CloseScope::RestoreWindows),
+                tabs_ux.restore_windows_no,
+                tabs_ux.restore_windows_yes,
+                cx,
+            );
+            return Some(self.modal_with(
+                window,
+                "startup.restore.question",
+                480.,
+                shell::ModalContent {
+                    header,
+                    subtitle,
+                    body,
+                    footer: Some(footer),
+                },
+                components::ModalBehaviour::default(),
+            ));
+        }
         let (prefix, headline, active, rules) = match scope {
             CloseScope::Application => {
                 let title = match (zh, self.terminate_pending) {
@@ -98,6 +155,13 @@ impl ShelluneView {
                     .collect(),
                 self.forwards.active_on(id),
             ),
+            CloseScope::LockedTabs => (
+                "tab.locked.close",
+                tabs_ux.tab_locked_close_title,
+                Vec::new(),
+                Vec::new(),
+            ),
+            CloseScope::RestoreWindows => unreachable!("handled above"),
         };
         let app = scope == CloseScope::Application;
         let mut list = div()
@@ -271,12 +335,66 @@ impl ShelluneView {
             list = list.child(group);
         }
 
+        if scope == CloseScope::LockedTabs {
+            let sessions = self
+                .closing_locked
+                .as_ref()
+                .map(|pending| pending.sessions.clone())
+                .unwrap_or_default();
+            let mut group = close_group(
+                Icon::Lock,
+                tabs_ux.tab_locked_close_title,
+                sessions.len(),
+                metrics,
+            );
+            if !sessions.is_empty() {
+                group = group.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(|| "tab.locked.close.lead".to_owned())
+                        .child(copy::fill(
+                            tabs_ux.tab_locked_close_lead,
+                            &[("count", &sessions.len().to_string())],
+                        )),
+                );
+            }
+            for (index, id) in sessions.iter().enumerate() {
+                let title = self
+                    .workspace
+                    .session(*id)
+                    .map(|session| session.title().to_owned())
+                    .unwrap_or_else(|| id.to_string());
+                group = group.child(
+                    div()
+                        .debug_selector(move || format!("tab.locked.close.session.{index}"))
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .py(metrics.space(spacing::TIGHT))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(metrics.label_size())
+                        .child(title),
+                );
+            }
+            list = list.child(group);
+        }
+
         let (id, dismiss, cancel, confirm) = match scope {
             CloseScope::Session(_) => (
                 "session.close.question",
                 "session.close.dismiss",
                 words.transfers_close_cancel,
                 words.transfers_close_confirm,
+            ),
+            CloseScope::LockedTabs => (
+                "tab.locked.close.question",
+                "tab.locked.close.dismiss",
+                tabs_ux.tab_locked_close_cancel,
+                tabs_ux.tab_locked_close_confirm,
             ),
             CloseScope::Application => (
                 "app.close.question",
@@ -290,10 +408,13 @@ impl ShelluneView {
                     "Discard and close"
                 },
             ),
+            CloseScope::RestoreWindows => unreachable!("handled above"),
         };
         let cancel_action = move |view: &mut Self, cx: &mut Context<Self>| match scope {
             CloseScope::Application => view.cancel_close_app(cx),
             CloseScope::Session(_) => view.cancel_close_session(cx),
+            CloseScope::LockedTabs => view.cancel_locked_tabs_close(cx),
+            CloseScope::RestoreWindows => unreachable!("handled above"),
         };
         let (header, subtitle) = self.modal_header_asking(
             headline.to_owned(),

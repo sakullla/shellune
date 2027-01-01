@@ -21,6 +21,8 @@ impl Target {
         match self {
             Self::Close(CloseScope::Application) => "app.close",
             Self::Close(CloseScope::Session(_)) => "session.close",
+            Self::Close(CloseScope::LockedTabs) => "tab.locked.close",
+            Self::Close(CloseScope::RestoreWindows) => "startup.restore",
             Self::Host(_) => "hosts.confirm",
             Self::Selection(_) => "hosts.batch_confirm",
             Self::ResetShortcuts(_) => "settings.keys.reset",
@@ -240,6 +242,8 @@ impl ShelluneView {
         match subject {
             Target::Close(CloseScope::Application) => self.cancel_close_app(cx),
             Target::Close(CloseScope::Session(_)) => self.cancel_close_session(cx),
+            Target::Close(CloseScope::LockedTabs) => self.cancel_locked_tabs_close(cx),
+            Target::Close(CloseScope::RestoreWindows) => self.discard_restore_windows(cx),
             Target::Host(_) => self.cancel_delete_host(cx),
             Target::Selection(_) => self.cancel_batch_delete_hosts(cx),
             Target::ResetShortcuts(_) => {
@@ -266,6 +270,8 @@ impl ShelluneView {
         match subject {
             Target::Close(CloseScope::Application) => self.confirm_close_app(window, cx),
             Target::Close(CloseScope::Session(_)) => self.confirm_close_session(cx),
+            Target::Close(CloseScope::LockedTabs) => self.confirm_locked_tabs_close(cx),
+            Target::Close(CloseScope::RestoreWindows) => self.confirm_restore_windows(cx),
             Target::Host(_) => self.confirm_delete_host(cx),
             Target::Selection(_) => self.confirm_batch_delete_hosts(cx),
             Target::ResetShortcuts(_) => self.keys_reset_all(cx),

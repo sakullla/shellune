@@ -55,6 +55,10 @@ pub const DEFAULT_HISTORY_SUGGEST_MAX_LEN: u16 = 256;
 pub const MIN_HISTORY_SUGGEST_MAX_LEN: u16 = 16;
 /// Maximum configurable upper bound for history suggestion length filtering (R5).
 pub const MAX_HISTORY_SUGGEST_MAX_LEN: u16 = 2_048;
+/// Minimum configurable hover-to-switch tab delay in milliseconds (R7).
+pub const MIN_TAB_HOVER_SWITCH_MS: u16 = 100;
+/// Maximum configurable hover-to-switch tab delay in milliseconds (R7).
+pub const MAX_TAB_HOVER_SWITCH_MS: u16 = 5_000;
 /// Default collapsible bottom drawer height in logical pixels (R3).
 pub const DEFAULT_BOTTOM_DRAWER_HEIGHT: f32 = 280.0;
 /// Minimum allowed collapsible bottom drawer height in logical pixels (R3).
@@ -457,6 +461,18 @@ pub struct Preferences {
     /// when the monitor panel is closed (R8). Absent means `true`. Local to this computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor_status_pill: Option<bool>,
+    /// What double-clicking a tab does: `"rename"` (default), `"duplicate"`, or `"close"`
+    /// (R7). Local to this computer: excluded from `SharedPreferences` and sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_double_click: Option<String>,
+    /// Delay in milliseconds before hovering an inactive tab switches to it (R7).
+    /// Absent or zero means off. Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_hover_switch_ms: Option<u16>,
+    /// What to do with saved windows on startup: `"keep"` (default), `"ask"`, or
+    /// `"discard"` (R7). Local to this computer: excluded from `SharedPreferences` and sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_windows: Option<String>,
 }
 
 impl Preferences {
@@ -782,6 +798,36 @@ impl Preferences {
     #[must_use]
     pub fn monitor_status_pill(&self) -> bool {
         self.monitor_status_pill.unwrap_or(true)
+    }
+
+    /// What double-clicking a tab does (defaults to `"rename"`, R7).
+    #[must_use]
+    pub fn tab_double_click(&self) -> &str {
+        match self.tab_double_click.as_deref() {
+            Some("duplicate") => "duplicate",
+            Some("close") => "close",
+            _ => "rename",
+        }
+    }
+
+    /// Effective hover-to-switch tab delay in milliseconds, or `None` when off (R7).
+    ///
+    /// A stored value outside [`MIN_TAB_HOVER_SWITCH_MS`]..=[`MAX_TAB_HOVER_SWITCH_MS`]
+    /// is treated as off instead of applied.
+    #[must_use]
+    pub fn tab_hover_switch_ms(&self) -> Option<u16> {
+        self.tab_hover_switch_ms
+            .filter(|ms| (MIN_TAB_HOVER_SWITCH_MS..=MAX_TAB_HOVER_SWITCH_MS).contains(ms))
+    }
+
+    /// What startup does with saved windows: `"keep"` (default), `"ask"` or `"discard"` (R7).
+    #[must_use]
+    pub fn restore_windows(&self) -> &str {
+        match self.restore_windows.as_deref() {
+            Some("ask") => "ask",
+            Some("discard") => "discard",
+            _ => "keep",
+        }
     }
 
     /// Saved linked shell+terminal theme preset identifier, trimmed when non-empty (R1).

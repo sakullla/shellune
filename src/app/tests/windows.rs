@@ -157,6 +157,14 @@ async fn restoring_a_workspace_stays_pending_and_a_bad_host_is_local(cx: &mut Te
         rewritten,
         "closing the window does not replace the saved layout"
     );
+
+    // R7: tab/window preferences default without changing the existing restore format.
+    cx.update(|_window, app| {
+        let table = view.read(app).current_preferences_for_test();
+        assert_eq!(table.tab_double_click(), "rename");
+        assert_eq!(table.tab_hover_switch_ms(), None);
+        assert_eq!(table.restore_windows(), "keep");
+    });
 }
 
 #[gpui::test]

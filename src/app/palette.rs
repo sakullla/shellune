@@ -207,6 +207,7 @@ pub fn frecency_key(command: Command) -> Option<String> {
         Command::ToggleMcpServer => "action:toggle_mcp_server".to_owned(),
         Command::CopyMcpConfig => "action:copy_mcp_config".to_owned(),
         Command::OpenTransfers => "action:open_transfers".to_owned(),
+        Command::ReopenClosedTab => "action:reopen_closed_tab".to_owned(),
         Command::OpenLayoutTemplates => "action:layout_templates".to_owned(),
         Command::OpenSettingsCategory(index) => format!("settings:cat:{index}"),
         Command::OpenBatchTasks => "action:open_batch_tasks".to_owned(),
@@ -348,6 +349,8 @@ pub enum Command {
     CycleTabAccent(SessionId),
     /// Clears the distinguishing colour of an open session's tab.
     ClearTabAccent(SessionId),
+    /// Reopens the most recently closed tab from its layout snapshot (R7).
+    ReopenClosedTab,
     /// Splits the pane on screen to the right, the way the shortcut does.
     SplitRight,
     /// Splits the pane on screen downwards.

@@ -328,6 +328,15 @@ async fn row_commands_appear_with_the_keyboard_and_answer_their_keys(cx: &mut Te
     assert_eq!(tabs(cx).len(), 1);
     press_key(cx, "escape");
 
+    // R7: a tab's menu locks and unlocks it, and the locked mark is visible on the tab.
+    right_click(cx, "session.tab.0");
+    assert!(cx.debug_bounds("tab.menu.lock").is_some());
+    click(cx, "tab.menu.lock");
+    assert!(cx.debug_bounds("session.tab.lock.0").is_some());
+    right_click(cx, "session.tab.0");
+    click(cx, "tab.menu.unlock");
+    assert!(cx.debug_bounds("session.tab.lock.0").is_none());
+
     // A rule's delete shows for the row the keyboard is on and is pressed with Enter.
     go(cx, crate::app::actions::OpenPalette);
     type_here(cx, "custom keyword highlight");

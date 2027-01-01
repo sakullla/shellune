@@ -81,7 +81,7 @@ use gpui::{
     WindowId, WindowOptions, px, size,
 };
 use shellune_core::SavedWindowBounds;
-use shellune_storage::{HostStore, SecretStore, TrustStore, WorkspaceStore};
+use shellune_storage::{HostStore, PreferencesStore, SecretStore, TrustStore, WorkspaceStore};
 
 use crate::app::keymap::Keymap;
 use crate::app::nav::Platform;
@@ -384,17 +384,25 @@ pub(crate) fn shellune_window_options(bounds: WindowBounds, cx: &App) -> WindowO
 fn open_startup_windows(cx: &mut App) -> Result<(), String> {
     AppHub::ensure(cx);
     let data_root = view::default_data_root();
-    let saved_windows: Vec<Option<SavedWindowBounds>> = WorkspaceStore::at(&data_root)
+    let restore_choice = PreferencesStore::at(&data_root)
         .load()
-        .ok()
-        .map(|snapshot| {
-            if snapshot.windows().is_empty() {
-                vec![None]
-            } else {
-                snapshot.windows().iter().map(|w| w.bounds()).collect()
-            }
-        })
-        .unwrap_or_else(|| vec![None]);
+        .restore_windows()
+        .to_owned();
+    let saved_windows: Vec<Option<SavedWindowBounds>> = if restore_choice == "discard" {
+        vec![None]
+    } else {
+        WorkspaceStore::at(&data_root)
+            .load()
+            .ok()
+            .map(|snapshot| {
+                if snapshot.windows().is_empty() {
+                    vec![None]
+                } else {
+                    snapshot.windows().iter().map(|w| w.bounds()).collect()
+                }
+            })
+            .unwrap_or_else(|| vec![None])
+    };
 
     let first_bounds = hub::initial_window_bounds(saved_windows[0], 0, cx);
     let first_options = shellune_window_options(first_bounds, cx);
@@ -412,7 +420,16 @@ fn open_startup_windows(cx: &mut App) -> Result<(), String> {
     });
 
     // Restore additional windows (window index 1..N) with their clamped bounds and layouts.
-    for (idx, saved) in saved_windows.into_iter().enumerate().skip(1) {
+    // With Ask, the first window asks once and opens the rest after the answer (R7).
+    for (idx, saved) in saved_windows
+        .into_iter()
+        .enumerate()
+        .skip(if restore_choice == "ask" {
+            usize::MAX
+        } else {
+            1
+        })
+    {
         let bounds = hub::initial_window_bounds(saved, idx, cx);
         let options = shellune_window_options(bounds, cx);
         let root_clone = data_root.clone();
@@ -441,6 +458,47 @@ fn open_startup_windows(cx: &mut App) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// Opens the saved workspaces after window index 0 when the startup Ask prompt was
+/// answered with Restore (R7).
+pub(crate) fn open_restored_additional_windows(data_root: &std::path::Path, cx: &mut App) {
+    AppHub::ensure(cx);
+    let Ok(snapshot) = WorkspaceStore::at(data_root).load() else {
+        return;
+    };
+    if snapshot.windows().len() <= 1 {
+        return;
+    }
+    let data_root = data_root.to_path_buf();
+    for (idx, saved_window) in snapshot.windows().iter().enumerate().skip(1) {
+        let bounds = hub::initial_window_bounds(saved_window.bounds(), idx, cx);
+        let options = shellune_window_options(bounds, cx);
+        let root_clone = data_root.clone();
+        let Ok(handle) = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| {
+                ShelluneView::for_restored_window(
+                    cx,
+                    HostStore::at(root_clone.clone()),
+                    TrustStore::at(root_clone),
+                    idx,
+                )
+            });
+            window.focus(view.read(cx).root_focus());
+            view
+        }) else {
+            continue;
+        };
+        let slot = AppHub::register_window(
+            handle,
+            data_root.clone(),
+            gpui_window_bounds_to_saved(bounds),
+            cx,
+        );
+        let _ = handle.update(cx, |view, window, cx| {
+            view.attach_window_registration(handle.window_id(), slot, window, cx);
+        });
+    }
 }
 
 /// Opens an additional Shellune window sharing `data_root`, Vault, stores, preferences,

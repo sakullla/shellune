@@ -133,6 +133,9 @@ pub(super) fn aliases(item: Item, locale: Locale) -> &'static str {
         (Item::HostSearchExact, _) => {
             "host search exact literal word pinyin initials clear 主机 搜索 精准 精确 字面 匹配 拼音 首字母 清除"
         }
+        (Item::TabBehavior, _) => {
+            "tab tabs window windows double click rename duplicate close hover switch delay restore startup discard ask keep 标签 窗口 双击 重命名 复制 关闭 悬停 切换 延迟 恢复 启动 保留 丢弃 询问"
+        }
         (Item::DefaultShell, _) => {
             "shell program profile executable bash fish zsh powershell pwsh 本地 程序 配置文件 默认 启动"
         }

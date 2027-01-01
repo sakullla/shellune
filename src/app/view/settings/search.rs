@@ -311,6 +311,7 @@ impl ShelluneView {
                 Item::Motion => control(self, "settings.motion"),
                 Item::OsIcons => control(self, "settings.os_icons"),
                 Item::HostSearchExact => control(self, "settings.host_search_exact"),
+                Item::TabBehavior => control(self, "settings.tab_double_click"),
                 Item::Scheme => control(self, "settings.scheme"),
                 Item::TerminalPadding => control(self, "settings.terminal.padding"),
                 Item::FontFamily => self.terminal_font_picker.primary_trigger_focus.clone(),

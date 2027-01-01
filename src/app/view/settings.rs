@@ -383,6 +383,8 @@ pub(crate) enum Item {
     OsIcons,
     /// Exact literal host search toggle (R1).
     HostSearchExact,
+    /// Tab double-click, hover switching and startup window restore (R7).
+    TabBehavior,
     Scheme,
     TerminalPadding,
     FontFamily,
@@ -440,7 +442,7 @@ pub(crate) enum Item {
 }
 
 /// The items of every category, in display order (R3: consolidated 8 categories).
-const APPEARANCE: [Item; 10] = [
+const APPEARANCE: [Item; 11] = [
     Item::Theme,
     Item::Language,
     Item::UiDensity,
@@ -448,6 +450,7 @@ const APPEARANCE: [Item; 10] = [
     Item::Motion,
     Item::OsIcons,
     Item::HostSearchExact,
+    Item::TabBehavior,
     Item::BellNotice,
     Item::FinishedNotice,
     Item::DesktopNotify,
@@ -563,8 +566,8 @@ impl Category {
         match self {
             Self::Appearance => vec![
                 ("appearance-colors", wb.settings_colors, &APPEARANCE[..1]),
-                ("appearance", wb.settings_display, &APPEARANCE[1..7]),
-                ("notices", ux.settings_notices, &APPEARANCE[7..]),
+                ("appearance", wb.settings_display, &APPEARANCE[1..8]),
+                ("notices", ux.settings_notices, &APPEARANCE[8..]),
             ],
             Self::Data => vec![
                 ("data", wb.settings_hosts, &DATA[..2]),
@@ -602,6 +605,7 @@ impl Item {
             | Self::Motion
             | Self::OsIcons
             | Self::HostSearchExact
+            | Self::TabBehavior
             | Self::BellNotice
             | Self::FinishedNotice
             | Self::DesktopNotify => Category::Appearance,
@@ -682,6 +686,7 @@ impl Item {
             Self::Motion => "motion",
             Self::OsIcons => "os-icons",
             Self::HostSearchExact => "host-search-exact",
+            Self::TabBehavior => "tab-behavior",
             Self::Scheme => "scheme",
             Self::TerminalPadding => "terminal-padding",
             Self::FontFamily => "font-family",
@@ -738,6 +743,9 @@ impl Item {
             Self::Motion => ux.settings_motion,
             Self::OsIcons => ux.settings_os_icons,
             Self::HostSearchExact => ux.settings_host_search_exact,
+            Self::TabBehavior => {
+                copy::tabs_panes_ux::tabs_panes_ux_for(locale).tabs_windows_settings_label
+            }
             Self::Scheme => ux.settings_scheme,
             Self::TerminalPadding => {
                 copy::workbench_ux::workbench_ux_for(locale).terminal_padding_label
@@ -814,6 +822,9 @@ impl Item {
             Self::Motion => ux.settings_motion_hint,
             Self::OsIcons => ux.settings_os_icons_hint,
             Self::HostSearchExact => ux.settings_host_search_exact_hint,
+            Self::TabBehavior => {
+                copy::tabs_panes_ux::tabs_panes_ux_for(locale).tabs_windows_settings_hint
+            }
             Self::Scheme => ux.settings_scheme_hint,
             Self::TerminalPadding => {
                 copy::workbench_ux::workbench_ux_for(locale).terminal_padding_hint
@@ -2434,6 +2445,12 @@ impl ShelluneView {
                     cx,
                     |view, on, cx| view.set_host_search_exact(on, cx),
                 )),
+            ),
+            Item::TabBehavior => self.settings_stacked_row(
+                "tab-behavior",
+                label,
+                item.hint(self.workspace.locale()),
+                self.settings_tab_behavior_control(cx),
             ),
             Item::BellNotice => self.settings_row(
                 "bell-notice",
@@ -4841,6 +4858,95 @@ impl ShelluneView {
                     ),
             )
             .child(preset_row)
+    }
+
+    /// Tab double-click action, hover switch delay and startup window restore (R7).
+    fn settings_tab_behavior_control(&self, cx: &mut Context<Self>) -> Div {
+        let labels = copy::tabs_panes_ux::tabs_panes_ux_for(self.workspace.locale());
+        let double_click_current = self.tab_double_click_action();
+        let double_click = self.segments(
+            "settings.tab_double_click",
+            vec![
+                (
+                    labels.tab_double_click_rename.to_owned(),
+                    double_click_current == "rename",
+                ),
+                (
+                    labels.tab_double_click_duplicate.to_owned(),
+                    double_click_current == "duplicate",
+                ),
+                (
+                    labels.tab_double_click_close.to_owned(),
+                    double_click_current == "close",
+                ),
+            ],
+            cx,
+            |view, index, cx| {
+                let action = ["rename", "duplicate", "close"][index.min(2)];
+                view.set_tab_double_click(action, cx);
+            },
+        );
+        let current_delay = self.tab_hover_switch_delay();
+        let mut delays: Vec<Option<u16>> = vec![None, Some(200), Some(400), Some(800), Some(1_600)];
+        if let Some(current) = current_delay
+            && !delays.contains(&Some(current))
+        {
+            delays.push(Some(current));
+            delays.sort_unstable();
+            if let Some(none_index) = delays.iter().position(Option::is_none) {
+                delays.remove(none_index);
+                delays.insert(0, None);
+            }
+        }
+        let delay_options = delays
+            .iter()
+            .map(|delay| {
+                let label = match delay {
+                    None => labels.tab_hover_off.to_owned(),
+                    Some(ms) => format!("{ms} ms"),
+                };
+                (label, *delay == current_delay)
+            })
+            .collect();
+        let delay_choices = delays.clone();
+        let hover = self.segments(
+            "settings.tab_hover_switch",
+            delay_options,
+            cx,
+            move |view, index, cx| {
+                if let Some(choice) = delay_choices.get(index).copied() {
+                    view.set_tab_hover_switch_ms(choice, cx);
+                }
+            },
+        );
+        let restore_current = self.restore_windows_action();
+        let restore = self.segments(
+            "settings.restore_windows",
+            vec![
+                (
+                    labels.restore_window_keep.to_owned(),
+                    restore_current == "keep",
+                ),
+                (
+                    labels.restore_window_ask.to_owned(),
+                    restore_current == "ask",
+                ),
+                (
+                    labels.restore_window_discard.to_owned(),
+                    restore_current == "discard",
+                ),
+            ],
+            cx,
+            |view, index, cx| {
+                let action = ["keep", "ask", "discard"][index.min(2)];
+                view.set_restore_windows(action, cx);
+            },
+        );
+        self.settings_row_stack([
+            self.settings_sub_row(labels.tab_double_click_label, double_click),
+            self.settings_sub_row(labels.tab_hover_switch_label, hover),
+            self.settings_sub_row(labels.tab_restore_windows_label, restore),
+        ])
     }
 
     /// Opt-in Copy-on-Select toggle and right-click selector with clean hairline sub-rows.

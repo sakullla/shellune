@@ -24,7 +24,7 @@ use crate::app::layout::{Direction, LayoutNotice, Node};
 use crate::app::nav::Destination;
 use crate::app::terminal::FOCUS_EXIT_BAR_HEIGHT;
 use crate::app::theme::{self, Tone, palette, spacing};
-use crate::app::view::{ShelluneView, SplitDrag};
+use crate::app::view::{LockedTabClose, ShelluneView, SplitDrag};
 
 /// The width of the band between two split panes that the pointer drags, before scaling (R4).
 const DIVIDER_BAND: f32 = 6.0;
@@ -80,55 +80,99 @@ impl ShelluneView {
             self.publish_own_workspace_to_hub();
             return;
         }
+        if self.restore_windows_action() == "discard" {
+            self.layout_persist = true;
+            self.publish_own_workspace_to_hub();
+            return;
+        }
         match read {
             Err(error) => {
                 self.layout_persist = false;
                 self.layout_error = Some(error);
             }
             Ok(snapshot) => {
-                self.layout_persist = true;
-                // A pane may name a host or a connection of another protocol; both are
-                // saved records, so a restore asks the book about either one.
-                let restored = snapshot.restore(|id| self.book.contains_connection(id));
-                let target_index = self.restore_window_index.unwrap_or(0);
-                let Some(window_restored) = restored.windows().get(target_index) else {
-                    self.publish_own_workspace_to_hub();
-                    return;
-                };
-                if let Some(bounds) = window_restored.bounds()
-                    && self.window_bounds.is_none()
+                if self.restore_windows_action() == "ask"
+                    && snapshot
+                        .windows()
+                        .iter()
+                        .any(|window| !window.tabs().is_empty())
                 {
-                    self.window_bounds = Some(bounds);
-                }
-                if window_is_blank(window_restored) {
-                    self.publish_own_workspace_to_hub();
+                    self.pending_restore_windows = Some(snapshot);
                     return;
                 }
-                let section = window_restored.panel().section();
-                let visible = window_restored.panel().visible();
-                self.workspace.install_restored_window(window_restored);
-                if visible {
-                    match section {
-                        PanelSection::Hosts => {
-                            self.workspace.select(Destination::Hosts);
-                        }
-                        PanelSection::Transfers => {
-                            self.workspace.select(Destination::Transfers);
-                        }
-                        PanelSection::Forwards => {
-                            self.workspace.select(Destination::Forwards);
-                            self.workspace.set_context(PanelSection::Forwards);
-                        }
-                        PanelSection::Files | PanelSection::None => {}
-                    }
-                }
-                if self.workspace.layout().has_tabs() {
-                    self.session_terminal = true;
-                    self.active = self.workspace.layout().active_session();
-                }
-                self.publish_own_workspace_to_hub();
+                self.install_restored_workspace_snapshot(&snapshot);
             }
         }
+    }
+
+    /// Installs one saved window of `snapshot` as waiting panes (R7).
+    fn install_restored_workspace_snapshot(&mut self, snapshot: &WorkspaceSnapshot) {
+        self.layout_persist = true;
+        // A pane may name a host or a connection of another protocol; both are
+        // saved records, so a restore asks the book about either one.
+        let restored = snapshot.restore(|id| self.book.contains_connection(id));
+        let target_index = self.restore_window_index.unwrap_or(0);
+        let Some(window_restored) = restored.windows().get(target_index) else {
+            self.publish_own_workspace_to_hub();
+            return;
+        };
+        if let Some(bounds) = window_restored.bounds()
+            && self.window_bounds.is_none()
+        {
+            self.window_bounds = Some(bounds);
+        }
+        if window_is_blank(window_restored) {
+            self.publish_own_workspace_to_hub();
+            return;
+        }
+        let section = window_restored.panel().section();
+        let visible = window_restored.panel().visible();
+        self.workspace.install_restored_window(window_restored);
+        if visible {
+            match section {
+                PanelSection::Hosts => {
+                    self.workspace.select(Destination::Hosts);
+                }
+                PanelSection::Transfers => {
+                    self.workspace.select(Destination::Transfers);
+                }
+                PanelSection::Forwards => {
+                    self.workspace.select(Destination::Forwards);
+                    self.workspace.set_context(PanelSection::Forwards);
+                }
+                PanelSection::Files | PanelSection::None => {}
+            }
+        }
+        if self.workspace.layout().has_tabs() {
+            self.session_terminal = true;
+            self.active = self.workspace.layout().active_session();
+        }
+        self.publish_own_workspace_to_hub();
+    }
+
+    /// Restores the saved windows after the Ask prompt was accepted (R7).
+    pub(super) fn confirm_restore_windows(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.pending_restore_windows.take() else {
+            return;
+        };
+        self.install_restored_workspace_snapshot(&snapshot);
+        if snapshot.windows().len() > 1 {
+            let root = self.store.root().to_path_buf();
+            cx.defer(move |cx| {
+                crate::app::open_restored_additional_windows(&root, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Starts with a blank window instead of restoring when Ask was chosen (R7).
+    pub(super) fn discard_restore_windows(&mut self, cx: &mut Context<Self>) {
+        if self.pending_restore_windows.take().is_none() {
+            return;
+        }
+        self.layout_persist = true;
+        self.publish_own_workspace_to_hub();
+        cx.notify();
     }
 
     /// Publishes this window's latest layout and bounds into [`AppHub`]'s shared
@@ -1136,14 +1180,55 @@ impl ShelluneView {
     }
 
     fn close_tab_indexes(&mut self, cx: &mut Context<Self>, drop_index: impl Fn(usize) -> bool) {
-        let tabs: Vec<(TabId, Vec<SessionId>)> = self
+        let ids: Vec<TabId> = self
             .workspace
             .layout()
             .tabs()
             .iter()
             .enumerate()
             .filter(|(index, _)| drop_index(*index))
-            .map(|(_, tab)| (tab.id(), sessions_in_node(tab.root())))
+            .map(|(_, tab)| tab.id())
+            .collect();
+        self.close_tab_ids(ids, false, cx);
+    }
+
+    /// Closes the named tabs; a locked tab asks once before anything closes (R7).
+    fn close_tab_ids(&mut self, ids: Vec<TabId>, confirmed: bool, cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            self.sync_layout_focus(cx);
+            self.checkpoint_layout();
+            cx.notify();
+            return;
+        }
+        if !confirmed {
+            let mut closing_sessions = Vec::new();
+            let mut any_locked = false;
+            for id in &ids {
+                if let Some(tab) = self.workspace.layout().tab(*id) {
+                    if tab.locked() {
+                        any_locked = true;
+                    }
+                    closing_sessions.extend(tab.session_ids());
+                }
+            }
+            if any_locked {
+                self.closing_locked = Some(LockedTabClose {
+                    tabs: ids,
+                    sessions: closing_sessions,
+                    close_tabs: true,
+                });
+                cx.notify();
+                return;
+            }
+        }
+        let tabs: Vec<(TabId, Vec<SessionId>)> = ids
+            .iter()
+            .filter_map(|id| {
+                self.workspace
+                    .layout()
+                    .tab(*id)
+                    .map(|tab| (*id, tab.session_ids()))
+            })
             .collect();
         let mut sessions = Vec::new();
         for (tab, in_tab) in tabs {
@@ -1155,6 +1240,7 @@ impl ShelluneView {
                 self.workspace.layout_mut().drop_pending_on_tab(tab);
                 sessions.extend(in_tab);
             } else {
+                self.remember_closed_tab(tab, cx);
                 sessions.extend(self.workspace.layout_mut().take_tab(tab));
             }
         }
@@ -1167,6 +1253,39 @@ impl ShelluneView {
         self.sync_layout_focus(cx);
         self.checkpoint_layout();
         self.close_sessions(sessions, cx);
+    }
+
+    /// Closes the locked tabs the confirmation listed (R7).
+    pub(super) fn confirm_locked_tabs_close(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.closing_locked.take() else {
+            return;
+        };
+        if pending.close_tabs {
+            self.close_tab_ids(pending.tabs, true, cx);
+            return;
+        }
+        for id in pending.sessions {
+            if self.workspace.session(id).is_none() {
+                continue;
+            }
+            if self.close_needs_confirmation(id) {
+                if self.closing.is_none() {
+                    self.closing = Some(id);
+                } else if self.closing != Some(id) && !self.closing_queue.contains(&id) {
+                    self.closing_queue.push_back(id);
+                }
+            } else {
+                self.close_session(id, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Leaves the locked tabs open (R7).
+    pub(super) fn cancel_locked_tabs_close(&mut self, cx: &mut Context<Self>) {
+        if self.closing_locked.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// The active tab, or the pending layout, drawn as a tree.
@@ -2808,12 +2927,18 @@ impl ShelluneView {
         let strings = self.strings();
         let tab = self.workspace.layout().tabs().get(index);
         let tab_id = tab.map(|tab| tab.id());
+        let locked = tab.is_some_and(|tab| tab.locked());
         let title = self.pending_tab_title(index);
         let accent = tab.and_then(|tab| tab.accent());
         let selected = self.tab_is_current(index);
         let tooltip = format!("{title} · {}", strings.pane_pending);
         let title_width = super::tab_title_width(window, &title, metrics);
         let (panes, panes_room) = self.tab_panes_badge(index, window);
+        let lock_room = if locked {
+            metrics.scale(super::TAB_LOCK_ICON + super::TAB_BODY_GAP)
+        } else {
+            px(0.0)
+        };
         let focus = tab_id.map(|tab| self.tab_focus_handle(tab, cx));
         let keyboard_on = focus.as_ref().is_some_and(|focus| focus.is_focused(window));
         let frame = super::browser_tab(
@@ -2826,7 +2951,10 @@ impl ShelluneView {
         // As wide as its title, within the strip's bounds, as a session tab (R2).
         .max_w(metrics.tab_max_width())
         .flex_shrink()
-        .min_w((self.tab_min_width(title_width, false) + panes_room).min(metrics.tab_max_width()))
+        .min_w(
+            (self.tab_min_width(title_width, false) + panes_room + lock_room)
+                .min(metrics.tab_max_width()),
+        )
         .when_some(focus, |frame, focus| frame.track_focus(&focus))
         // A waiting tab the keyboard is on wears the same focus ring as a live one:
         // the current tab shows its close button anyway (R2).
@@ -2847,13 +2975,17 @@ impl ShelluneView {
         .on_click(
             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                 this.select_tab(index, window, cx);
-                if event.click_count() == 2
-                    && let Some(tab) = this.workspace.layout().tabs().get(index).map(|t| t.id())
-                {
-                    this.open_tab_rename(tab, window, cx);
+                if event.click_count() == 2 {
+                    let tab = this.workspace.layout().tabs().get(index).map(|t| t.id());
+                    this.handle_tab_double_click(tab, None, window, cx);
                 }
             }),
         )
+        .when_some(tab_id, |frame, tab_id| {
+            frame.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                this.tab_hover_changed(tab_id, *hovered, window, cx);
+            }))
+        })
         .on_mouse_down(
             MouseButton::Middle,
             cx.listener(move |this, _event, _window, cx| {
@@ -2878,6 +3010,27 @@ impl ShelluneView {
                 ("session.tab.pulse", index),
                 format!("session.tab.dot.{index}"),
             ))
+            .when(locked, |body| {
+                body.child(
+                    div()
+                        .id(SharedString::from(format!("session.tab.lock.{index}")))
+                        .debug_selector(move || format!("session.tab.lock.{index}"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .tooltip(crate::app::components::tooltip(
+                            crate::app::copy::tabs_panes_ux::tabs_panes_ux_for(
+                                self.workspace.locale(),
+                            )
+                            .tab_locked_tip,
+                        ))
+                        .child(crate::app::icons::icon(
+                            crate::app::icons::Icon::Lock,
+                            metrics.scale(super::TAB_LOCK_ICON),
+                            theme::swatch(palette::ACCENT),
+                        )),
+                )
+            })
             .child(super::tab_title_label(
                 title,
                 None,

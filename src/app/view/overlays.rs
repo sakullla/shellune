@@ -1037,6 +1037,21 @@ impl ShelluneView {
                 });
             }
         }
+        if !self.closed_tabs.is_empty() {
+            let tabs_ux = copy::tabs_panes_ux::tabs_panes_ux_for(locale);
+            entries.push(Entry {
+                command: Command::ReopenClosedTab,
+                group: Group::Actions,
+                title: tabs_ux.tab_reopen_closed.to_owned(),
+                detail: copy::fill(
+                    tabs_ux.tab_reopen_closed_detail,
+                    &[("count", &self.closed_tabs.len().to_string())],
+                ),
+                shortcut: None,
+                icon: Icon::Clock,
+                current: false,
+            });
+        }
         entries.push(Entry {
             command: Command::QuickConnect,
             group: Group::Actions,
@@ -1823,6 +1838,7 @@ impl ShelluneView {
                     self.set_tab_accent(tab, None, cx);
                 }
             }
+            Command::ReopenClosedTab => self.reopen_closed_tab(window, cx),
             Command::SplitRight => self.split_active(SplitAxis::LeftRight, window, cx),
             Command::SplitDown => self.split_active(SplitAxis::TopBottom, window, cx),
             Command::TogglePaneZoom => self.toggle_active_zoom(window, cx),
@@ -2445,7 +2461,14 @@ impl ShelluneView {
         let can_duplicate =
             session.is_some() || tab.is_some_and(|tab| self.pending_tab_can_duplicate(tab));
         rows.push(Some((TabMenuAction::Duplicate, can_duplicate)));
+        rows.push(Some((
+            TabMenuAction::ReopenClosed,
+            !self.closed_tabs.is_empty(),
+        )));
         rows.push(Some((TabMenuAction::Rename, tab.is_some())));
+        if tab.is_some() {
+            rows.push(Some((TabMenuAction::Lock, true)));
+        }
         if let Some(tab) = tab {
             if self.detachable_pane(tab).is_some() {
                 rows.push(Some((TabMenuAction::DetachPane, true)));
@@ -2512,10 +2535,12 @@ impl ShelluneView {
     fn tab_menu_visual(
         &self,
         action: TabMenuAction,
+        locked: bool,
     ) -> (SharedString, &'static str, Icon, Option<String>) {
         let strings = self.strings();
         let ux = copy::ux_for(self.workspace.locale());
         let broadcast = copy::broadcast_for(self.workspace.locale());
+        let tabs_ux = copy::tabs_panes_ux::tabs_panes_ux_for(self.workspace.locale());
         let shortcut = match action {
             TabMenuAction::Reconnect => self.keymap.label("session.reconnect"),
             TabMenuAction::BroadcastStart | TabMenuAction::BroadcastStop => {
@@ -2544,7 +2569,14 @@ impl ShelluneView {
             TabMenuAction::Duplicate => {
                 (strings.tab_menu_duplicate, "tab.menu.duplicate", Icon::Copy)
             }
+            TabMenuAction::ReopenClosed => (
+                tabs_ux.tab_reopen_closed,
+                "tab.menu.reopen_closed",
+                Icon::Clock,
+            ),
             TabMenuAction::Rename => (strings.tab_menu_rename, "tab.menu.rename", Icon::Pencil),
+            TabMenuAction::Lock if locked => (tabs_ux.tab_unlock, "tab.menu.unlock", Icon::Unlock),
+            TabMenuAction::Lock => (tabs_ux.tab_lock, "tab.menu.lock", Icon::Lock),
             TabMenuAction::DetachPane => (
                 ux.pane_detach_to_tab,
                 "tab.menu.detach_pane",
@@ -2646,7 +2678,13 @@ impl ShelluneView {
             (TabMenuAction::Duplicate, None, Some(tab)) => {
                 self.duplicate_pending_tab(tab, window, cx);
             }
+            (TabMenuAction::ReopenClosed, _, _) => self.reopen_closed_tab(window, cx),
             (TabMenuAction::Rename, _, Some(tab)) => self.open_tab_rename(tab, window, cx),
+            (TabMenuAction::Lock, _, Some(tab)) => {
+                let locked = self.workspace.layout().tab_locked(tab);
+                self.workspace.layout_mut().set_locked(tab, !locked);
+                cx.notify();
+            }
             (TabMenuAction::DetachPane, _, Some(tab)) => {
                 if let Some(pane) = self.detachable_pane(tab) {
                     self.detach_pane_to_tab(pane, window, cx);
@@ -2799,7 +2837,8 @@ impl ShelluneView {
                 );
                 continue;
             }
-            let (label, selector, icon, shortcut) = self.tab_menu_visual(action);
+            let locked = tab.is_some_and(|tab| self.workspace.layout().tab_locked(tab));
+            let (label, selector, icon, shortcut) = self.tab_menu_visual(action, locked);
             // The shared menu entry, with the shortcut in force at its far end: the tab's
             // menu is the same object as every other menu (R2).
             let entry = components::menu_entry_selected(
@@ -2870,7 +2909,9 @@ pub(super) enum TabMenuAction {
     /// Take this tab's panes into the tab on screen.
     Merge(SplitAxis),
     Duplicate,
+    ReopenClosed,
     Rename,
+    Lock,
     DetachPane,
     BroadcastChoose,
     BroadcastStart,

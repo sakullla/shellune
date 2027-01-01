@@ -164,6 +164,8 @@ pub struct Tab {
     custom_title: Option<String>,
     /// The colour that tells this tab from its neighbours, when one was chosen.
     accent: Option<TabAccent>,
+    /// Whether closing this tab asks for confirmation first (R7). Device-local runtime state.
+    locked: bool,
     root: Node,
     active: Option<PaneId>,
     /// The pane that fills the tab, when the user has zoomed. Not persisted.
@@ -207,6 +209,12 @@ impl Tab {
     #[must_use]
     pub fn accent(&self) -> Option<TabAccent> {
         self.accent
+    }
+
+    /// Whether closing this tab asks for confirmation first (R7).
+    #[must_use]
+    pub fn locked(&self) -> bool {
+        self.locked
     }
 
     /// Pane tree.
@@ -387,6 +395,76 @@ impl SessionLayout {
             }
             _ => false,
         }
+    }
+
+    /// Locks or unlocks a tab (R7). Returns whether the mark changed.
+    pub fn set_locked(&mut self, id: TabId, locked: bool) -> bool {
+        match self.tab_mut(id) {
+            Some(tab) if tab.locked != locked => {
+                tab.locked = locked;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a tab is locked (R7).
+    #[must_use]
+    pub fn tab_locked(&self, id: TabId) -> bool {
+        self.tab(id).is_some_and(Tab::locked)
+    }
+
+    /// Captures one tab as a workspace snapshot tab, keeping its layout and labels.
+    ///
+    /// The result carries no running session or process; it is the shape a closed tab
+    /// is remembered by so it can be reopened (R7).
+    #[must_use]
+    pub fn saved_tab(&self, id: TabId) -> Option<WorkspaceTab> {
+        let tab = self.tab(id)?;
+        let title = tab.display_title().trim();
+        let title = if title.is_empty() { "Session" } else { title };
+        let mut saved =
+            WorkspaceTab::with_id(tab.id, title, node_to_saved(&tab.root).ok()?).ok()?;
+        saved.set_active_pane(tab.active.filter(|pane| contains(&tab.root, *pane)));
+        saved.set_custom_title(tab.custom_title.clone());
+        saved.set_accent(tab.accent);
+        Some(saved)
+    }
+
+    /// Adds a saved tab as waiting panes with new identities and selects it.
+    ///
+    /// Returns the new tab and each old-to-new pane mapping, so a caller can restore
+    /// remembered per-pane details such as a shell's working directory (R7).
+    pub fn open_saved_tab(
+        &mut self,
+        saved: &WorkspaceTab,
+    ) -> Option<(TabId, Vec<(PaneId, PaneId)>)> {
+        let mut mapping = Vec::new();
+        let mut seed = self.next_split;
+        let root = node_from_saved(saved.root(), &mut mapping, &mut seed);
+        self.next_split = seed;
+        let tab_id = TabId::new();
+        let active = saved
+            .active_pane()
+            .and_then(|old| {
+                mapping
+                    .iter()
+                    .find(|(from, _)| *from == old)
+                    .map(|(_, to)| *to)
+            })
+            .or_else(|| first_pane(&root));
+        self.tabs.push(Tab {
+            id: tab_id,
+            title: saved.title().to_owned(),
+            custom_title: saved.custom_title().map(str::to_owned),
+            accent: saved.accent(),
+            locked: false,
+            root,
+            active,
+            zoomed: None,
+        });
+        self.active = Some(tab_id);
+        Some((tab_id, mapping))
     }
 
     fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
@@ -613,6 +691,7 @@ impl SessionLayout {
             title: fallback_title,
             custom_title: None,
             accent: None,
+            locked: false,
             root: Node::Leaf(detached),
             active: Some(pane),
             zoomed: None,
@@ -999,6 +1078,7 @@ impl SessionLayout {
                 title: tab.title().to_owned(),
                 custom_title: tab.custom_title().map(str::to_owned),
                 accent: tab.accent(),
+                locked: false,
                 active: active.or_else(|| first_pane(&root)),
                 zoomed: None,
                 root,
@@ -1112,6 +1192,7 @@ impl SessionLayout {
             title: title.to_owned(),
             custom_title: None,
             accent: None,
+            locked: false,
             active: Some(pane),
             zoomed: None,
             root: Node::Leaf(leaf),
@@ -1716,6 +1797,40 @@ fn node_from_restored(
             *next_split = next_split.saturating_add(1);
             let first = node_from_restored(first, issues, next_split);
             let second = node_from_restored(second, issues, next_split);
+            Node::Split {
+                id,
+                axis: *axis,
+                ratio: ratio.get(),
+                first: Box::new(first),
+                second: Box::new(second),
+            }
+        }
+    }
+}
+
+fn node_from_saved(
+    node: &PaneNode,
+    mapping: &mut Vec<(PaneId, PaneId)>,
+    next_split: &mut u64,
+) -> Node {
+    match node {
+        PaneNode::Leaf { pane } => {
+            let old = pane.id();
+            let leaf = Leaf::pending(pane.target().clone(), pane.mode());
+            let new = leaf.id;
+            mapping.push((old, new));
+            Node::Leaf(leaf)
+        }
+        PaneNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let id = *next_split;
+            *next_split = next_split.saturating_add(1);
+            let first = node_from_saved(first, mapping, next_split);
+            let second = node_from_saved(second, mapping, next_split);
             Node::Split {
                 id,
                 axis: *axis,
