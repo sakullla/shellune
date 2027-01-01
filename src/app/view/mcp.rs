@@ -4617,6 +4617,7 @@ impl ShelluneView {
         let sid = parse_session_id(session_id).ok_or_else(|| McpBackendError::SessionNotFound {
             session_id: session_id.to_owned(),
         })?;
+        self.mcp_session_authorization(session_id)?;
         if self.workspace.session(sid).is_none() || self.is_closed(sid) {
             return Err(McpBackendError::SessionNotFound {
                 session_id: session_id.to_owned(),

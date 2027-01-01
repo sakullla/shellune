@@ -204,8 +204,19 @@ fn assistant_with_live_terminal<'a>(
     server: &shellune_ai::testing::MockAiServer,
     policy: Option<ToolPolicy>,
 ) -> (Entity<ShelluneView>, &'a mut VisualTestContext, SessionId) {
+    assistant_with_live_terminal_access(cx, dir, secrets, server, policy, true)
+}
+
+fn assistant_with_live_terminal_access<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &TempDir,
+    secrets: &Arc<shellune_storage::MemorySecrets>,
+    server: &shellune_ai::testing::MockAiServer,
+    policy: Option<ToolPolicy>,
+    allow_mcp: bool,
+) -> (Entity<ShelluneView>, &'a mut VisualTestContext, SessionId) {
     let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
-    host.set_allow_mcp(true);
+    host.set_allow_mcp(allow_mcp);
     seed(&dir.store(), vec![host]);
     seed_plain_ai_providers(dir, &["Local"], &server.base_url("/v1"));
     let (view, cx) = sync_window(cx, dir, secrets, Destination::Hosts);
@@ -233,6 +244,54 @@ fn assistant_with_live_terminal<'a>(
     });
     cx.run_until_parked();
     (view, cx, session)
+}
+
+fn seed_ai_monitor_cache(
+    view: &Entity<ShelluneView>,
+    session: SessionId,
+    cx: &mut VisualTestContext,
+) {
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            let now = shellune_core::monitor::now_unix_ms();
+            let state = view.monitor_state_mut_for_test(session);
+            state.apply_resource_snapshot(shellune_core::monitor::ResourceSnapshot {
+                captured_at_ms: now,
+                host: shellune_core::monitor::HostSystemInfo {
+                    hostname: Some("cached-host".to_owned()),
+                    os_name: Some("TestOS".to_owned()),
+                    kernel: None,
+                    arch: None,
+                    uptime_secs: Some(60),
+                    load_avg: None,
+                    cpu_cores: Some(4),
+                },
+                cpu_percent: Some(12.5),
+                cpu_breakdown: None,
+                memory: None,
+                swap: None,
+                disks: Vec::new(),
+                net: Vec::new(),
+            });
+            state.apply_processes(vec![shellune_core::monitor::ProcessEntry {
+                pid: 4242,
+                ppid: Some(1),
+                user: "dev".to_owned(),
+                state: "S".to_owned(),
+                cpu_percent: Some(1.0),
+                mem_percent: Some(1.0),
+                rss_kib: Some(4096),
+                elapsed: Some("00:10".to_owned()),
+                command: "policy-worker".to_owned(),
+                command_line: "/usr/bin/policy-worker --serve".to_owned(),
+            }]);
+            state.apply_ports(shellune_core::monitor::MonitorModuleStatus::available(
+                Vec::new(),
+            ));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
 }
 
 fn conversation(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> String {
@@ -858,4 +917,122 @@ fn the_policy_decides_whether_a_command_runs_asks_or_is_refused(cx: &mut TestApp
         close_test_windows(cx);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // Built-in AI monitor tools enforce host-level MCP/AI authorization (R6):
+    // an unauthorized saved host rejects all three even with cached monitor data.
+    let denied_dir = TempDir::new("monitor-auth-denied");
+    let denied_secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let denied_server = shellune_ai::testing::MockAiServer::start();
+    let (denied_view, denied_cx, denied_session) = assistant_with_live_terminal_access(
+        cx,
+        &denied_dir,
+        &denied_secrets,
+        &denied_server,
+        None,
+        false,
+    );
+    seed_ai_monitor_cache(&denied_view, denied_session, denied_cx);
+    for (tool, args) in [
+        (
+            // Omitting session_id resolves to the active session; it must still be checked.
+            "read_monitor_metrics",
+            serde_json::json!({}),
+        ),
+        (
+            "list_monitor_processes",
+            serde_json::json!({ "session_id": denied_session.to_string() }),
+        ),
+        (
+            "list_monitor_runtime",
+            serde_json::json!({
+                "session_id": denied_session.to_string(),
+                "include_containers": false,
+                "include_ports": true,
+                "include_services": false
+            }),
+        ),
+    ] {
+        denied_server.enqueue(tool_call_reply("monitor-denied", tool, args));
+        denied_server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+            "Local-model",
+            &["Denied."],
+        ));
+        send(denied_cx, &denied_view, "Read monitor data");
+        wait_for_ai_stream(denied_cx, &denied_view);
+        let record = tool_records(denied_cx, &denied_view)
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panic!("{tool}: missing tool record"));
+        assert_eq!(record.tool_name, tool);
+        assert_eq!(
+            record.status, "error",
+            "unauthorized host must reject {tool}: {record:?}"
+        );
+        assert!(
+            record
+                .result_summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("not authorized")),
+            "unauthorized host denial for {tool}: {record:?}"
+        );
+    }
+    close_test_windows(cx);
+
+    // The same three monitor tools succeed when the saved host authorizes MCP/AI use.
+    let allowed_dir = TempDir::new("monitor-auth-allowed");
+    let allowed_secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let allowed_server = shellune_ai::testing::MockAiServer::start();
+    let (allowed_view, allowed_cx, allowed_session) = assistant_with_live_terminal_access(
+        cx,
+        &allowed_dir,
+        &allowed_secrets,
+        &allowed_server,
+        None,
+        true,
+    );
+    seed_ai_monitor_cache(&allowed_view, allowed_session, allowed_cx);
+    for (tool, args) in [
+        (
+            "read_monitor_metrics",
+            serde_json::json!({ "session_id": allowed_session.to_string() }),
+        ),
+        (
+            "list_monitor_processes",
+            serde_json::json!({ "session_id": allowed_session.to_string() }),
+        ),
+        (
+            "list_monitor_runtime",
+            serde_json::json!({
+                "session_id": allowed_session.to_string(),
+                "include_containers": false,
+                "include_ports": true,
+                "include_services": false
+            }),
+        ),
+    ] {
+        allowed_server.enqueue(tool_call_reply("monitor-allowed", tool, args));
+        allowed_server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+            "Local-model",
+            &["Allowed."],
+        ));
+        send(allowed_cx, &allowed_view, "Read monitor data");
+        wait_for_ai_stream(allowed_cx, &allowed_view);
+        let record = tool_records(allowed_cx, &allowed_view)
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panic!("{tool}: missing tool record"));
+        assert_eq!(record.tool_name, tool);
+        assert_eq!(
+            record.status, "ok",
+            "authorized host must allow {tool}: {record:?}"
+        );
+        assert!(
+            record
+                .result_summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains(&allowed_session.to_string())),
+            "authorized host result for {tool}: {record:?}"
+        );
+    }
+    close_test_windows(cx);
 }
