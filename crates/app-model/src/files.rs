@@ -187,6 +187,12 @@ pub enum FollowNote {
 pub enum SortKey {
     /// By name, ignoring case; the default.
     Name,
+    /// By the POSIX permission bits the server reported.
+    Permissions,
+    /// By the owning user the server reported.
+    Owner,
+    /// By the owning group the server reported.
+    Group,
     /// By the size the server reported.
     Size,
     /// By when the entry last changed.
@@ -1272,8 +1278,21 @@ impl FileViews {
         name: &str,
         mode: u32,
     ) -> Result<(), NameProblem> {
+        self.set_permissions_recursive_in(session, source, name, mode, false)
+    }
+
+    /// Asks one source to change POSIX permissions of one entry, and of a directory's
+    /// contents when `recursive` is set.
+    pub fn set_permissions_recursive_in(
+        &mut self,
+        session: SessionId,
+        source: FileSource,
+        name: &str,
+        mode: u32,
+        recursive: bool,
+    ) -> Result<(), NameProblem> {
         self.mutate_in(session, source, |browser| {
-            browser.set_permissions(name, mode)
+            browser.set_permissions_recursive(name, mode, recursive)
         })
     }
 
@@ -1507,21 +1526,36 @@ impl FileViews {
 /// DirectoryListing is already in name order, so a stable sort can keep
 /// equal values in place. Missing metadata stays last in both directions.
 fn compare_entries(left: &DirEntry, right: &DirEntry, sort: FileSort) -> Ordering {
-    let value = match sort.key {
-        SortKey::Size => DirEntry::size,
-        SortKey::Modified => DirEntry::modified,
+    let order = match sort.key {
         SortKey::Name => return Ordering::Equal,
+        SortKey::Size => ordered_values(left.size(), right.size(), sort.descending),
+        SortKey::Modified => ordered_values(left.modified(), right.modified(), sort.descending),
+        SortKey::Permissions => {
+            ordered_values(left.permissions(), right.permissions(), sort.descending)
+        }
+        SortKey::Owner => ordered_values(
+            left.owner().map(str::to_lowercase),
+            right.owner().map(str::to_lowercase),
+            sort.descending,
+        ),
+        SortKey::Group => ordered_values(
+            left.group().map(str::to_lowercase),
+            right.group().map(str::to_lowercase),
+            sort.descending,
+        ),
     };
-    right
-        .is_directory()
-        .cmp(&left.is_directory())
-        .then_with(|| match (value(left), value(right)) {
-            (Some(a), Some(b)) if sort.descending => b.cmp(&a),
-            (Some(a), Some(b)) => a.cmp(&b),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        })
+    right.is_directory().cmp(&left.is_directory()).then(order)
+}
+
+/// Compares two optional values, keeping a missing one last in either direction.
+fn ordered_values<T: Ord>(left: Option<T>, right: Option<T>, descending: bool) -> Ordering {
+    match (left, right) {
+        (Some(a), Some(b)) if descending => b.cmp(&a),
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 /// Sends the next deletion of one column's batch (R14).
@@ -2023,22 +2057,15 @@ fn local_answer(request: &BrowseRequest) -> BrowseResponse {
                 outcome,
             }
         }
-        BrowseRequest::SetPermissions { path, mode, .. } => {
-            let action = MutationAction::SetPermissions {
-                path: path.clone(),
-                mode: *mode,
-            };
-            let outcome = match set_local_permissions(path, *mode) {
-                Ok(()) => {
-                    MutationOutcome::new(action, vec![MutationStep::done(path.clone(), None)])
-                }
-                Err(failure) => MutationOutcome::refused(action, failure),
-            };
-            BrowseResponse::Changed {
-                request: number,
-                outcome,
-            }
-        }
+        BrowseRequest::SetPermissions {
+            path,
+            mode,
+            recursive,
+            ..
+        } => BrowseResponse::Changed {
+            request: number,
+            outcome: apply_local_permissions(path, *mode, *recursive),
+        },
     }
 }
 
@@ -2089,14 +2116,51 @@ fn list_directory(path: &Path) -> Result<Vec<shellune_core::DirEntry>, BrowseFai
             .then(|| meta.as_ref().map(std::fs::Metadata::len))
             .flatten();
         let modified = meta
+            .as_ref()
             .and_then(|meta| meta.modified().ok())
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|elapsed| elapsed.as_secs());
+        let permissions = local_permissions(meta.as_ref());
+        let (owner, group) = local_owner_group(meta.as_ref());
         if let Some(entry) = shellune_core::DirEntry::new(name.as_ref(), kind, size) {
-            entries.push(entry.with_modified(modified));
+            entries.push(
+                entry
+                    .with_modified(modified)
+                    .with_permissions(permissions)
+                    .with_owner_group(owner, group),
+            );
         }
     }
     Ok(entries)
+}
+
+/// POSIX permission bits of a local entry, when this platform reports them.
+fn local_permissions(meta: Option<&std::fs::Metadata>) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.map(|meta| meta.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// The local owner's user and group, when this platform reports POSIX ids.
+fn local_owner_group(meta: Option<&std::fs::Metadata>) -> (Option<String>, Option<String>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.map(|meta| (Some(meta.uid().to_string()), Some(meta.gid().to_string())))
+            .unwrap_or((None, None))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (None, None)
+    }
 }
 
 fn entry_kind(path: &Path) -> FileKind {
@@ -2217,26 +2281,132 @@ fn delete_local(path: &str, kind: FileKind) -> Result<(), BrowseFailure> {
     removed.map_err(|error| io_failure(error, path))
 }
 
-fn set_local_permissions(path: &str, mode: u32) -> Result<(), BrowseFailure> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let Some(os_path) = local_protocol_to_os(path) else {
-            return Err(BrowseFailure::NotFound {
-                path: path.to_owned(),
-            });
-        };
-        let perms = std::fs::Permissions::from_mode(mode & 0o7777);
-        std::fs::set_permissions(&os_path, perms).map_err(|error| io_failure(error, path))
+fn apply_local_permissions(path: &str, mode: u32, recursive: bool) -> MutationOutcome {
+    let action = MutationAction::SetPermissions {
+        path: path.to_owned(),
+        mode,
+        recursive,
+    };
+    if mode > 0o7777 {
+        return MutationOutcome::refused(
+            action,
+            BrowseFailure::Refused {
+                reason: format!("invalid permission mode: {mode:o}"),
+            },
+        );
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, mode);
-        Err(BrowseFailure::Refused {
-            reason: "POSIX permissions are not supported on local files on this platform"
-                .to_owned(),
-        })
+        let _ = (path, recursive);
+        return MutationOutcome::refused(
+            action,
+            BrowseFailure::Refused {
+                reason: "POSIX permissions are not supported on local files on this platform"
+                    .to_owned(),
+            },
+        );
     }
+    #[cfg(unix)]
+    {
+        let (targets, mut steps) = if recursive {
+            local_permission_targets(path)
+        } else {
+            (vec![path.to_owned()], Vec::new())
+        };
+        for target in targets {
+            match set_local_permissions(&target, mode) {
+                Ok(()) => steps.push(MutationStep::done(target, None)),
+                Err(failure) => {
+                    steps.push(MutationStep::failed(target.clone(), None, failure));
+                }
+            }
+        }
+        if steps.is_empty() {
+            steps.push(MutationStep::failed(
+                path.to_owned(),
+                None,
+                BrowseFailure::Refused {
+                    reason: "no path was reached".to_owned(),
+                },
+            ));
+        }
+        MutationOutcome::new(action, steps)
+    }
+}
+
+#[cfg(unix)]
+fn set_local_permissions(path: &str, mode: u32) -> Result<(), BrowseFailure> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(os_path) = local_protocol_to_os(path) else {
+        return Err(BrowseFailure::NotFound {
+            path: path.to_owned(),
+        });
+    };
+    let perms = std::fs::Permissions::from_mode(mode & 0o7777);
+    std::fs::set_permissions(&os_path, perms).map_err(|error| io_failure(error, path))
+}
+
+/// The local paths a recursive permissions change reaches, parents before children,
+/// with any directory whose entries could not be read reported as its own step.
+#[cfg(unix)]
+fn local_permission_targets(root: &str) -> (Vec<String>, Vec<MutationStep>) {
+    let mut targets = Vec::new();
+    let mut steps = Vec::new();
+    let Some(root_os) = local_protocol_to_os(root) else {
+        steps.push(MutationStep::failed(
+            root.to_owned(),
+            None,
+            BrowseFailure::NotFound {
+                path: root.to_owned(),
+            },
+        ));
+        return (targets, steps);
+    };
+    let mut pending = vec![(root.to_owned(), root_os)];
+    while let Some((protocol, os_path)) = pending.pop() {
+        let metadata = match std::fs::symlink_metadata(&os_path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                steps.push(MutationStep::failed(
+                    protocol.clone(),
+                    None,
+                    io_failure(error, &protocol),
+                ));
+                continue;
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            // A recursive change must not follow a link out of the tree it was asked for.
+            continue;
+        }
+        if !metadata.is_dir() {
+            targets.push(protocol);
+            continue;
+        }
+        match std::fs::read_dir(&os_path) {
+            Ok(children) => {
+                targets.push(protocol.clone());
+                for child in children {
+                    let Ok(child) = child else {
+                        continue;
+                    };
+                    let name = child.file_name();
+                    let name = name.to_string_lossy().into_owned();
+                    if !is_single_local_name(&name) {
+                        continue;
+                    }
+                    let child_path = join_path(&protocol, &name);
+                    pending.push((child_path, child.path()));
+                }
+            }
+            Err(error) => steps.push(MutationStep::failed(
+                protocol.clone(),
+                None,
+                io_failure(error, &protocol),
+            )),
+        }
+    }
+    (targets, steps)
 }
 
 #[cfg(windows)]
@@ -2448,6 +2618,8 @@ pub enum FilesDialog {
         name: String,
         /// The octal mode text the user typed (e.g. `0755`).
         text: String,
+        /// Whether a directory's contents are changed with it.
+        recursive: bool,
         /// Why the last attempt to send it was refused, when it was.
         problem: Option<NameProblem>,
     },
@@ -2644,17 +2816,18 @@ impl FilesDialog {
         }
     }
 
-    /// Whether this question would copy a directory with its contents.
+    /// Whether this question would copy a directory with its contents, or change the
+    /// contents of a directory along with the directory itself.
     #[must_use]
     pub fn recursive(&self) -> bool {
         match self {
             Self::Upload { recursive, .. } | Self::Download { recursive, .. } => *recursive,
+            Self::SetPermissions { recursive, .. } => *recursive,
             Self::NewDirectory { .. }
             | Self::NewFile { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
-            | Self::GoTo { .. }
-            | Self::SetPermissions { .. } => false,
+            | Self::GoTo { .. } => false,
         }
     }
 
@@ -2676,12 +2849,19 @@ impl FilesDialog {
                 *current = recursive && protocol.copies_directories();
                 *problem = None;
             }
+            Self::SetPermissions {
+                recursive: current,
+                problem,
+                ..
+            } => {
+                *current = recursive;
+                *problem = None;
+            }
             Self::NewDirectory { .. }
             | Self::NewFile { .. }
             | Self::Rename { .. }
             | Self::Delete { .. }
-            | Self::GoTo { .. }
-            | Self::SetPermissions { .. } => {}
+            | Self::GoTo { .. } => {}
         }
     }
 
@@ -3153,6 +3333,123 @@ mod tests {
         );
         assert!(work.join("说明").is_dir());
         assert!(!work.join("日志").exists());
+
+        // The local panel reads the permissions and owning ids the file system reports.
+        std::fs::write(work.join("说明").join("note.txt"), b"hello").unwrap();
+        let listed = list_directory(&work).expect("the temporary folder is listed");
+        let nested = listed
+            .iter()
+            .find(|entry| entry.name() == "说明")
+            .expect("the renamed folder is listed");
+        #[cfg(unix)]
+        {
+            assert!(
+                nested.permissions().is_some(),
+                "local POSIX modes are reported"
+            );
+            assert!(
+                nested.owner().is_some(),
+                "the local owning user is reported"
+            );
+            assert!(
+                nested.group().is_some(),
+                "the local owning group is reported"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(nested.permissions(), None);
+            assert_eq!(nested.owner(), None);
+            assert_eq!(nested.group(), None);
+        }
+
+        // A recursive local chmod reaches the nested entry and reports every path.
+        let root = join_path(&directory, "说明");
+        let outcome = apply_local_permissions(&root, 0o750, true);
+        #[cfg(unix)]
+        {
+            assert!(outcome.succeeded(), "{outcome:?}");
+            assert_eq!(
+                outcome.changed(),
+                2,
+                "the folder and its file are both changed"
+            );
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(work.join("说明").join("note.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o750);
+        }
+        #[cfg(not(unix))]
+        assert!(
+            !outcome.succeeded(),
+            "local POSIX chmod is unavailable here"
+        );
+        let missing = apply_local_permissions(&join_path(&directory, "missing"), 0o755, true);
+        assert!(
+            !missing.succeeded(),
+            "a missing root is reported, not swallowed"
+        );
+        assert_eq!(missing.refused_paths(), 1);
+        assert!(missing.first_failure().is_some());
+        let one = apply_local_permissions(&root, 0o755, false);
+        #[cfg(unix)]
+        {
+            assert!(one.succeeded(), "{one:?}");
+            assert_eq!(one.changed(), 1, "a plain chmod reaches only its entry");
+        }
+        #[cfg(not(unix))]
+        assert!(!one.succeeded());
+
+        // Column visibility and widths persist together, and a legacy file still loads.
+        let columns_root = TempDir::new();
+        let legacy = columns_root.path().join("files-columns.json");
+        std::fs::write(
+            &legacy,
+            r#"{"permissions":100.0,"modified":96.0,"size":64.0}"#,
+        )
+        .unwrap();
+        let mut prefs = columns::FileColumnWidths::load_from(columns_root.path());
+        assert_eq!(prefs.permissions, 100.0);
+        assert_eq!(prefs.permissions_visible, None);
+        assert!(!prefs.owner_visible);
+        assert!(!prefs.group_visible);
+        assert!(prefs.toggle_visibility(columns::FileListColumn::Permissions, true));
+        assert!(prefs.toggle_visibility(columns::FileListColumn::Owner, false));
+        assert!(prefs.toggle_visibility(columns::FileListColumn::Group, false));
+        assert!(prefs.set(columns::ResizableFileColumn::Owner, 120.0));
+        prefs.save_to(columns_root.path());
+        let reloaded = columns::FileColumnWidths::load_from(columns_root.path());
+        assert_eq!(reloaded.permissions_visible, Some(false));
+        assert!(reloaded.owner_visible);
+        assert!(reloaded.group_visible);
+        assert_eq!(reloaded.owner, 120.0);
+
+        // Sorting by permissions, owner and group orders values and keeps missing last.
+        let make = |name: &str, mode: Option<u32>, owner: Option<&str>, group: Option<&str>| {
+            DirEntry::new(name, FileKind::File, None)
+                .unwrap()
+                .with_permissions(mode)
+                .with_owner_group(owner.map(str::to_owned), group.map(str::to_owned))
+        };
+        let entries = vec![
+            make("c", Some(0o644), Some("carol"), None),
+            make("a", Some(0o755), Some("alice"), Some("staff")),
+            make("b", None, Some("bob"), Some("ops")),
+        ];
+        let by = |key: SortKey| {
+            let sort = FileSort::name().pressed(key);
+            let mut copy = entries.clone();
+            copy.sort_by(|left, right| compare_entries(left, right, sort));
+            copy.into_iter()
+                .map(|entry| entry.name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(by(SortKey::Permissions), ["c", "a", "b"]);
+        assert_eq!(by(SortKey::Owner), ["a", "b", "c"]);
+        assert_eq!(by(SortKey::Group), ["b", "a", "c"]);
     }
 
     /// A view whose first listing already arrived at `/home/deploy`.

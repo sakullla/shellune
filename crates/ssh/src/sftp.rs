@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::client::{Config, SftpSession};
+use russh_sftp::client::{Config, RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
 use shellune_core::{
     BrowseFailure, BrowseRequest, BrowseResponse, DirEntry, DirectoryListing, FileKind,
@@ -267,35 +267,22 @@ impl SftpClient {
         } else {
             path.to_owned()
         };
-        let raw_entries: Vec<DirEntry> = match self.session.read_dir(&resolved).await {
-            Ok(read_dir) => read_dir
-                .filter_map(|entry| {
-                    let name = entry.file_name();
-                    let metadata = entry.metadata();
-                    let kind = kind_of(&metadata);
-                    let size = match kind {
-                        FileKind::Directory => None,
-                        _ => metadata.size,
-                    };
-                    DirEntry::new(name, kind, size).map(|item| {
-                        item.with_modified(metadata.mtime.map(u64::from))
-                            .with_permissions(metadata.permissions)
-                    })
-                })
-                .collect(),
-            Err(error) => {
-                let failure = describe(&error, &resolved);
-                if matches!(
-                    failure,
-                    BrowseFailure::Refused { .. } | BrowseFailure::NotFound { .. }
-                ) && let Ok(metadata) = self.session.metadata(&resolved).await
-                    && !metadata.is_dir()
-                {
-                    return Err(BrowseFailure::NotADirectory { path: resolved });
+        let raw_entries: Vec<DirEntry> =
+            match read_entries_high_level(&self.session, &resolved).await {
+                Ok(entries) => entries,
+                Err(error) => {
+                    let failure = describe(&error, &resolved);
+                    if matches!(
+                        failure,
+                        BrowseFailure::Refused { .. } | BrowseFailure::NotFound { .. }
+                    ) && let Ok(metadata) = self.session.metadata(&resolved).await
+                        && !metadata.is_dir()
+                    {
+                        return Err(BrowseFailure::NotADirectory { path: resolved });
+                    }
+                    return Err(failure);
                 }
-                return Err(failure);
-            }
-        };
+            };
         let listing = DirectoryListing::new(&resolved, raw_entries);
         let normalized_path = listing.path().to_owned();
         let total_entries = listing.entries().len();
@@ -1390,6 +1377,7 @@ pub(crate) async fn serve(wiring: Wiring, commands: UnboundedSender<Command>) {
         op_cancels,
     } = wiring;
     let mut session: Option<SftpSession> = None;
+    let mut lister: Option<RawSftpSession> = None;
     let mut browse_open = true;
     let mut ops_open = true;
     while browse_open || ops_open {
@@ -1400,7 +1388,7 @@ pub(crate) async fn serve(wiring: Wiring, commands: UnboundedSender<Command>) {
                     continue;
                 };
                 let number = request.request();
-                let response = match answer(&mut session, &commands, request).await {
+                let response = match answer(&mut session, &mut lister, &commands, request).await {
                     Ok(response) => response,
                     Err(failure) => BrowseResponse::Failed {
                         request: number,
@@ -1422,6 +1410,9 @@ pub(crate) async fn serve(wiring: Wiring, commands: UnboundedSender<Command>) {
                 }
             }
         }
+    }
+    if let Some(lister) = lister {
+        let _ = lister.close_session();
     }
     if let Some(session) = session {
         let _ = session.close().await;
@@ -1786,6 +1777,7 @@ enum Answer {
 /// to say which items went and which stayed.
 async fn answer(
     session: &mut Option<SftpSession>,
+    lister: &mut Option<RawSftpSession>,
     commands: &UnboundedSender<Command>,
     request: BrowseRequest,
 ) -> Result<BrowseResponse, BrowseFailure> {
@@ -1796,13 +1788,17 @@ async fn answer(
             // The login directory is asked of the server rather than guessed from
             // the user name: only the server knows where the account starts.
             match canonicalize(sftp, ".").await {
-                Ok(home) => read_directory(sftp, home).await.map(Answer::Listed),
+                Ok(home) => read_directory(sftp, lister, commands, home)
+                    .await
+                    .map(Answer::Listed),
                 Err(failure) => Err(failure),
             }
         }
         BrowseRequest::List { path, .. } => {
             let sftp = open_session(session, commands).await?;
-            read_directory(sftp, path).await.map(Answer::Listed)
+            read_directory(sftp, lister, commands, path)
+                .await
+                .map(Answer::Listed)
         }
         BrowseRequest::CreateDirectory {
             directory, name, ..
@@ -1820,9 +1816,16 @@ async fn answer(
             let sftp = open_session(session, commands).await?;
             Ok(Answer::Changed(delete(sftp, path, kind).await))
         }
-        BrowseRequest::SetPermissions { path, mode, .. } => {
+        BrowseRequest::SetPermissions {
+            path,
+            mode,
+            recursive,
+            ..
+        } => {
             let sftp = open_session(session, commands).await?;
-            Ok(Answer::Changed(set_permissions(sftp, path, mode).await))
+            Ok(Answer::Changed(
+                set_permissions(sftp, path, mode, recursive).await,
+            ))
         }
     };
 
@@ -1835,6 +1838,7 @@ async fn answer(
         .is_some_and(BrowseFailure::is_connection_lost)
     {
         *session = None;
+        *lister = None;
     }
 
     match result? {
@@ -1905,11 +1909,22 @@ async fn rename(session: &SftpSession, from: String, to: String) -> MutationOutc
     }
 }
 
-/// Changes POSIX permissions on one remote entry via SFTP `setstat`.
-async fn set_permissions(session: &SftpSession, path: String, mode: u32) -> MutationOutcome {
+/// Changes POSIX permissions on one remote entry, or on a directory and everything
+/// inside it when `recursive` is set.
+///
+/// Every path that was reached is reported: a directory whose contents could not be
+/// read, and each entry whose `setstat` the server refused, keep their own reason so a
+/// partly applied change is visible instead of being reported as done.
+async fn set_permissions(
+    session: &SftpSession,
+    path: String,
+    mode: u32,
+    recursive: bool,
+) -> MutationOutcome {
     let action = MutationAction::SetPermissions {
         path: path.clone(),
         mode,
+        recursive,
     };
     if mode > 0o7777 {
         return MutationOutcome::refused(
@@ -1919,14 +1934,86 @@ async fn set_permissions(session: &SftpSession, path: String, mode: u32) -> Muta
             },
         );
     }
-    let attrs = FileAttributes {
-        permissions: Some(mode),
-        ..FileAttributes::empty()
+    let (targets, mut steps) = if recursive {
+        permission_targets(session, path).await
+    } else {
+        (vec![path], Vec::new())
     };
-    match session.set_metadata(&path, attrs).await {
-        Ok(()) => MutationOutcome::new(action, vec![MutationStep::done(path, None)]),
-        Err(error) => MutationOutcome::refused(action, describe(&error, &path)),
+    for target in targets {
+        let attrs = FileAttributes {
+            permissions: Some(mode),
+            ..FileAttributes::empty()
+        };
+        match session.set_metadata(&target, attrs).await {
+            Ok(()) => steps.push(MutationStep::done(target, None)),
+            Err(error) => steps.push(MutationStep::failed(
+                target.clone(),
+                None,
+                describe(&error, &target),
+            )),
+        }
     }
+    if steps.is_empty() {
+        steps.push(MutationStep::failed(
+            action.target().to_owned(),
+            None,
+            BrowseFailure::Refused {
+                reason: "no path was reached".to_owned(),
+            },
+        ));
+    }
+    MutationOutcome::new(action, steps)
+}
+
+/// The paths a recursive permissions change reaches, parents before children, plus the
+/// directories whose contents the server would not list.
+async fn permission_targets(
+    session: &SftpSession,
+    root: String,
+) -> (Vec<String>, Vec<MutationStep>) {
+    let mut targets = Vec::new();
+    let mut steps = Vec::new();
+    let mut pending = vec![root];
+    while let Some(path) = pending.pop() {
+        let metadata = match session.symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                steps.push(MutationStep::failed(
+                    path.clone(),
+                    None,
+                    describe(&error, &path),
+                ));
+                continue;
+            }
+        };
+        let kind = kind_of(&metadata);
+        if kind == FileKind::Symlink {
+            // A recursive change must not follow a link out of the tree it was asked for.
+            continue;
+        }
+        if !kind.is_directory() {
+            targets.push(path);
+            continue;
+        }
+        match session.read_dir(&path).await {
+            Ok(children) => {
+                targets.push(path.clone());
+                for child in children {
+                    let name = child.file_name();
+                    if !is_single_name(&name) {
+                        continue;
+                    }
+                    pending.push(join_path(&path, &name));
+                }
+            }
+            Err(error) => steps.push(MutationStep::failed(
+                path.clone(),
+                Some(kind),
+                describe(&error, &path),
+            )),
+        }
+    }
+    (targets, steps)
 }
 
 /// Deletes one entry, and everything inside it when it is a directory.
@@ -2044,7 +2131,7 @@ fn has_failed_below(steps: &[MutationStep], directory: &str) -> bool {
 }
 
 /// What one metadata record says an entry is.
-fn kind_of(metadata: &russh_sftp::client::fs::Metadata) -> FileKind {
+fn kind_of(metadata: &FileAttributes) -> FileKind {
     match metadata.file_type() {
         FileType::Dir => FileKind::Directory,
         FileType::File => FileKind::File,
@@ -2053,17 +2140,17 @@ fn kind_of(metadata: &russh_sftp::client::fs::Metadata) -> FileKind {
     }
 }
 
-/// Opens a raw SFTP subsystem session over `commands` via [`Command::Sftp`].
-async fn open_raw_session(
+/// Opens one SFTP subsystem channel over `commands` via [`Command::Sftp`].
+async fn open_sftp_channel(
     commands: &UnboundedSender<Command>,
-) -> Result<SftpSession, BrowseFailure> {
+) -> Result<russh::Channel<russh::client::Msg>, BrowseFailure> {
     let (reply, answer) = oneshot::channel();
     if commands.send(Command::Sftp(reply)).is_err() {
         return Err(BrowseFailure::ConnectionLost {
             reason: "the SSH connection is no longer open".to_owned(),
         });
     }
-    let channel = answer
+    answer
         .await
         .map_err(|_| BrowseFailure::ConnectionLost {
             reason: "the SSH connection ended before the channel was opened".to_owned(),
@@ -2071,7 +2158,14 @@ async fn open_raw_session(
         .map_err(|failure| match failure {
             ChannelFailure::Unavailable { reason } => BrowseFailure::Unavailable { reason },
             ChannelFailure::Lost { reason } => BrowseFailure::ConnectionLost { reason },
-        })?;
+        })
+}
+
+/// Opens a raw SFTP subsystem session over `commands` via [`Command::Sftp`].
+async fn open_raw_session(
+    commands: &UnboundedSender<Command>,
+) -> Result<SftpSession, BrowseFailure> {
+    let channel = open_sftp_channel(commands).await?;
     let config = Config {
         request_timeout_secs: REQUEST_TIMEOUT_SECS,
         ..Config::default()
@@ -2087,6 +2181,18 @@ async fn open_raw_session(
                 other => other.to_string(),
             },
         })
+}
+
+/// Opens a raw SFTP session used only to read directory listings with their longnames.
+async fn open_lister(commands: &UnboundedSender<Command>) -> Result<RawSftpSession, BrowseFailure> {
+    let channel = open_sftp_channel(commands).await?;
+    let config = Config {
+        request_timeout_secs: REQUEST_TIMEOUT_SECS,
+        ..Config::default()
+    };
+    let raw = RawSftpSession::new_with_config(channel.into_stream(), config);
+    raw.init().await.map_err(|error| describe(&error, ""))?;
+    Ok(raw)
 }
 
 /// The SFTP session of this connection, opened on first use.
@@ -2112,27 +2218,22 @@ async fn canonicalize(session: &SftpSession, path: &str) -> Result<String, Brows
 }
 
 /// Reads one directory, classifying what the server did.
+///
+/// The listing prefers a raw SFTP `readdir` so the owner and group names carried in the
+/// server's longname reach the entry. A server without room for that second channel
+/// still lists through the high-level session, where only the numeric attributes remain.
 async fn read_directory(
     session: &mut SftpSession,
+    lister: &mut Option<RawSftpSession>,
+    commands: &UnboundedSender<Command>,
     path: String,
 ) -> Result<DirectoryListing, BrowseFailure> {
-    let mut entries: Vec<DirEntry> = match session.read_dir(&path).await {
-        Ok(read_dir) => read_dir
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let metadata = entry.metadata();
-                let kind = kind_of(&metadata);
-                let size = match kind {
-                    FileKind::Directory => None,
-                    _ => metadata.size,
-                };
-                DirEntry::new(name, kind, size).map(|entry| {
-                    entry
-                        .with_modified(metadata.mtime.map(u64::from))
-                        .with_permissions(metadata.permissions)
-                })
-            })
-            .collect(),
+    let listed = match read_entries_raw(lister, commands, &path).await {
+        Some(result) => result,
+        None => read_entries_high_level(session, &path).await,
+    };
+    let mut entries: Vec<DirEntry> = match listed {
+        Ok(entries) => entries,
         Err(error) => {
             // A path that exists but is a file is answered by OpenSSH with either a
             // plain failure or "no such file", because a file cannot be opened as a
@@ -2160,6 +2261,114 @@ async fn read_directory(
         }
     }
     Ok(DirectoryListing::new(path, entries))
+}
+
+/// Lists one directory through the high-level session, where only the attributes are
+/// available (no longname names).
+async fn read_entries_high_level(
+    session: &SftpSession,
+    path: &str,
+) -> Result<Vec<DirEntry>, SftpError> {
+    let read_dir = session.read_dir(path).await?;
+    Ok(read_dir
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let metadata = entry.metadata();
+            entry_from_attrs(name, &metadata, None)
+        })
+        .collect())
+}
+
+/// Lists one directory through a raw SFTP session, keeping each entry's longname.
+///
+/// Returns `None` when the extra channel cannot be opened, so the caller can fall back
+/// to the high-level session instead of failing a listing the connection still serves.
+async fn read_entries_raw(
+    lister: &mut Option<RawSftpSession>,
+    commands: &UnboundedSender<Command>,
+    path: &str,
+) -> Option<Result<Vec<DirEntry>, SftpError>> {
+    if lister.is_none() {
+        match open_lister(commands).await {
+            Ok(raw) => *lister = Some(raw),
+            Err(_) => return None,
+        }
+    }
+    let raw = lister.as_ref()?;
+    Some(read_entries_raw_with(raw, path).await)
+}
+
+async fn read_entries_raw_with(
+    raw: &RawSftpSession,
+    path: &str,
+) -> Result<Vec<DirEntry>, SftpError> {
+    let handle = raw.opendir(path).await?;
+    let mut entries = Vec::new();
+    let result = loop {
+        match raw.readdir(handle.handle.as_str()).await {
+            Ok(name) => {
+                for file in name.files {
+                    if let Some(entry) =
+                        entry_from_attrs(file.filename, &file.attrs, Some(&file.longname))
+                    {
+                        entries.push(entry);
+                    }
+                }
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                break Ok(entries);
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    let _ = raw.close(handle.handle).await;
+    result
+}
+
+/// Builds a directory entry from SFTP attributes and, when the raw listing carried one,
+/// the server's longname.
+fn entry_from_attrs(
+    name: String,
+    attrs: &FileAttributes,
+    longname: Option<&str>,
+) -> Option<DirEntry> {
+    let kind = kind_of(attrs);
+    let size = match kind {
+        FileKind::Directory => None,
+        _ => attrs.size,
+    };
+    let (owner, group) = owner_group_from(attrs, longname);
+    DirEntry::new(name, kind, size).map(|entry| {
+        entry
+            .with_modified(attrs.mtime.map(u64::from))
+            .with_permissions(attrs.permissions)
+            .with_owner_group(owner, group)
+    })
+}
+
+/// The owner and group of one entry: the attributes' own names first, then the names a
+/// POSIX longname carries, then the numeric ids the server reported. Nothing is invented:
+/// a server that reports none of them leaves both empty for the view to draw as `—`.
+fn owner_group_from(
+    attrs: &FileAttributes,
+    longname: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let (long_owner, long_group) = longname
+        .map(DirEntry::parse_longname_owner_group)
+        .unwrap_or((None, None));
+    let owner = attrs
+        .user
+        .clone()
+        .filter(|user| !user.is_empty())
+        .or(long_owner)
+        .or_else(|| attrs.uid.map(|uid| uid.to_string()));
+    let group = attrs
+        .group
+        .clone()
+        .filter(|group| !group.is_empty())
+        .or(long_group)
+        .or_else(|| attrs.gid.map(|gid| gid.to_string()));
+    (owner, group)
 }
 
 /// The failure one SFTP error describes, named for the path it happened at.
@@ -2229,6 +2438,75 @@ mod tests {
         assert!(
             !has_failed_below(&steps[..1], "/home/deploy/tree"),
             "items that were removed do not stop anything"
+        );
+
+        // Owner and group come from the attributes first, then the longname, then the ids.
+        let mut attrs = FileAttributes {
+            size: Some(12),
+            uid: Some(1000),
+            gid: Some(100),
+            permissions: Some(0o100644),
+            mtime: Some(1_700_000_000),
+            ..FileAttributes::empty()
+        };
+        assert_eq!(
+            owner_group_from(&attrs, None),
+            (Some("1000".to_owned()), Some("100".to_owned())),
+            "numeric attributes are shown when no names were reported"
+        );
+        assert_eq!(
+            owner_group_from(
+                &attrs,
+                Some("-rw-r--r-- 1 alice staff 12 Jan 1 12:00 notes.txt")
+            ),
+            (Some("alice".to_owned()), Some("staff".to_owned())),
+            "a POSIX longname names the accounts"
+        );
+        attrs.user = Some("deploy".to_owned());
+        attrs.group = Some("ops".to_owned());
+        assert_eq!(
+            owner_group_from(
+                &attrs,
+                Some("-rw-r--r-- 1 alice staff 12 Jan 1 12:00 notes.txt")
+            ),
+            (Some("deploy".to_owned()), Some("ops".to_owned())),
+            "the attributes' own names win over the longname"
+        );
+        let entry = entry_from_attrs(
+            "notes.txt".to_owned(),
+            &attrs,
+            Some("-rw-r--r-- 1 deploy ops 12 Jan 1 12:00 notes.txt"),
+        )
+        .expect("a valid entry");
+        assert_eq!(entry.owner(), Some("deploy"));
+        assert_eq!(entry.group(), Some("ops"));
+        assert_eq!(entry.permissions(), Some(0o644));
+        assert_eq!(entry.size(), Some(12));
+        let bare = FileAttributes {
+            permissions: Some(0o100644),
+            ..FileAttributes::empty()
+        };
+        let entry = entry_from_attrs("bare".to_owned(), &bare, None).expect("a valid entry");
+        assert_eq!(entry.owner(), None);
+        assert_eq!(entry.owner_display(), "—");
+        assert_eq!(entry.group_display(), "—");
+
+        // A recursive chmod says it reaches the directory's contents.
+        assert!(
+            MutationAction::SetPermissions {
+                path: "/tmp/tree".to_owned(),
+                mode: 0o750,
+                recursive: true,
+            }
+            .is_recursive()
+        );
+        assert!(
+            !MutationAction::SetPermissions {
+                path: "/tmp/tree".to_owned(),
+                mode: 0o750,
+                recursive: false,
+            }
+            .is_recursive()
         );
 
         assert!(matches!(

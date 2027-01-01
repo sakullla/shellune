@@ -77,6 +77,8 @@ impl ShelluneView {
             (true, widths.size),
             (self.files_modified_shown(), widths.modified),
             (self.files_permissions_shown(source), widths.permissions),
+            (self.files_owner_shown(source), widths.owner),
+            (self.files_group_shown(source), widths.group),
         ] {
             if shown {
                 metadata += metrics.scale(width) + metrics.space(spacing::TIGHT);
@@ -211,6 +213,8 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let perms_w = self.files_column_widths.permissions;
+        let owner_w = self.files_column_widths.owner;
+        let group_w = self.files_column_widths.group;
         let modified_w = self.files_column_widths.modified;
         let size_w = self.files_column_widths.size;
         // The header stands where the rows do: the same inset (the rows' unlit edge
@@ -239,16 +243,47 @@ impl ShelluneView {
                         .items_center()
                         .w(metrics.scale(perms_w))
                         .h_full()
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .debug_selector(|| "files.header.permissions".to_owned())
-                                .child(SharedString::from(self.strings().files_permissions)),
-                        )
+                        .debug_selector(|| "files.header.permissions".to_owned())
+                        .child(self.files_sort_cell(id, source, SortKey::Permissions, cx))
                         .child(self.files_col_resize_handle(
                             source,
                             files::columns::ResizableFileColumn::Permissions,
+                            cx,
+                        )),
+                )
+            })
+            .when(self.files_owner_shown(source), |header| {
+                header.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .w(metrics.scale(owner_w))
+                        .h_full()
+                        .debug_selector(|| "files.header.owner".to_owned())
+                        .child(self.files_sort_cell(id, source, SortKey::Owner, cx))
+                        .child(self.files_col_resize_handle(
+                            source,
+                            files::columns::ResizableFileColumn::Owner,
+                            cx,
+                        )),
+                )
+            })
+            .when(self.files_group_shown(source), |header| {
+                header.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .w(metrics.scale(group_w))
+                        .h_full()
+                        .debug_selector(|| "files.header.group".to_owned())
+                        .child(self.files_sort_cell(id, source, SortKey::Group, cx))
+                        .child(self.files_col_resize_handle(
+                            source,
+                            files::columns::ResizableFileColumn::Group,
                             cx,
                         )),
                 )
@@ -303,6 +338,8 @@ impl ShelluneView {
         };
         let col_name = match column {
             files::columns::ResizableFileColumn::Permissions => "permissions",
+            files::columns::ResizableFileColumn::Owner => "owner",
+            files::columns::ResizableFileColumn::Group => "group",
             files::columns::ResizableFileColumn::Modified => "modified",
             files::columns::ResizableFileColumn::Size => "size",
         };
@@ -456,12 +493,16 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let ux = copy::ux();
+        let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
         let sort = self
             .files
             .sort_of(id, source)
             .unwrap_or_else(FileSort::name);
         let label = match key {
             SortKey::Name => ux.files_name,
+            SortKey::Permissions => strings.files_permissions,
+            SortKey::Owner => words.column_owner,
+            SortKey::Group => words.column_group,
             SortKey::Size => ux.files_size,
             SortKey::Modified => ux.files_modified,
         };
@@ -471,14 +512,17 @@ impl ShelluneView {
             None => "",
         };
         let tip = match (key, sort.key() == key && sort.descending()) {
-            (SortKey::Name, true) => strings.files_sort_desc,
-            (SortKey::Name, false) => strings.files_sort_asc,
-            (SortKey::Size, true) => strings.files_sort_size_desc,
-            (SortKey::Size, false) => strings.files_sort_size_asc,
+            (SortKey::Name, true) => strings.files_sort_desc.to_owned(),
+            (SortKey::Name, false) => strings.files_sort_asc.to_owned(),
+            (SortKey::Size, true) => strings.files_sort_size_desc.to_owned(),
+            (SortKey::Size, false) => strings.files_sort_size_asc.to_owned(),
             // A press on the modified header starts newest first.
-            (SortKey::Modified, true) => strings.files_sort_modified_new,
-            (SortKey::Modified, false) if sort.key() == key => strings.files_sort_modified_old,
-            (SortKey::Modified, false) => strings.files_sort_modified_new,
+            (SortKey::Modified, true) => strings.files_sort_modified_new.to_owned(),
+            (SortKey::Modified, false) if sort.key() == key => {
+                strings.files_sort_modified_old.to_owned()
+            }
+            (SortKey::Modified, false) => strings.files_sort_modified_new.to_owned(),
+            _ => format!("{label} · {}", words.sort_hint),
         };
         let prefix = match source {
             FileSource::Remote => "files",
@@ -486,6 +530,9 @@ impl ShelluneView {
         };
         let key_name = match key {
             SortKey::Name => "name",
+            SortKey::Permissions => "permissions",
+            SortKey::Owner => "owner",
+            SortKey::Group => "group",
             SortKey::Size => "size",
             SortKey::Modified => "modified",
         };
@@ -504,7 +551,13 @@ impl ShelluneView {
             // Numbers line up on their last digit, so the size and its header are
             // right-aligned; the time reads from the left like a word.
             .when(key == SortKey::Size, |cell| cell.w_full().justify_end())
-            .when(key == SortKey::Modified, |cell| cell.w_full())
+            .when(
+                matches!(
+                    key,
+                    SortKey::Modified | SortKey::Permissions | SortKey::Owner | SortKey::Group
+                ),
+                |cell| cell.w_full(),
+            )
             .hover(move |style| style.bg(hover))
             .tooltip(components::tooltip(SharedString::from(tip)))
             .on_click(cx.listener(move |view, _event, _window, cx| {
@@ -784,12 +837,16 @@ impl ShelluneView {
                 )
             })
             .unwrap_or_default();
-        let perms_text = entry.symbolic_permissions().unwrap_or_default();
+        let perms_text = entry.permissions_display();
         let perms_tip = match (entry.symbolic_permissions(), entry.octal_permissions()) {
             (Some(sym), Some(oct)) => Some(format!("{sym} ({oct})")),
             _ => None,
         };
         let perms_selector = format!("{prefix}.perms.{index}");
+        let owner_text = entry.owner_display().to_owned();
+        let group_text = entry.group_display().to_owned();
+        let owner_selector = format!("{prefix}.owner.{index}");
+        let group_selector = format!("{prefix}.group.{index}");
         let link_target = entry.link_target().map(str::to_owned);
         let link_selector = format!("{prefix}.link.{index}");
         // A dotfile is listed like any other entry, but quieter: in a home directory
@@ -807,11 +864,18 @@ impl ShelluneView {
             .id(SharedString::from(entry_selector.clone()))
             .debug_selector(move || entry_selector.clone())
             .tooltip(components::tooltip(SharedString::from(
-                [name, &modified_text, &size_text]
-                    .into_iter()
-                    .filter(|line| !line.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                [
+                    name,
+                    perms_tip.as_deref().unwrap_or(&perms_text),
+                    owner_text.as_str(),
+                    group_text.as_str(),
+                    &modified_text,
+                    &size_text,
+                ]
+                .into_iter()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
             )))
             .flex()
             .flex_1()
@@ -880,6 +944,32 @@ impl ShelluneView {
                     cell = cell.tooltip(components::tooltip(SharedString::from(tip)));
                 }
                 row.child(cell)
+            })
+            .when(self.files_owner_shown(source), |row| {
+                row.child(
+                    div()
+                        .id(SharedString::from(owner_selector.clone()))
+                        .flex_none()
+                        .w(metrics.scale(self.files_column_widths.owner))
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(move || owner_selector.clone())
+                        .child(SharedString::from(owner_text)),
+                )
+            })
+            .when(self.files_group_shown(source), |row| {
+                row.child(
+                    div()
+                        .id(SharedString::from(group_selector.clone()))
+                        .flex_none()
+                        .w(metrics.scale(self.files_column_widths.group))
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(move || group_selector.clone())
+                        .child(SharedString::from(group_text)),
+                )
             })
             .when(self.files_modified_shown(), |row| {
                 row.child(

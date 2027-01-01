@@ -55,7 +55,11 @@ impl RowCache {
                 });
             }
             SortKey::Name => {}
-            SortKey::Size | SortKey::Modified => {
+            SortKey::Permissions
+            | SortKey::Owner
+            | SortKey::Group
+            | SortKey::Size
+            | SortKey::Modified => {
                 indices.sort_by(|&left, &right| {
                     compare_entries(&entries[left], &entries[right], sort)
                 });

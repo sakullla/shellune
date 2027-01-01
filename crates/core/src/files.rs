@@ -68,10 +68,15 @@ pub struct DirEntry {
     size: Option<u64>,
     modified: Option<u64>,
     permissions: Option<u32>,
+    owner: Option<String>,
+    group: Option<String>,
     link_target: Option<String>,
 }
 
 impl DirEntry {
+    /// What the views draw where a directory entry has no reported value.
+    pub const UNAVAILABLE: &'static str = "—";
+
     /// An entry, or None when the name cannot be one.
     ///
     /// A directory listing never contains "." or ".." as entries of its own - those
@@ -90,6 +95,8 @@ impl DirEntry {
             size,
             modified: None,
             permissions: None,
+            owner: None,
+            group: None,
             link_target: None,
         })
     }
@@ -109,11 +116,100 @@ impl DirEntry {
         self
     }
 
-    /// The entry with the target of a symbolic link, when resolved.
+    /// The entry with its owning user and group, when the server or file system reported them.
+    ///
+    /// Empty strings are dropped so the view can draw [`Self::UNAVAILABLE`] instead of a
+    /// blank cell. A server that reports neither leaves both as `None`.
+    #[must_use]
+    pub fn with_owner_group(mut self, owner: Option<String>, group: Option<String>) -> Self {
+        self.owner = owner.filter(|owner| !owner.is_empty());
+        self.group = group.filter(|group| !group.is_empty());
+        self
+    }
+
+    /// The entry with its target of a symbolic link, when resolved.
     #[must_use]
     pub fn with_link_target(mut self, link_target: Option<String>) -> Self {
         self.link_target = link_target.filter(|target| !target.is_empty());
         self
+    }
+
+    /// The owning user reported for the entry, when known.
+    #[must_use]
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+
+    /// The owning group reported for the entry, when known.
+    #[must_use]
+    pub fn group(&self) -> Option<&str> {
+        self.group.as_deref()
+    }
+
+    /// The owning user to draw, using [`Self::UNAVAILABLE`] when none was reported.
+    #[must_use]
+    pub fn owner_display(&self) -> &str {
+        self.owner.as_deref().unwrap_or(Self::UNAVAILABLE)
+    }
+
+    /// The owning group to draw, using [`Self::UNAVAILABLE`] when none was reported.
+    #[must_use]
+    pub fn group_display(&self) -> &str {
+        self.group.as_deref().unwrap_or(Self::UNAVAILABLE)
+    }
+
+    /// The permission string to draw, using [`Self::UNAVAILABLE`] when none was reported.
+    #[must_use]
+    pub fn permissions_display(&self) -> String {
+        self.symbolic_permissions()
+            .unwrap_or_else(|| Self::UNAVAILABLE.to_owned())
+    }
+
+    /// Parses the owning user and group out of a POSIX `ls -l` style longname.
+    ///
+    /// A longname looks like `-rw-r--r-- 1 alice staff 4096 Jan 1 12:00 notes.txt`.
+    /// Only the shape that carries the mode, link count, owner, group, size and date is
+    /// read, so an arbitrary name containing spaces is never mistaken for two accounts.
+    /// Returns `(None, None)` when the string is not that form.
+    #[must_use]
+    pub fn parse_longname_owner_group(longname: &str) -> (Option<String>, Option<String>) {
+        let fields: Vec<&str> = longname.split_whitespace().collect();
+        if fields.len() < 9 {
+            return (None, None);
+        }
+        let mode = fields[0];
+        let valid_mode = mode.len() >= 10
+            && mode
+                .chars()
+                .next()
+                .is_some_and(|kind| matches!(kind, 'd' | '-' | 'l' | 'b' | 'c' | 'p' | 's'));
+        let links_numeric = !fields[1].is_empty() && fields[1].bytes().all(|b| b.is_ascii_digit());
+        let size_numeric = !fields[4].is_empty() && fields[4].bytes().all(|b| b.is_ascii_digit());
+        let month = matches!(
+            fields[5],
+            "Jan"
+                | "Feb"
+                | "Mar"
+                | "Apr"
+                | "May"
+                | "Jun"
+                | "Jul"
+                | "Aug"
+                | "Sep"
+                | "Oct"
+                | "Nov"
+                | "Dec"
+        );
+        let day_numeric = !fields[6].is_empty() && fields[6].bytes().all(|b| b.is_ascii_digit());
+        let clock = (fields[7].contains(':')
+            && fields[7].bytes().all(|b| b.is_ascii_digit() || b == b':'))
+            || (fields[7].len() == 4 && fields[7].bytes().all(|b| b.is_ascii_digit()));
+        if !(valid_mode && links_numeric && size_numeric && month && day_numeric && clock) {
+            return (None, None);
+        }
+        let owner = (!fields[2].is_empty()).then(|| fields[2].to_owned());
+        let group = (!fields[3].is_empty()).then(|| fields[3].to_owned());
+        (owner, group)
     }
 
     /// When the entry was last modified, in seconds since the Unix epoch.
@@ -459,6 +555,8 @@ pub enum BrowseRequest {
         path: String,
         /// POSIX permission bits (`0o0000..=0o7777`).
         mode: u32,
+        /// Whether a directory's entries are changed with it.
+        recursive: bool,
     },
 }
 
@@ -531,6 +629,8 @@ pub enum MutationAction {
         path: String,
         /// POSIX permission bits (`0o0000..=0o7777`).
         mode: u32,
+        /// Whether a directory's entries are changed with it.
+        recursive: bool,
     },
 }
 
@@ -553,6 +653,9 @@ impl MutationAction {
             self,
             Self::Delete {
                 kind: FileKind::Directory,
+                ..
+            } | Self::SetPermissions {
+                recursive: true,
                 ..
             }
         )
@@ -1063,6 +1166,17 @@ impl FileBrowser {
 
     /// Asks to change POSIX permissions of one entry in the directory on screen.
     pub fn set_permissions(&mut self, name: &str, mode: u32) -> Result<BrowseRequest, NameProblem> {
+        self.set_permissions_recursive(name, mode, false)
+    }
+
+    /// Asks to change POSIX permissions of one entry, and of a directory's contents too
+    /// when `recursive` is set.
+    pub fn set_permissions_recursive(
+        &mut self,
+        name: &str,
+        mode: u32,
+        recursive: bool,
+    ) -> Result<BrowseRequest, NameProblem> {
         let directory = self
             .current_directory()
             .ok_or(NameProblem::NoDirectory)?
@@ -1079,6 +1193,7 @@ impl FileBrowser {
             request,
             path,
             mode,
+            recursive,
         })
     }
 
@@ -1314,6 +1429,33 @@ mod tests {
         let sent = browser.create_directory("logs").expect("a free name");
         assert_eq!(sent.request(), 2);
         assert!(browser.last_outcome().is_none(), "nothing was changed");
+        // A recursive permissions change carries the explicit choice with the request.
+        assert_eq!(
+            browser.set_permissions_recursive("docs", 0o750, true),
+            Ok(BrowseRequest::SetPermissions {
+                request: 3,
+                path: "/home/deploy/docs".to_owned(),
+                mode: 0o750,
+                recursive: true,
+            })
+        );
+        assert!(
+            MutationAction::SetPermissions {
+                path: "/home/deploy/docs".to_owned(),
+                mode: 0o750,
+                recursive: true,
+            }
+            .is_recursive(),
+            "a recursive chmod reaches the directory's contents"
+        );
+        assert!(
+            !MutationAction::SetPermissions {
+                path: "/home/deploy/docs".to_owned(),
+                mode: 0o750,
+                recursive: false,
+            }
+            .is_recursive()
+        );
     }
 
     #[test]
@@ -1347,5 +1489,46 @@ mod tests {
                 "a server entry called {name:?}"
             );
         }
+        // Old entries carry no owner or group and draw as unavailable rather than blank.
+        let plain = DirEntry::new("notes.txt", FileKind::File, Some(12)).expect("a valid name");
+        assert_eq!(plain.owner(), None);
+        assert_eq!(plain.group(), None);
+        assert_eq!(plain.owner_display(), "—");
+        assert_eq!(plain.group_display(), "—");
+        assert_eq!(DirEntry::UNAVAILABLE, "—");
+        let owned = plain
+            .clone()
+            .with_owner_group(Some("alice".to_owned()), Some("staff".to_owned()));
+        assert_eq!(owned.owner(), Some("alice"));
+        assert_eq!(owned.group(), Some("staff"));
+        assert_eq!(owned.owner_display(), "alice");
+        assert_eq!(owned.group_display(), "staff");
+        assert_eq!(
+            DirEntry::new("x", FileKind::File, None)
+                .expect("a valid name")
+                .with_owner_group(Some(String::new()), None)
+                .owner(),
+            None,
+            "an empty owner is no owner at all"
+        );
+        // A POSIX `ls -l` longname names the owner and group; arbitrary text does not.
+        assert_eq!(
+            DirEntry::parse_longname_owner_group(
+                "-rw-r--r-- 1 alice staff 4096 Jan 1 12:00 notes.txt"
+            ),
+            (Some("alice".to_owned()), Some("staff".to_owned()))
+        );
+        assert_eq!(
+            DirEntry::parse_longname_owner_group("drwxr-xr-x 2 deploy deploy 4096 Jan 1 2026 docs"),
+            (Some("deploy".to_owned()), Some("deploy".to_owned()))
+        );
+        assert_eq!(
+            DirEntry::parse_longname_owner_group("a name with spaces"),
+            (None, None)
+        );
+        assert_eq!(
+            DirEntry::parse_longname_owner_group("-rw-r--r-- 1 alice staff"),
+            (None, None)
+        );
     }
 }

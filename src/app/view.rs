@@ -896,6 +896,27 @@ const FILES_TRANSFER_DETAILS_CAP_SHARE: f32 = 0.58;
 /// How many placeholder rows a column draws while its listing is on the way.
 const FILES_LOADING_ROWS: usize = 3;
 
+/// The permission bits of the nine `rwx` checkboxes, in owner/group/other order.
+pub(in crate::app::view) const FILES_RWX_MASKS: [u32; 9] = [
+    0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001,
+];
+
+/// The selector of each `rwx` checkbox, in the same owner/group/other order.
+const FILES_RWX_CHECKBOX_IDS: [&str; 9] = [
+    "files.question.rwx.owner.read",
+    "files.question.rwx.owner.write",
+    "files.question.rwx.owner.exec",
+    "files.question.rwx.group.read",
+    "files.question.rwx.group.write",
+    "files.question.rwx.group.exec",
+    "files.question.rwx.other.read",
+    "files.question.rwx.other.write",
+    "files.question.rwx.other.exec",
+];
+
+/// The width the owner/group/other label keeps before its three boxes.
+const FILES_RWX_GROUP_WIDTH: f32 = 56.0;
+
 /// The narrowest a remote column is when it still has room for the POSIX permissions
 /// column beside file names, before text scale.
 const FILES_PERMISSIONS_MIN_COLUMN: f32 = 520.0;
@@ -23159,19 +23180,59 @@ impl ShelluneView {
         column >= self.metrics().scale(FILES_MODIFIED_MIN_COLUMN)
     }
 
-    /// Whether a remote column is wide enough for the POSIX permissions column without
-    /// crushing file names in narrow docked panels.
+    /// Whether the permissions column is shown for `source`.
+    ///
+    /// With no explicit choice the old light default stands: a remote column shows
+    /// permissions when it is wide enough for them, while a local one keeps them out of
+    /// the list. Toggling the column in the file menu stores the explicit choice.
     fn files_permissions_shown(&self, source: FileSource) -> bool {
+        if let Some(visible) = self.files_column_widths.permissions_visible {
+            return visible;
+        }
         if source != FileSource::Remote {
             return false;
         }
+        self.files_column_width_at_least(FILES_PERMISSIONS_MIN_COLUMN)
+    }
+
+    /// Whether the owner column is shown.
+    fn files_owner_shown(&self, _source: FileSource) -> bool {
+        self.files_column_widths.owner_visible
+    }
+
+    /// Whether the group column is shown.
+    fn files_group_shown(&self, _source: FileSource) -> bool {
+        self.files_column_widths.group_visible
+    }
+
+    /// Whether one column of the file view is wide enough for a metadata column.
+    fn files_column_width_at_least(&self, minimum_width: f32) -> bool {
         let area = self.files_area_width();
         let column = if self.files_side_by_side() {
             area * 0.5
         } else {
             area
         };
-        column >= self.metrics().scale(FILES_PERMISSIONS_MIN_COLUMN)
+        column >= self.metrics().scale(minimum_width)
+    }
+
+    /// Turns one optional metadata column on or off and persists the choice locally.
+    pub(in crate::app::view) fn files_toggle_column(
+        &mut self,
+        source: FileSource,
+        column: files::columns::FileListColumn,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = match column {
+            files::columns::FileListColumn::Permissions => self.files_permissions_shown(source),
+            files::columns::FileListColumn::Owner => self.files_owner_shown(source),
+            files::columns::FileListColumn::Group => self.files_group_shown(source),
+        };
+        if !self.files_column_widths.toggle_visibility(column, shown) {
+            return;
+        }
+        self.files_column_widths.save_to(self.store.root());
+        cx.notify();
     }
 
     fn files_show(&mut self, id: SessionId, source: FileSource, cx: &mut Context<Self>) {
@@ -27045,6 +27106,7 @@ impl ShelluneView {
                 kind,
                 name: name.to_owned(),
                 text: initial,
+                recursive: false,
                 problem: None,
             },
             field,
@@ -27397,15 +27459,12 @@ impl ShelluneView {
                 source,
                 name,
                 text,
+                recursive,
                 ..
             } => match shellune_core::DirEntry::parse_permissions_octal(text) {
-                Ok(mode) => {
-                    if *source == FileSource::Remote {
-                        self.files.set_permissions(*session, name, mode)
-                    } else {
-                        self.files.set_permissions_in(*session, *source, name, mode)
-                    }
-                }
+                Ok(mode) => self
+                    .files
+                    .set_permissions_recursive_in(*session, *source, name, mode, *recursive),
                 Err(problem) => Err(problem),
             },
             FilesDialog::Upload { .. }
@@ -28230,6 +28289,15 @@ impl ShelluneView {
             if protocol.copies_directories() {
                 stops.push(FilesStop::QuestionRecursive);
             }
+        } else if matches!(
+            dialog,
+            FilesDialog::SetPermissions {
+                kind: FileKind::Directory,
+                source,
+                ..
+            } if !(*source == FileSource::Local && !cfg!(unix))
+        ) {
+            stops.push(FilesStop::QuestionRecursive);
         }
         // The cancelling button stands left of the one that answers, which is the last
         // control of the question (ADR-7).
@@ -28530,6 +28598,34 @@ impl ShelluneView {
                 }
             }
         }
+    }
+
+    /// Turns one `rwx` checkbox of the permissions form and rewrites the octal text to
+    /// match, so both halves of the form always state the same mode.
+    pub(in crate::app::view) fn files_toggle_rwx(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(mask) = FILES_RWX_MASKS.get(index).copied() else {
+            return;
+        };
+        let Some(dialog) = self.files_dialog.as_mut() else {
+            return;
+        };
+        let current = match dialog {
+            FilesDialog::SetPermissions { text, .. } => {
+                shellune_core::DirEntry::parse_permissions_octal(text).unwrap_or(0)
+            }
+            _ => return,
+        };
+        let mode = if current & mask != 0 {
+            current & !mask
+        } else {
+            current | mask
+        };
+        let next = shellune_core::DirEntry::format_permissions_octal(mode);
+        dialog.set_text(next.clone());
+        if let Some(field) = self.files_field.clone() {
+            field.update(cx, |field, cx| field.set_text(next, cx));
+        }
+        cx.notify();
     }
 
     fn files_toggle_recursive(&mut self, cx: &mut Context<Self>) {

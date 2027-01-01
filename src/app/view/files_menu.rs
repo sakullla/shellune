@@ -12,7 +12,7 @@ use gpui::{Context, Div, FocusHandle, KeyDownEvent, Pixels, Point, Window, div};
 use super::{ShelluneView, overlay_layer};
 use crate::app::components;
 use crate::app::copy;
-use crate::app::files::{FileSource, SortKey};
+use crate::app::files::{self, FileSource, SortKey};
 use crate::app::icons::Icon;
 use crate::app::theme::{self, Tone, palette, spacing};
 use shellune_core::{FileKind, SessionId};
@@ -507,18 +507,14 @@ impl ShelluneView {
                         view.files_ask_rename(id, source, &rename, cx)
                     }),
                 )));
-                if source == FileSource::Remote {
-                    let chmod = name.clone();
-                    lines.push(Some((
-                        strings.files_chmod,
-                        Icon::Lock,
-                        false,
-                        "files.menu.chmod",
-                        Box::new(move |view, _window, cx| {
-                            view.files_ask_chmod(id, source, &chmod, cx)
-                        }),
-                    )));
-                }
+                let chmod = name.clone();
+                lines.push(Some((
+                    strings.files_chmod,
+                    Icon::Lock,
+                    false,
+                    "files.menu.chmod",
+                    Box::new(move |view, _window, cx| view.files_ask_chmod(id, source, &chmod, cx)),
+                )));
                 let copied = name.clone();
                 lines.push(Some((
                     ux.files_copy_path,
@@ -729,6 +725,13 @@ impl ShelluneView {
             lines.push(None);
             for (label, key, selector) in [
                 (words.sort_name, SortKey::Name, "files.menu.sort.name"),
+                (
+                    words.sort_permissions,
+                    SortKey::Permissions,
+                    "files.menu.sort.permissions",
+                ),
+                (words.sort_owner, SortKey::Owner, "files.menu.sort.owner"),
+                (words.sort_group, SortKey::Group, "files.menu.sort.group"),
                 (words.sort_size, SortKey::Size, "files.menu.sort.size"),
                 (
                     words.sort_modified,
@@ -742,6 +745,41 @@ impl ShelluneView {
                     Icon::Rows,
                     selector,
                     Box::new(move |view, _window, cx| view.files_sort(id, source, key, cx)),
+                );
+            }
+        }
+        if listed {
+            // The optional metadata columns: each choice is remembered on this computer.
+            lines.push(None);
+            for (column, shown, show_label, hide_label, selector) in [
+                (
+                    files::columns::FileListColumn::Permissions,
+                    self.files_permissions_shown(source),
+                    words.show_permissions_column,
+                    words.hide_permissions_column,
+                    "files.menu.columns.permissions",
+                ),
+                (
+                    files::columns::FileListColumn::Owner,
+                    self.files_owner_shown(source),
+                    words.show_owner_column,
+                    words.hide_owner_column,
+                    "files.menu.columns.owner",
+                ),
+                (
+                    files::columns::FileListColumn::Group,
+                    self.files_group_shown(source),
+                    words.show_group_column,
+                    words.hide_group_column,
+                    "files.menu.columns.group",
+                ),
+            ] {
+                push(
+                    lines,
+                    if shown { hide_label } else { show_label },
+                    Icon::Eye,
+                    selector,
+                    Box::new(move |view, _window, cx| view.files_toggle_column(source, column, cx)),
                 );
             }
         }
@@ -976,6 +1014,9 @@ impl ShelluneView {
             // The arrow the head of the columns has beside the key they are sorted by.
             let arrow = match selector {
                 "files.menu.sort.name" => Some(SortKey::Name),
+                "files.menu.sort.permissions" => Some(SortKey::Permissions),
+                "files.menu.sort.owner" => Some(SortKey::Owner),
+                "files.menu.sort.group" => Some(SortKey::Group),
                 "files.menu.sort.size" => Some(SortKey::Size),
                 "files.menu.sort.modified" => Some(SortKey::Modified),
                 _ => None,

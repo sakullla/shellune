@@ -173,7 +173,12 @@ fn every_file_form_keeps_its_answers_in_view(
         ("more", "files.menu.new", heading, "files.question.input"),
         ("more", "files.menu.goto", heading, "files.question.input"),
         ("row", "files.menu.rename", heading, "files.question.input"),
-        ("row", "files.menu.chmod", heading, "files.question.input"),
+        (
+            "row",
+            "files.menu.chmod",
+            heading,
+            "files.question.rwx.other",
+        ),
         ("row", "files.menu.delete", heading, "files.question.note"),
         ("", "files.upload", heading, "files.question.recursive"),
         ("", "files.download.1", heading, "files.question.recursive"),
@@ -1012,6 +1017,159 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
         press_key(cx, "enter");
     }
     answer(cx, "/home/deploy", &[("docs", folder), ("notes.txt", File)]);
+
+    // Optional metadata columns: shown from the menu, sorted by their own header, and
+    // drawn as an em dash where the listing carries no value.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.files_list_at_for_test(id, FileSource::Remote, "/meta", cx);
+        })
+    });
+    redraw(cx);
+    let meta_request = remote.requests().last().expect("list request").request();
+    let meta_entries = vec![
+        shellune_core::DirEntry::new("docs", Directory, None)
+            .unwrap()
+            .with_permissions(Some(0o755))
+            .with_owner_group(Some("alice".to_owned()), Some("staff".to_owned())),
+        shellune_core::DirEntry::new("z.txt", File, Some(3))
+            .unwrap()
+            .with_permissions(Some(0o644))
+            .with_owner_group(Some("carol".to_owned()), Some("ops".to_owned())),
+        shellune_core::DirEntry::new("a.txt", File, Some(2))
+            .unwrap()
+            .with_permissions(Some(0o600))
+            .with_owner_group(Some("bob".to_owned()), None),
+        shellune_core::DirEntry::new("m.txt", File, Some(1))
+            .unwrap()
+            .with_permissions(Some(0o700)),
+    ];
+    remote
+        .0
+        .lock()
+        .expect("a free lock")
+        .answers
+        .push(shellune_core::BrowseResponse::Listed {
+            request: meta_request,
+            path: "/meta".to_owned(),
+            entries: meta_entries,
+        });
+    pump_files(cx, &view);
+    redraw(cx);
+    pick(cx, "files.more", "files.menu.columns.owner");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.header.owner").is_some());
+    assert!(cx.debug_bounds("files.owner.2").is_some());
+    pick(cx, "files.more", "files.menu.columns.group");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.header.group").is_some());
+    assert!(cx.debug_bounds("files.group.0").is_some());
+    let permissions_were_hidden = cx.debug_bounds("files.sort.permissions").is_none();
+    if permissions_were_hidden {
+        pick(cx, "files.more", "files.menu.columns.permissions");
+        redraw(cx);
+    }
+    assert!(cx.debug_bounds("files.sort.permissions").is_some());
+    let rows_at = |cx: &mut VisualTestContext| column_rows(cx, &view, id, FileSource::Remote);
+    click(cx, "files.sort.owner");
+    redraw(cx);
+    assert_eq!(rows_at(cx), ["docs", "a.txt", "z.txt", "m.txt"]);
+    click(cx, "files.sort.owner");
+    redraw(cx);
+    assert_eq!(rows_at(cx), ["docs", "z.txt", "a.txt", "m.txt"]);
+    click(cx, "files.sort.permissions");
+    redraw(cx);
+    assert_eq!(rows_at(cx), ["docs", "a.txt", "z.txt", "m.txt"]);
+    click(cx, "files.sort.group");
+    redraw(cx);
+    assert_eq!(rows_at(cx), ["docs", "z.txt", "a.txt", "m.txt"]);
+
+    // The permissions form turns `rwx` boxes into the octal mode it sends, and a folder
+    // also offers the recursive choice.
+    right_click(cx, "files.row.0");
+    redraw(cx);
+    click(cx, "files.menu.chmod");
+    redraw(cx);
+    for selector in [
+        "files.question.rwx.owner.read",
+        "files.question.rwx.owner.write",
+        "files.question.rwx.owner.exec",
+        "files.question.rwx.group.read",
+        "files.question.rwx.group.exec",
+        "files.question.rwx.other.write",
+        "files.question.recursive",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    click(cx, "files.question.rwx.owner.write");
+    redraw(cx);
+    click(cx, "files.question.recursive");
+    redraw(cx);
+    click(cx, "files.question.confirm");
+    redraw(cx);
+    let chmod = remote.requests().last().cloned();
+    let chmod_request = match chmod {
+        Some(BrowseRequest::SetPermissions {
+            request,
+            path,
+            mode,
+            recursive,
+        }) => {
+            assert_eq!(path, "/meta/docs");
+            assert_eq!(mode, 0o555, "clicking owner write cleared that bit");
+            assert!(recursive, "the recursive box travelled with the request");
+            request
+        }
+        other => panic!("a permissions request was expected, got {other:?}"),
+    };
+    let outcome = shellune_core::MutationOutcome::new(
+        shellune_core::MutationAction::SetPermissions {
+            path: "/meta/docs".to_owned(),
+            mode: 0o555,
+            recursive: true,
+        },
+        vec![shellune_core::MutationStep::done("/meta/docs", None)],
+    );
+    remote.changed(chmod_request, outcome);
+    pump_files(cx, &view);
+    redraw(cx);
+    let refresh = remote.requests().last().expect("refresh").request();
+    remote
+        .0
+        .lock()
+        .expect("a free lock")
+        .answers
+        .push(shellune_core::BrowseResponse::Listed {
+            request: refresh,
+            path: "/meta".to_owned(),
+            entries: vec![
+                shellune_core::DirEntry::new("docs", Directory, None)
+                    .unwrap()
+                    .with_permissions(Some(0o555)),
+            ],
+        });
+    pump_files(cx, &view);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.files_list_at_for_test(id, FileSource::Remote, "/home/deploy", cx);
+        })
+    });
+    redraw(cx);
+    let back = remote.requests().last().expect("list request").request();
+    remote.reply(
+        back,
+        "/home/deploy",
+        &[("docs", folder), ("notes.txt", File)],
+    );
+    pump_files(cx, &view);
+    redraw(cx);
+    // Put the optional columns back as they were for the rest of the test.
+    pick(cx, "files.more", "files.menu.columns.owner");
+    pick(cx, "files.more", "files.menu.columns.group");
+    if permissions_were_hidden {
+        pick(cx, "files.more", "files.menu.columns.permissions");
+    }
+    redraw(cx);
 
     // Narrowing the dock folds commands into the menu instead of cutting them off.
     cx.simulate_resize(size(px(1280.0), px(800.0)));

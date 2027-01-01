@@ -658,6 +658,94 @@ printf 'safe-dl' > '{remote_dl_src}/safe/ok.txt'"
         b"safe-dl"
     );
 
+    // 3. The same connection browses a directory with owner/group metadata, applies a
+    // recursive chmod, and reports paths it could not reach.
+    let mut files = session
+        .take_file_link()
+        .expect("a live session has a file link");
+    shell(
+        server,
+        &format!(
+            "set -e
+mkdir -p '{remote_base}/chmod-tree/sub'
+printf 'x' > '{remote_base}/chmod-tree/sub/leaf.txt'
+chmod 755 '{remote_base}/chmod-tree' '{remote_base}/chmod-tree/sub'
+chmod 644 '{remote_base}/chmod-tree/sub/leaf.txt'"
+        ),
+    )
+    .expect("prepare remote chmod tree");
+    let wait = |files: &mut shellune_ssh::FileLink, request: u64| {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            for response in files.drain() {
+                if response.request() == request {
+                    return response;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the SFTP browser did not answer request {request}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert!(files.send(shellune_core::BrowseRequest::List {
+        request: 1,
+        path: remote_base.clone(),
+    }));
+    let browsed = wait(&mut files, 1);
+    let entries = match browsed {
+        shellune_core::BrowseResponse::Listed { entries, .. } => entries,
+        other => panic!("the directory listing failed: {other:?}"),
+    };
+    let tree = entries
+        .iter()
+        .find(|entry| entry.name() == "chmod-tree")
+        .expect("the chmod directory is listed");
+    assert!(
+        tree.owner().is_some() && tree.group().is_some(),
+        "the listing carries the owner and group the server reported: {tree:?}"
+    );
+    assert_eq!(tree.permissions(), Some(0o755));
+    assert!(files.send(shellune_core::BrowseRequest::SetPermissions {
+        request: 2,
+        path: format!("{remote_base}/chmod-tree"),
+        mode: 0o750,
+        recursive: true,
+    }));
+    let changed = match wait(&mut files, 2) {
+        shellune_core::BrowseResponse::Changed { outcome, .. } => outcome,
+        other => panic!("the recursive chmod failed: {other:?}"),
+    };
+    assert!(changed.succeeded(), "{changed:?}");
+    assert_eq!(changed.changed(), 3, "directory, subdirectory and file");
+    let modes = shell(
+        server,
+        &format!(
+            "stat -c %a '{remote_base}/chmod-tree' '{remote_base}/chmod-tree/sub' '{remote_base}/chmod-tree/sub/leaf.txt'"
+        ),
+    )
+    .expect("read remote modes");
+    assert_eq!(
+        modes.split_whitespace().collect::<Vec<_>>(),
+        ["750", "750", "750"]
+    );
+    assert!(files.send(shellune_core::BrowseRequest::SetPermissions {
+        request: 3,
+        path: format!("{remote_base}/missing-tree"),
+        mode: 0o750,
+        recursive: true,
+    }));
+    let missing = match wait(&mut files, 3) {
+        shellune_core::BrowseResponse::Changed { outcome, .. } => outcome,
+        other => panic!("the refused chmod was not reported: {other:?}"),
+    };
+    assert!(!missing.succeeded());
+    assert!(
+        missing.first_failure().is_some(),
+        "a missing path keeps its reason"
+    );
+
     session.close();
     let _ = shell(server, &format!("rm -rf '{remote_base}'"));
     let _ = std::fs::remove_dir_all(&up_src_scratch);

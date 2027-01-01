@@ -212,24 +212,99 @@ impl ShelluneView {
                     _ => words.file_name,
                 };
                 self.files_input_row(false, label, &mut rows);
-                if let FilesDialog::SetPermissions { text, .. } = dialog
-                    && let Ok(mode) = shellune_core::DirEntry::parse_permissions_octal(text)
+                if let FilesDialog::SetPermissions {
+                    source, kind, text, ..
+                } = dialog
                 {
-                    let preview = format!(
-                        "{} ({})",
-                        shellune_core::DirEntry::format_permissions_symbolic(mode),
-                        shellune_core::DirEntry::format_permissions_octal(mode)
-                    );
-                    rows.push((
-                        Vec::new(),
-                        div()
-                            .flex_none()
-                            .font_family(terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(|| "files.question.chmod.preview".to_owned())
-                            .child(SharedString::from(preview)),
-                    ));
+                    let local_unavailable = *source == FileSource::Local && !cfg!(unix);
+                    if local_unavailable {
+                        rows.push((
+                            Vec::new(),
+                            div()
+                                .flex_none()
+                                .whitespace_normal()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .debug_selector(|| {
+                                    "files.question.permissions.unavailable".to_owned()
+                                })
+                                .child(SharedString::from(words.local_permissions_unavailable)),
+                        ));
+                    } else {
+                        let mode =
+                            shellune_core::DirEntry::parse_permissions_octal(text).unwrap_or(0);
+                        for (group_label, start, selector) in [
+                            (words.rwx_owner, 0, "files.question.rwx.owner"),
+                            (words.rwx_group, 3, "files.question.rwx.group"),
+                            (words.rwx_other, 6, "files.question.rwx.other"),
+                        ] {
+                            let group = div()
+                                .flex()
+                                .items_center()
+                                .gap(metrics.space(spacing::TIGHT))
+                                .debug_selector(move || selector.to_owned())
+                                .child(
+                                    div()
+                                        .w(metrics.scale(FILES_RWX_GROUP_WIDTH))
+                                        .truncate()
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                        .child(SharedString::from(group_label)),
+                                );
+                            let mut group = group;
+                            for (offset, label) in ["r", "w", "x"].into_iter().enumerate() {
+                                let index = start + offset;
+                                let mask = FILES_RWX_MASKS[index];
+                                let id = FILES_RWX_CHECKBOX_IDS[index];
+                                group = group.child(
+                                    components::checkbox(id, label, mode & mask != 0, metrics)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.files_toggle_rwx(index, cx)
+                                        })),
+                                );
+                            }
+                            rows.push((Vec::new(), group));
+                        }
+                    }
+                    if let Ok(mode) = shellune_core::DirEntry::parse_permissions_octal(text) {
+                        let preview = format!(
+                            "{} ({})",
+                            shellune_core::DirEntry::format_permissions_symbolic(mode),
+                            shellune_core::DirEntry::format_permissions_octal(mode)
+                        );
+                        rows.push((
+                            Vec::new(),
+                            div()
+                                .flex_none()
+                                .font_family(terminal::monospace_family())
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .debug_selector(|| "files.question.chmod.preview".to_owned())
+                                .child(SharedString::from(preview)),
+                        ));
+                    }
+                    if *kind == FileKind::Directory && !local_unavailable {
+                        rows.push((
+                            vec![FilesStop::QuestionRecursive],
+                            div().flex_none().child(
+                                components::checkbox(
+                                    "files.question.recursive",
+                                    words.recursive_apply,
+                                    dialog.recursive(),
+                                    metrics,
+                                )
+                                .min_h(metrics.hit_target())
+                                .px(metrics.space(spacing::HAIRLINE))
+                                .rounded(metrics.radius_small())
+                                .debug_selector(|| "files.question.recursive".to_owned())
+                                .track_focus(&self.files_question_recursive_focus)
+                                .focus(files_focus_ring)
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.files_toggle_recursive(cx)),
+                                ),
+                            ),
+                        ));
+                    }
                 }
             }
         }
