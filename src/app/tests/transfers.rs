@@ -34,9 +34,62 @@ fn listed_names(
 fn the_file_view_checks_names_drops_foreign_answers_and_ends_with_its_session(
     cx: &mut TestAppContext,
 ) {
-    let (view, cx) = remote_view(cx);
+    let (view, cx) = remote_view_with_host(cx, |host| {
+        host.set_sftp_remote_dir(Some("/srv/missing"));
+    });
     let id = live_remote(cx, &view);
-    let answers = open_files(cx, &view, id);
+    // The host's SFTP start folder is tried first; an unreadable one falls back to the
+    // login folder and says so (R4).
+    let answers = FileAnswers::accepting();
+    let channel = answers.clone();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(channel), cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "session.files");
+    let start = match answers.requests().last() {
+        Some(shellune_core::BrowseRequest::List { request, path }) => {
+            assert_eq!(
+                path, "/srv/missing",
+                "the host's start folder was asked for"
+            );
+            *request
+        }
+        other => panic!("the host's start folder was expected, got {other:?}"),
+    };
+    answers.fail(
+        start,
+        shellune_core::BrowseFailure::NotFound {
+            path: "/srv/missing".to_owned(),
+        },
+    );
+    pump_files(cx, &view);
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("files.notice").is_some(),
+        "the unreadable start folder is said beside the listing"
+    );
+    let home = match answers.requests().last() {
+        Some(shellune_core::BrowseRequest::Home { request }) => *request,
+        other => panic!("the fallback asks for home, got {other:?}"),
+    };
+    answers.reply(
+        home,
+        "/home/deploy",
+        &[
+            ("docs", shellune_core::FileKind::Directory),
+            ("notes.txt", shellune_core::FileKind::File),
+        ],
+    );
+    pump_files(cx, &view);
+    redraw(cx);
+    assert_eq!(
+        listed_names(cx, &view, id),
+        ["docs", "notes.txt"],
+        "the fallback folder is shown"
+    );
     let before = answers.requests().len();
 
     files_more(cx, "files.menu.new");

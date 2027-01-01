@@ -753,6 +753,7 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
+        let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
         let remote = source == FileSource::Remote;
         let unavailable = remote && self.files_failed_for_want_of_sftp(id);
         let path = browser.path().filter(|_| !unavailable);
@@ -780,6 +781,37 @@ impl ShelluneView {
                 .tooltip(components::tooltip(SharedString::from(tip)))
                 .child(SharedString::from(name.to_owned()))
         });
+        let nav_button = |icon: Icon,
+                          label: &'static str,
+                          suffix: &'static str,
+                          enabled: bool,
+                          back: bool|
+         -> gpui::AnyElement {
+            let button_id = files_element_id(source, suffix);
+            let selector = button_id.to_string();
+            components::icon_only_button_with_state(
+                icon,
+                if enabled {
+                    components::ControlState::Resting
+                } else {
+                    components::ControlState::Disabled
+                },
+                metrics,
+            )
+            .id(button_id)
+            .debug_selector(move || selector.clone())
+            .tooltip(components::tooltip(label))
+            .when(enabled, |button| {
+                button.on_click(cx.listener(move |view, _event, _window, cx| {
+                    if back {
+                        view.files_back(id, source, cx);
+                    } else {
+                        view.files_forward(id, source, cx);
+                    }
+                }))
+            })
+            .into_any_element()
+        };
         div()
             .flex()
             .flex_none()
@@ -792,6 +824,20 @@ impl ShelluneView {
             })
             .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(move || header_id.to_string())
+            .child(nav_button(
+                Icon::ChevronLeft,
+                words.back,
+                "back",
+                self.files.can_back_in(id, source),
+                true,
+            ))
+            .child(nav_button(
+                Icon::ChevronRight,
+                words.forward,
+                "forward",
+                self.files.can_forward_in(id, source),
+                false,
+            ))
             .when(!unavailable, |row| {
                 row.child(self.row_icon_button(
                     files_element_id(source, "up"),

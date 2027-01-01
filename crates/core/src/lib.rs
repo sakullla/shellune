@@ -158,7 +158,8 @@ pub use syntax::{SyntaxKind, SyntaxSpan, highlight_code};
 pub use task::{
     OverwriteChoice, PARTIAL_PREFIX, PartialRecord, ResumeHint, ResumeRefusal, Transfer,
     TransferDirection, TransferEvent, TransferFailure, TransferProtocol, TransferQueue,
-    TransferState, TransferUpdate, TransferUpdateError, partial_path, renamed_target,
+    TransferState, TransferUpdate, TransferUpdateError, numbered_target_name, partial_path,
+    renamed_target,
 };
 pub use vault::{
     AiSecretMeta, CredentialMeta, HostSecretMeta, KeyRotation, ManagedKeyMeta, VaultCatalog,

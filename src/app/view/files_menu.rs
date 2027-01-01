@@ -572,6 +572,12 @@ impl ShelluneView {
 
     /// What can be done in the folder on screen. The empty part of a list and the
     /// toolbar's "⋯" share it; "⋯" adds how the panel is laid out.
+    /// The fixed selector of one recent-directory line; its label is the path itself,
+    /// read when the menu draws so the menu stays a plain list of static actions.
+    fn recent_menu_index(selector: &str) -> Option<usize> {
+        selector.strip_prefix("files.menu.recent.")?.parse().ok()
+    }
+
     fn files_folder_lines(
         &self,
         id: SessionId,
@@ -796,6 +802,54 @@ impl ShelluneView {
         }
         if toolbar {
             self.files_layout_lines(id, lines);
+        }
+        // Directory history and recent folders (R4). They stay at the end so the
+        // existing commands above keep their places in a short menu.
+        if self.files.can_back_in(id, source) || self.files.can_forward_in(id, source) {
+            lines.push(None);
+        }
+        if self.files.can_back_in(id, source) {
+            push(
+                lines,
+                words.back,
+                Icon::ChevronLeft,
+                "files.menu.back",
+                Box::new(move |view, _window, cx| view.files_back(id, source, cx)),
+            );
+        }
+        if self.files.can_forward_in(id, source) {
+            push(
+                lines,
+                words.forward,
+                Icon::ChevronRight,
+                "files.menu.forward",
+                Box::new(move |view, _window, cx| view.files_forward(id, source, cx)),
+            );
+        }
+        const RECENT_SELECTORS: [&str; 8] = [
+            "files.menu.recent.0",
+            "files.menu.recent.1",
+            "files.menu.recent.2",
+            "files.menu.recent.3",
+            "files.menu.recent.4",
+            "files.menu.recent.5",
+            "files.menu.recent.6",
+            "files.menu.recent.7",
+        ];
+        for (index, path) in self.files.recent_in(id, source).into_iter().enumerate() {
+            let Some(selector) = RECENT_SELECTORS.get(index).copied() else {
+                break;
+            };
+            let target = path.clone();
+            push(
+                lines,
+                words.recent,
+                Icon::Clock,
+                selector,
+                Box::new(move |view, _window, cx| {
+                    view.files_open_recent(id, source, &target, cx);
+                }),
+            );
         }
     }
 
@@ -1022,6 +1076,16 @@ impl ShelluneView {
                 continue;
             };
             let is_selected = selected == Some(selector);
+            let shown: gpui::SharedString =
+                match Self::recent_menu_index(selector).and_then(|index| {
+                    self.files
+                        .recent_in(menu.session, source)
+                        .get(index)
+                        .map(|path| crate::app::files::display_path(source, path))
+                }) {
+                    Some(path) => gpui::SharedString::from(path),
+                    None => gpui::SharedString::from(label),
+                };
             // The arrow the head of the columns has beside the key they are sorted by.
             let arrow = match selector {
                 "files.menu.sort.name" => Some(SortKey::Name),
@@ -1034,7 +1098,7 @@ impl ShelluneView {
             }
             .and_then(|key| self.files_sort_arrow(menu.session, source, key));
             list = list.child(
-                components::menu_entry(label, selector, Some(icon), true, danger, metrics)
+                components::menu_entry(shown, selector, Some(icon), true, danger, metrics)
                     .flex_none()
                     .when(is_selected, |el| {
                         el.bg(theme::swatch(palette::SURFACE_HOVER))

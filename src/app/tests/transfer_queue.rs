@@ -37,14 +37,30 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
         id,
         (0..32).map(|n| format!("/tmp/report-{n}.txt")),
     );
-    transfers.push(TransferEvent::target_exists(jobs[0], Some(987)));
+    transfers.push(TransferEvent::target_exists_with(
+        jobs[0],
+        Some(987),
+        Some(1_700_000_000),
+        Some(512),
+        Some(1_700_000_100),
+    ));
     pump_files(cx, &view);
     assert_inside_bounds(
         bounds_of(cx, "transfers.overwrite.keep.31"),
         bounds_of(cx, "files.transfers"),
         "old conflict",
     );
+    assert!(
+        cx.debug_bounds("transfers.overwrite.rename.31").is_some(),
+        "a conflict offers keeping both under a numbered name"
+    );
     click(cx, "transfers.details.31");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("transfers.conflict.local.31").is_some()
+            && cx.debug_bounds("transfers.conflict.remote.31").is_some(),
+        "the conflict compares local and remote details"
+    );
     assert!(transfers.decisions().is_empty());
     tap(cx, "tab");
     tap(cx, "enter");
@@ -244,7 +260,7 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
     pump_files(cx, &view);
     redraw(cx);
     let strip = bounds_of(cx, "files.transfers");
-    for part in ["files.row.0", "files.row.1"] {
+    for part in ["files.parent", "files.row.0"] {
         assert_inside_bounds(bounds_of(cx, part), bounds_of(cx, "files.list"), part);
         assert!(
             bounds_of(cx, part).bottom() <= strip.top() + px(0.5),

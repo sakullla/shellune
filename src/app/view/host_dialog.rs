@@ -149,7 +149,8 @@ impl HostEditorTab {
                 HostField::ProxyCommand
                 | HostField::ProxyHost
                 | HostField::ProxyPort
-                | HostField::ProxyUser,
+                | HostField::ProxyUser
+                | HostField::SftpRemoteDir,
             ) => Some(Self::NetworkJump),
             Ok(HostField::StartupCommand) => Some(Self::Automation),
         }
@@ -4192,6 +4193,28 @@ impl ShelluneView {
     ///
     /// Every default is stored as no choice at all, so an untouched host keeps the
     /// byte behaviour it always had; only a deliberate non-default is written.
+    /// The optional remote folder the SFTP file view starts in (R4).
+    fn sftp_start_dir_section(
+        &self,
+        fields: &HostFields,
+        strings: &'static crate::app::copy::Strings,
+    ) -> Div {
+        let metrics = self.metrics();
+        let field = fields.get(HostField::SftpRemoteDir);
+        self.host_section(strings.host_sftp_dir_label)
+            .debug_selector(|| "hosts.group.sftp_dir".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .debug_selector(|| HostField::SftpRemoteDir.debug_selector().to_owned())
+                    .relative()
+                    .child(self.host_field_anchor(field))
+                    .child(field.clone()),
+            )
+            .child(components::form_hint(strings.host_sftp_dir_note, metrics))
+    }
+
     fn terminal_input_section(
         &self,
         draft: &HostDraft,
@@ -5340,6 +5363,8 @@ impl ShelluneView {
                 )
                 .child(self.host_rule())
                 .child(self.copy_protocol_section(&draft, window, strings, cx))
+                .child(self.host_rule())
+                .child(self.sftp_start_dir_section(fields, strings))
                 .child(self.host_rule())
                 .child(self.terminal_input_section(&draft, window, cx)),
             HostEditorTab::Automation => page

@@ -399,6 +399,7 @@ impl ShelluneView {
     ) -> Stateful<Div> {
         let metrics = self.metrics();
         let strings = self.strings();
+        let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
         let Some(browser) = self.files.browser_in(id, source) else {
             return div().id(files_element_id(source, "panel"));
         };
@@ -427,6 +428,20 @@ impl ShelluneView {
                         cx.stop_propagation();
                     }
                 }))
+                .on_mouse_down(
+                    gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
+                    cx.listener(move |view, _event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        view.files_back(id, source, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                    cx.listener(move |view, _event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        view.files_forward(id, source, cx);
+                    }),
+                )
                 .child(form);
         }
         let active_search = if source == FileSource::Remote {
@@ -528,10 +543,15 @@ impl ShelluneView {
                         // height (the compact row frame), which is what lets the list place
                         // them without measuring each one.
                         let listed: gpui::AnyElement = if rows.is_empty() {
+                            let list = if rows.has_parent() {
+                                list.child(self.files_parent_row(id, source, cx))
+                            } else {
+                                list
+                            };
                             list.child(self.files_empty_list(id, source, listing.is_empty(), cx))
                                 .into_any_element()
                         } else {
-                            let count = rows.len();
+                            let count = rows.row_count();
                             gpui::uniform_list(
                                 list_id.clone(),
                                 count,
@@ -539,11 +559,25 @@ impl ShelluneView {
                                     move |view, range: std::ops::Range<usize>, _window, cx| {
                                         let rows = view.files.rows(id, source);
                                         range
-                                            .filter_map(|index| {
-                                                rows.get(index).map(|entry| {
-                                                    view.files_row(id, source, index, entry, cx)
-                                                        .into_any_element()
-                                                })
+                                            .filter_map(|index| match rows.row(index)? {
+                                                FileRow::Parent => Some(
+                                                    view.files_parent_row(id, source, cx)
+                                                        .into_any_element(),
+                                                ),
+                                                FileRow::Entry(entry) => {
+                                                    let entry_index =
+                                                        index.saturating_sub(rows.parent_count());
+                                                    Some(
+                                                        view.files_row(
+                                                            id,
+                                                            source,
+                                                            entry_index,
+                                                            entry,
+                                                            cx,
+                                                        )
+                                                        .into_any_element(),
+                                                    )
+                                                }
                                             })
                                             .collect()
                                     },
@@ -638,6 +672,20 @@ impl ShelluneView {
                     cx.stop_propagation();
                 }
             }))
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(move |view, _event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    view.files_back(id, source, cx);
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(move |view, _event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    view.files_forward(id, source, cx);
+                }),
+            )
             .when(active_search.is_some(), |el| {
                 el.capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                     view.remote_search_key(id, event, window, cx);
@@ -717,6 +765,25 @@ impl ShelluneView {
             } else {
                 spacing::SNUG
             }));
+        if let Some(path) = self.files.directory_notice(id, source) {
+            let notice_id = files_element_id(source, "notice");
+            let displayed = display_path(source, path);
+            let text = copy::fill(words.directory_fallback, &[("path", &displayed)]);
+            content = content.child(
+                components::inline_banner_frame(Tone::Warning, Icon::AlertTriangle, metrics)
+                    .rounded(metrics.radius_medium())
+                    .border_1()
+                    .debug_selector(move || notice_id.to_string())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(text)),
+                    ),
+            );
+        }
         let bookmarks = self.file_bookmarks_popover(id, source, cx);
         let search_bar = active_search.map(|search| self.remote_search_inline_bar(id, search, cx));
         if asking && (bookmarks.is_some() || search_bar.is_some()) {

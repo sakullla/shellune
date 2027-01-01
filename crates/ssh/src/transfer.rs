@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 use shellune_core::{
     OverwriteChoice, PartialRecord, ResumeHint, ResumeRefusal, Transfer, TransferDirection,
     TransferEvent, TransferFailure, TransferId, TransferProtocol, TransferUpdate, is_single_name,
-    join_path, parent_path,
+    join_path, numbered_target_name, parent_path,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::error::TryRecvError;
@@ -313,6 +313,7 @@ pub(crate) enum End {
 /// The user's answer about an existing target.
 enum Decision {
     Replace,
+    Rename,
     Keep,
     Cancel,
 }
@@ -320,9 +321,20 @@ enum Decision {
 /// What an existing target produced.
 pub(crate) enum Question {
     /// The target may be replaced.
-    Replace,
+    Proceed,
+    /// Keep both: the copy is written under a numbered name beside the target.
+    Rename,
     /// The transfer must not write the target.
     Stop(End),
+}
+
+/// Size and modification time of an existing target, when the protocol reported them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TargetMeta {
+    /// Size in bytes, when known.
+    pub(crate) size: Option<u64>,
+    /// Last modification time in unix seconds, when known.
+    pub(crate) modified: Option<u64>,
 }
 
 /// One running task and the ways it can be interrupted.
@@ -356,10 +368,10 @@ impl Job {
         loop {
             match self.messages.recv().await {
                 Some(TaskMessage::Decide(choice)) => {
-                    return if choice.replaces() {
-                        Decision::Replace
-                    } else {
-                        Decision::Keep
+                    return match choice {
+                        OverwriteChoice::Replace => Decision::Replace,
+                        OverwriteChoice::Rename => Decision::Rename,
+                        OverwriteChoice::KeepExisting => Decision::Keep,
                     };
                 }
                 Some(TaskMessage::Pause | TaskMessage::Resume) => {}
@@ -1099,16 +1111,27 @@ async fn upload_file(
         Ok(prepared) => prepared,
         Err(end) => return end,
     };
-    let target = request.destination.clone();
-    let target_directory = parent_path(&target).unwrap_or_else(|| "/".to_owned());
-    let existing = sftp.session().symlink_metadata(&target).await.is_ok();
-    match ask_about_target(existing, total, job).await {
-        Question::Replace => {}
+    let mut effective = request.clone();
+    let mut target = effective.destination.clone();
+    let existing_meta = remote_target_meta(sftp.session(), &target).await;
+    let mut existing = existing_meta.is_some();
+    let mut prepared = prepared;
+    match ask_about_target(existing_meta, total, identity.modified_unix, job).await {
+        Question::Proceed => {}
+        Question::Rename => {
+            // Keep both: the new copy lands under a free numbered name beside the
+            // existing target, and starts fresh rather than resuming into it.
+            target = renamed_remote_target(sftp.session(), &target).await;
+            effective.destination = target.clone();
+            effective.resume = None;
+            existing = false;
+            prepared = None;
+        }
         // The question itself wrote nothing. A resumed partial belongs to the earlier
         // task, so this attempt must not delete it on the way out.
         Question::Stop(end) => return end,
     }
-    if request.resume.is_some()
+    if effective.resume.is_some()
         && local_identity(local)
             .await
             .is_none_or(|again| !identity_matches(&identity, &again))
@@ -1121,6 +1144,8 @@ async fn upload_file(
             None,
         );
     }
+    let request = &effective;
+    let target_directory = parent_path(&target).unwrap_or_else(|| "/".to_owned());
 
     let (mut temporary, mut source, mut remote, mut ledger, mut written) = match prepared {
         Some(prepared) => {
@@ -1368,13 +1393,23 @@ async fn download_file(sftp: &mut TransferSftp, request: &TransferRequest, job: 
         Ok(prepared) => prepared,
         Err(end) => return end,
     };
-    let target = PathBuf::from(&request.destination);
-    let existing = tokio::fs::metadata(&target).await.is_ok();
-    match ask_about_target(existing, total, job).await {
-        Question::Replace => {}
+    let mut effective = request.clone();
+    let mut target = PathBuf::from(&effective.destination);
+    let existing_meta = local_target_meta(&target).await;
+    let mut existing = existing_meta.is_some();
+    let mut prepared = prepared;
+    match ask_about_target(existing_meta, total, identity.modified_unix, job).await {
+        Question::Proceed => {}
+        Question::Rename => {
+            target = renamed_local_target(&target);
+            effective.destination = target.to_string_lossy().into_owned();
+            effective.resume = None;
+            existing = false;
+            prepared = None;
+        }
         Question::Stop(end) => return end,
     }
-    if request.resume.is_some() {
+    if effective.resume.is_some() {
         match remote_identity(sftp.session(), &source_path).await {
             Ok(again) if identity_matches(&identity, &again) => {}
             _ => {
@@ -1388,6 +1423,7 @@ async fn download_file(sftp: &mut TransferSftp, request: &TransferRequest, job: 
             }
         }
     }
+    let request = &effective;
 
     let (mut temporary, mut remote, mut destination, mut ledger, mut written) = match prepared {
         Some(prepared) => {
@@ -1785,9 +1821,35 @@ async fn upload_directory(
         }
     }
 
-    let existing = sftp.session().symlink_metadata(&remote_root).await.is_ok();
-    match ask_about_target(existing, Some(total_bytes), job).await {
-        Question::Replace => {}
+    let existing_meta = remote_target_meta(sftp.session(), &remote_root).await;
+    let source_meta = local_target_meta(local_root).await;
+    match ask_about_target(
+        existing_meta,
+        Some(total_bytes),
+        source_meta.and_then(|meta| meta.modified),
+        job,
+    )
+    .await
+    {
+        Question::Proceed => {}
+        Question::Rename => {
+            let old_root = remote_root.clone();
+            let new_root = renamed_remote_target(sftp.session(), &old_root).await;
+            dirs_to_create = dirs_to_create
+                .into_iter()
+                .map(|path| rebase_remote_path(&old_root, &new_root, &path))
+                .collect();
+            files_to_copy = files_to_copy
+                .into_iter()
+                .map(|(local, remote, size)| {
+                    (
+                        local,
+                        rebase_remote_path(&old_root, &new_root, &remote),
+                        size,
+                    )
+                })
+                .collect();
+        }
         Question::Stop(end) => return end,
     }
 
@@ -1880,7 +1942,7 @@ async fn download_directory(
     }
 
     let remote_root = request.source.clone();
-    let local_root = PathBuf::from(&request.destination);
+    let mut local_root = PathBuf::from(&request.destination);
     let mut active_remote: HashSet<String> = HashSet::new();
     let mut dirs_to_create: Vec<PathBuf> = Vec::new();
     let mut files_to_copy: Vec<(String, PathBuf, u64)> = Vec::new();
@@ -2029,9 +2091,44 @@ async fn download_directory(
         }
     }
 
-    let existing = tokio::fs::symlink_metadata(&local_root).await.is_ok();
-    match ask_about_target(existing, Some(total_bytes), job).await {
-        Question::Replace => {}
+    let existing_meta = local_target_meta(&local_root).await;
+    let source_meta = sftp
+        .session()
+        .metadata(&remote_root)
+        .await
+        .ok()
+        .map(|meta| TargetMeta {
+            size: meta.size,
+            modified: meta.mtime.map(u64::from),
+        });
+    match ask_about_target(
+        existing_meta,
+        Some(total_bytes),
+        source_meta.and_then(|meta| meta.modified),
+        job,
+    )
+    .await
+    {
+        Question::Proceed => {}
+        Question::Rename => {
+            let old_root = local_root.clone();
+            let new_root = renamed_local_target(&old_root);
+            dirs_to_create = dirs_to_create
+                .into_iter()
+                .map(|path| rebase_local_path(&old_root, &new_root, &path))
+                .collect();
+            files_to_copy = files_to_copy
+                .into_iter()
+                .map(|(remote, local, size)| {
+                    (
+                        remote,
+                        rebase_local_path(&old_root, &new_root, &local),
+                        size,
+                    )
+                })
+                .collect();
+            local_root = new_root;
+        }
         Question::Stop(end) => return end,
     }
 
@@ -2366,25 +2463,127 @@ fn summarize_dir_errors(errors: &[String]) -> String {
 }
 
 /// Asks about an existing target when there is one, and reports the start otherwise.
+///
+/// The conflict report carries the sizes and times both sides know so the dialog can
+/// compare them; a value the protocol could not read stays `None`.
 pub(crate) async fn ask_about_target(
-    existing: bool,
+    existing: Option<TargetMeta>,
     total: Option<u64>,
+    source_modified: Option<u64>,
     job: &mut Job,
 ) -> Question {
-    if !existing {
+    let Some(existing) = existing else {
         job.report(TransferUpdate::Started);
-        return Question::Replace;
-    }
-    job.report(TransferUpdate::TargetExists { total });
+        return Question::Proceed;
+    };
+    job.report(TransferUpdate::TargetExists {
+        total,
+        source_modified,
+        existing_size: existing.size,
+        existing_modified: existing.modified,
+    });
     match job.decide().await {
         Decision::Replace => {
             job.report(TransferUpdate::OverwriteConfirmed);
-            Question::Replace
+            Question::Proceed
+        }
+        Decision::Rename => {
+            // The queue leaves the conflict state the same way a replacement does; the
+            // copy itself lands under a numbered name chosen by the caller.
+            job.report(TransferUpdate::OverwriteConfirmed);
+            Question::Rename
         }
         // Keeping the existing file is the transfer ending without writing it: the
         // target is untouched, and the report says the transfer was cancelled rather
         // than completed.
         Decision::Keep | Decision::Cancel => Question::Stop(End::Cancelled(None, None)),
+    }
+}
+
+/// Size and mtime of one remote path, as the server reported them.
+async fn remote_target_meta(session: &SftpSession, path: &str) -> Option<TargetMeta> {
+    session
+        .symlink_metadata(path)
+        .await
+        .ok()
+        .map(|meta| TargetMeta {
+            size: meta.size,
+            modified: meta.mtime.map(u64::from),
+        })
+}
+
+/// Size and mtime of one local path, as this computer reported them.
+async fn local_target_meta(path: &Path) -> Option<TargetMeta> {
+    tokio::fs::symlink_metadata(path)
+        .await
+        .ok()
+        .map(|meta| local_meta(&meta))
+}
+
+/// The parts of local metadata the conflict dialog compares.
+pub(crate) fn local_meta(metadata: &std::fs::Metadata) -> TargetMeta {
+    TargetMeta {
+        size: Some(metadata.len()),
+        modified: metadata.modified().ok().and_then(unix_secs),
+    }
+}
+
+/// The first free numbered remote path beside `target` (R4).
+async fn renamed_remote_target(session: &SftpSession, target: &str) -> String {
+    let parent = parent_path(target).unwrap_or_else(|| "/".to_owned());
+    let leaf = target.rsplit('/').next().unwrap_or(target);
+    let mut number = 1u64;
+    loop {
+        let candidate = numbered_target_name(leaf, number);
+        let path = join_path(&parent, &candidate);
+        if session.symlink_metadata(&path).await.is_err() {
+            return path;
+        }
+        number += 1;
+    }
+}
+
+/// The first free numbered local path beside `target` (R4).
+pub(crate) fn renamed_local_target(target: &Path) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    let leaf = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut number = 1u64;
+    loop {
+        let candidate = numbered_target_name(&leaf, number);
+        let path = if parent.as_os_str().is_empty() {
+            PathBuf::from(&candidate)
+        } else {
+            parent.join(&candidate)
+        };
+        if !path.exists() {
+            return path;
+        }
+        number += 1;
+    }
+}
+
+/// One remote path re-rooted under a renamed tree root (R4).
+fn rebase_remote_path(old_root: &str, new_root: &str, path: &str) -> String {
+    if path == old_root {
+        return new_root.to_owned();
+    }
+    match path.strip_prefix(old_root) {
+        Some(rest) => join_path(new_root, rest.trim_start_matches('/')),
+        None => path.to_owned(),
+    }
+}
+
+/// One local path re-rooted under a renamed tree root (R4).
+fn rebase_local_path(old_root: &Path, new_root: &Path, path: &Path) -> PathBuf {
+    if path == old_root {
+        return new_root.to_path_buf();
+    }
+    match path.strip_prefix(old_root) {
+        Ok(rest) => new_root.join(rest),
+        Err(_) => path.to_path_buf(),
     }
 }
 
@@ -3183,7 +3382,7 @@ async fn settle_local(
     (residue, None)
 }
 
-fn unix_secs(time: SystemTime) -> Option<u64> {
+pub(crate) fn unix_secs(time: SystemTime) -> Option<u64> {
     time.duration_since(UNIX_EPOCH)
         .ok()
         .map(|elapsed| elapsed.as_secs())
@@ -3409,6 +3608,40 @@ mod tests {
             assess_prefix(&record, 4, &hash, "ee"),
             Err(ResumeRefusal::SourceChanged),
             "a prefix that is not the source's prefix is not resumed"
+        );
+        // Keep-both names a free numbered copy beside the existing target (R4).
+        let directory = std::env::temp_dir().join(format!("shellune-rename-{}", TransferId::new()));
+        std::fs::create_dir_all(&directory).expect("a temporary directory");
+        std::fs::write(directory.join("notes.txt"), b"mine").unwrap();
+        assert_eq!(
+            renamed_local_target(&directory.join("notes.txt")),
+            directory.join("notes (1).txt")
+        );
+        std::fs::write(directory.join("notes (1).txt"), b"first copy").unwrap();
+        assert_eq!(
+            renamed_local_target(&directory.join("notes.txt")),
+            directory.join("notes (2).txt")
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+        assert_eq!(
+            rebase_remote_path("/srv/releases", "/srv/releases (1)", "/srv/releases"),
+            "/srv/releases (1)"
+        );
+        assert_eq!(
+            rebase_remote_path(
+                "/srv/releases",
+                "/srv/releases (1)",
+                "/srv/releases/config/app.toml"
+            ),
+            "/srv/releases (1)/config/app.toml"
+        );
+        assert_eq!(
+            rebase_local_path(
+                Path::new("/tmp/out"),
+                Path::new("/tmp/out (1)"),
+                Path::new("/tmp/out/a/b.txt")
+            ),
+            PathBuf::from("/tmp/out (1)/a/b.txt")
         );
     }
 

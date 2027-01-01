@@ -1011,6 +1011,12 @@ pub struct Strings {
     pub host_startup_placeholder: &'static str,
     /// Host dialog: what the startup command does.
     pub host_startup_note: &'static str,
+    /// Host dialog: label of the SFTP starting folder.
+    pub host_sftp_dir_label: &'static str,
+    /// Host dialog: placeholder of the SFTP starting folder.
+    pub host_sftp_dir_placeholder: &'static str,
+    /// Host dialog: what the SFTP starting folder does.
+    pub host_sftp_dir_note: &'static str,
     /// Label of the X11 forwarding choice (R11).
     pub x11_label: &'static str,
     /// The three X11 modes, as a chooser shows them.
@@ -1894,6 +1900,9 @@ pub static ENGLISH: Strings = Strings {
     host_startup_label: "Run after connecting",
     host_startup_placeholder: "For example cd /srv && tmux attach",
     host_startup_note: "Typed into the remote shell once, each time the connection opens.",
+    host_sftp_dir_label: "SFTP starting folder",
+    host_sftp_dir_placeholder: "For example /srv/releases (empty uses the last folder)",
+    host_sftp_dir_note: "The remote folder the file view opens in. An unreadable folder falls back to the login folder with a notice.",
     x11_label: "X11 forwarding",
     x11_off_label: "Off",
     x11_restricted_label: "Restricted (-X)",
@@ -2561,6 +2570,9 @@ pub static CHINESE: Strings = Strings {
     host_startup_label: "连接后运行",
     host_startup_placeholder: "例如 cd /srv && tmux attach",
     host_startup_note: "每次连接成功后，在远程 Shell 中自动执行一次。",
+    host_sftp_dir_label: "SFTP 启动目录",
+    host_sftp_dir_placeholder: "例如 /srv/releases（留空则使用上次目录）",
+    host_sftp_dir_note: "文件面板打开时使用的远端目录；无法读取时回退到登录目录并给出提示。",
     x11_label: "X11 转发",
     x11_off_label: "关闭",
     x11_restricted_label: "受限（-X）",
@@ -5408,8 +5420,8 @@ included",
     transfers_clear_finished: "Clear finished",
     transfers_cancel_all: "Cancel all",
     transfers_retry_failed: "Retry failed",
-    transfers_overwrite_keep_all: "Keep all",
-    transfers_overwrite_replace_all: "Replace all",
+    transfers_overwrite_keep_all: "Skip all",
+    transfers_overwrite_replace_all: "Overwrite all",
     files_show_hidden: "Show hidden files",
     files_hide_hidden: "Hide hidden files",
     files_drag_items: "{count} items",
@@ -6077,8 +6089,8 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     transfers_clear_finished: "清理记录",
     transfers_cancel_all: "全部取消",
     transfers_retry_failed: "重试全部失败",
-    transfers_overwrite_keep_all: "全部保留",
-    transfers_overwrite_replace_all: "全部替换",
+    transfers_overwrite_keep_all: "全部跳过",
+    transfers_overwrite_replace_all: "全部覆盖",
     files_show_hidden: "显示隐藏文件",
     files_hide_hidden: "不显示隐藏文件",
     files_drag_items: "{count} 项",
@@ -8216,7 +8228,7 @@ inband_strings! {
     /// Why: a local file could not be read or written
     error_local: "A local file could not be read or written: {reason}", "无法读写本地文件：{reason}";
     /// The overwrite question's third answer, for a protocol that can write elsewhere
-    overwrite_rename: "Rename", "重命名";
+    overwrite_rename: "Keep both (numbered)", "保留两者（编号）";
     /// Why a received file was refused: its path would leave the save folder or names
     /// something this system cannot save safely
     unsafe_path: "The remote end named an unsafe path (outside the save folder, or a reserved name), so this file was not saved.",

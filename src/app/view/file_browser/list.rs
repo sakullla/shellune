@@ -809,6 +809,83 @@ impl ShelluneView {
         )
     }
 
+    /// The first listing row: walking to the parent folder (R4).
+    ///
+    /// It is drawn above the entries of any directory that has a parent, selects like
+    /// a row and opens the parent on a double click, Enter, Right or Space. It is not an
+    /// entry the server reported, so it has no mark box, drag source or row commands.
+    pub(super) fn files_parent_row(
+        &self,
+        id: SessionId,
+        source: FileSource,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let strings = self.strings();
+        let prefix = match source {
+            FileSource::Remote => "files",
+            FileSource::Local => "files.local",
+        };
+        let row_selector = format!("{prefix}.parent");
+        let name_selector = format!("{prefix}.parent.name");
+        let selected = self.files.selected(id, source) == Some(PARENT_NAME);
+        let state = if selected {
+            ControlState::Selected
+        } else {
+            ControlState::Resting
+        };
+        components::compact_row_frame(state, false, metrics)
+            .h(files_entry_height(metrics))
+            .id(SharedString::from(row_selector.clone()))
+            .debug_selector(move || row_selector.clone())
+            .text_size(metrics.label_size())
+            .tooltip(components::tooltip(strings.files_up))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    view.files.select(id, source, Some(PARENT_NAME.to_owned()));
+                    view.open_files_menu(id, source, None, event.position, cx);
+                }),
+            )
+            .on_click(
+                cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                    let focus = view.files_panel_focus(source).clone();
+                    window.focus(&focus);
+                    view.files.clear_marked(id, source);
+                    if event.click_count() >= 2 {
+                        view.files_open_entry(id, source, PARENT_NAME, true, cx);
+                        return;
+                    }
+                    view.files.select(id, source, Some(PARENT_NAME.to_owned()));
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .h_full()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(icons::icon(
+                        Icon::Folder,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::TEXT_SECONDARY),
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .debug_selector(move || name_selector.clone())
+                            .child(SharedString::from(PARENT_NAME)),
+                    ),
+            )
+    }
+
     pub(super) fn files_row(
         &self,
         id: SessionId,

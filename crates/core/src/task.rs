@@ -197,19 +197,28 @@ impl OverwriteChoice {
     }
 }
 
+/// The numbered name beside `name` for `number`, in the form `stem (n).ext`.
+///
+/// A name without an extension gets the number at its end; a name that starts with a
+/// dot keeps it as part of the stem. `number` starts at 1 for the first copy.
+#[must_use]
+pub fn numbered_target_name(name: &str, number: u64) -> String {
+    let (stem, extension) = match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
+    };
+    format!("{stem} ({number}){extension}")
+}
+
 /// The first free name beside `name` in the form `stem (n).ext`, checked by `taken`.
 ///
 /// `n` starts at 1. A name without an extension gets the number at its end; a name
 /// that starts with a dot keeps it as part of the stem.
 #[must_use]
 pub fn renamed_target(name: &str, taken: impl Fn(&str) -> bool) -> String {
-    let (stem, extension) = match name.rfind('.') {
-        Some(index) if index > 0 => (&name[..index], &name[index..]),
-        _ => (name, ""),
-    };
     let mut number: u64 = 1;
     loop {
-        let candidate = format!("{stem} ({number}){extension}");
+        let candidate = numbered_target_name(name, number);
         if !taken(&candidate) {
             return candidate;
         }
@@ -547,6 +556,15 @@ pub enum TransferUpdate {
     TargetExists {
         /// Full size of the source, when known.
         total: Option<u64>,
+        /// Last modification time of the source, in seconds since the Unix epoch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_modified: Option<u64>,
+        /// Size of the existing target, when the protocol could read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        existing_size: Option<u64>,
+        /// Last modification time of the existing target, in unix seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        existing_modified: Option<u64>,
     },
     /// The user allowed the existing target to be replaced.
     OverwriteConfirmed,
@@ -627,9 +645,27 @@ impl TransferEvent {
     /// The news that the target exists and writing waits for a decision.
     #[must_use]
     pub fn target_exists(transfer: TransferId, total: Option<u64>) -> Self {
+        Self::target_exists_with(transfer, total, None, None, None)
+    }
+
+    /// The news that the target exists, with the sizes and times the conflict dialog
+    /// compares. A value the protocol could not read stays `None` and is shown as unknown.
+    #[must_use]
+    pub fn target_exists_with(
+        transfer: TransferId,
+        total: Option<u64>,
+        source_modified: Option<u64>,
+        existing_size: Option<u64>,
+        existing_modified: Option<u64>,
+    ) -> Self {
         Self {
             transfer,
-            update: TransferUpdate::TargetExists { total },
+            update: TransferUpdate::TargetExists {
+                total,
+                source_modified,
+                existing_size,
+                existing_modified,
+            },
         }
     }
 
@@ -716,6 +752,14 @@ impl TransferUpdate {
     }
 }
 
+/// What the conflict dialog can compare when a target already exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ConflictDetails {
+    source_modified: Option<u64>,
+    existing_size: Option<u64>,
+    existing_modified: Option<u64>,
+}
+
 /// One upload or download task.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {
@@ -741,6 +785,9 @@ pub struct Transfer {
     /// progress: the state stays queued until the worker reports real bytes.
     #[serde(default)]
     checkpoint: Option<ResumeHint>,
+    /// Sizes and times reported with the existing target of a conflict, until answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflict: Option<ConflictDetails>,
 }
 
 impl Transfer {
@@ -780,6 +827,7 @@ impl Transfer {
             recursive: false,
             state: TransferState::Queued,
             checkpoint: None,
+            conflict: None,
         }
     }
 
@@ -809,6 +857,24 @@ impl Transfer {
     #[must_use]
     pub fn id(&self) -> TransferId {
         self.id
+    }
+
+    /// Last modification time of the source reported with the conflict, in unix seconds.
+    #[must_use]
+    pub fn conflict_source_modified(&self) -> Option<u64> {
+        self.conflict.and_then(|details| details.source_modified)
+    }
+
+    /// Size of the existing target reported with the conflict, when it could be read.
+    #[must_use]
+    pub fn conflict_existing_size(&self) -> Option<u64> {
+        self.conflict.and_then(|details| details.existing_size)
+    }
+
+    /// Last modification time of the existing target reported with the conflict.
+    #[must_use]
+    pub fn conflict_existing_modified(&self) -> Option<u64> {
+        self.conflict.and_then(|details| details.existing_modified)
     }
 
     /// Session the transfer belongs to.
@@ -1129,9 +1195,19 @@ impl Transfer {
             }
             (
                 TransferState::Queued | TransferState::AwaitingOverwrite { .. },
-                TransferUpdate::TargetExists { total },
+                TransferUpdate::TargetExists {
+                    total,
+                    source_modified,
+                    existing_size,
+                    existing_modified,
+                },
             ) => {
                 self.state = TransferState::AwaitingOverwrite { total: *total };
+                self.conflict = Some(ConflictDetails {
+                    source_modified: *source_modified,
+                    existing_size: *existing_size,
+                    existing_modified: *existing_modified,
+                });
             }
             (TransferState::AwaitingOverwrite { total }, TransferUpdate::OverwriteConfirmed) => {
                 // Nothing was written while the question was open, so the transfer
@@ -1701,6 +1777,41 @@ mod tests {
         );
         transfer.complete(2048).expect("completion applies");
         assert!(transfer.state().is_success());
+
+        // A real conflict report carries both sides' size and mtime for the dialog, and a
+        // value a protocol could not read stays unknown rather than guessed (R4).
+        let mut described = upload();
+        let id = described.id();
+        described
+            .apply(TransferEvent::target_exists_with(
+                id,
+                Some(2048),
+                Some(1_700_000_100),
+                Some(1024),
+                Some(1_700_000_000),
+            ))
+            .expect("the detailed conflict applies");
+        assert_eq!(described.conflict_source_modified(), Some(1_700_000_100));
+        assert_eq!(described.conflict_existing_size(), Some(1024));
+        assert_eq!(described.conflict_existing_modified(), Some(1_700_000_000));
+        let mut partial = upload();
+        let id = partial.id();
+        partial
+            .apply(TransferEvent::target_exists(id, Some(2048)))
+            .expect("an old report applies");
+        assert_eq!(partial.conflict_existing_size(), None);
+        assert_eq!(partial.conflict_existing_modified(), None);
+        // Numbered copies share one rule for every protocol (R4).
+        assert_eq!(numbered_target_name("report.txt", 1), "report (1).txt");
+        assert_eq!(
+            numbered_target_name("archive.tar.gz", 2),
+            "archive.tar (2).gz"
+        );
+        assert_eq!(numbered_target_name(".env", 3), ".env (3)");
+        assert_eq!(
+            renamed_target("report.txt", |name| name == "report (1).txt"),
+            "report (2).txt"
+        );
     }
 
     fn hint(offset: u64) -> ResumeHint {

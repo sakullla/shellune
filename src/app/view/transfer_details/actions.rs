@@ -129,9 +129,7 @@ impl ShelluneView {
             TransferState::AwaitingOverwrite { .. } => {
                 let batch = self.transfers.active_count(session) > 1;
                 actions.push(Action::Keep);
-                if task.protocol().is_inband() {
-                    actions.push(Action::Rename);
-                }
+                actions.push(Action::Rename);
                 actions.push(Action::Replace);
                 if batch {
                     actions.extend([Action::KeepAll, Action::ReplaceAll]);

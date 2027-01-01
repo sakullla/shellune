@@ -296,6 +296,9 @@ async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut Tes
     click(vcx, "hosts.field.backspace.bs");
     click(vcx, "hosts.field.delete.del");
     click(vcx, "hosts.field.enter.crlf");
+    scroll_wholly_into_view(vcx, "hosts.editor.body", "hosts.field.sftp_remote_dir");
+    assert!(vcx.debug_bounds("hosts.group.sftp_dir").is_some());
+    type_into(vcx, "hosts.field.sftp_remote_dir", "/srv/releases");
     click(vcx, "hosts.save");
     vcx.run_until_parked();
 
@@ -308,6 +311,7 @@ async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut Tes
     assert_eq!(saved.backspace_mode(), Some("bs"));
     assert_eq!(saved.delete_mode(), Some("del"));
     assert_eq!(saved.enter_mode(), Some("crlf"));
+    assert_eq!(saved.sftp_remote_dir(), Some("/srv/releases"));
     let reloaded = HostStore::at(dir.path()).load().expect("reload hosts");
     assert_eq!(
         reloaded.host(id).and_then(HostConfig::notes),
@@ -329,6 +333,10 @@ async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut Tes
     assert_eq!(
         reloaded.host(id).and_then(HostConfig::enter_mode),
         Some("crlf")
+    );
+    assert_eq!(
+        reloaded.host(id).and_then(HostConfig::sftp_remote_dir),
+        Some("/srv/releases")
     );
 
     redraw(vcx);

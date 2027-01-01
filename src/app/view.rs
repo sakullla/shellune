@@ -55,9 +55,10 @@ use crate::app::copy::{self, Locale, Strings};
 #[cfg(any(test, feature = "ui-capture"))]
 use crate::app::files::BrowseChannel;
 use crate::app::files::{
-    self, DeleteTarget, FileSort, FileSource, FileViews, FilesDialog, FilesStop, FollowNote,
-    PermissionTarget, SortKey, browse_failure_text, display_path, kind_label, local_protocol_to_os,
-    path_crumbs, path_problem_text, problem_text, transfer_problem_text,
+    self, DeleteTarget, FileRow, FileSort, FileSource, FileViews, FilesDialog, FilesStop,
+    FollowNote, PARENT_NAME, PermissionTarget, SortKey, browse_failure_text, display_path,
+    kind_label, local_protocol_to_os, path_crumbs, path_problem_text, problem_text,
+    transfer_problem_text,
 };
 use crate::app::forwarding::ForwardCenter;
 use crate::app::hosts::{
@@ -2453,6 +2454,7 @@ struct HostFields {
     identity: Entity<TextField>,
     secret: Entity<TextField>,
     startup: Entity<TextField>,
+    sftp_remote_dir: Entity<TextField>,
     proxy: Entity<TextField>,
     /// The proxy sub-form (R5): address, port and user.
     proxy_host: Entity<TextField>,
@@ -2551,6 +2553,7 @@ impl HostFields {
             HostField::IdentityFile => &self.identity,
             HostField::Secret => &self.secret,
             HostField::StartupCommand => &self.startup,
+            HostField::SftpRemoteDir => &self.sftp_remote_dir,
             HostField::ProxyCommand => &self.proxy,
             HostField::ProxyHost => &self.proxy_host,
             HostField::ProxyPort => &self.proxy_port,
@@ -2570,6 +2573,7 @@ impl HostFields {
             &self.identity,
             &self.secret,
             &self.startup,
+            &self.sftp_remote_dir,
             &self.proxy,
             &self.proxy_host,
             &self.proxy_port,
@@ -5558,6 +5562,10 @@ impl ShelluneView {
         self.monitor_status_pill_pref = saved.monitor_status_pill;
         self.files
             .set_default_show_hidden(saved.local_show_hidden(), saved.remote_show_hidden());
+        self.files.set_remembered_directories(
+            saved.last_local_dirs.clone().unwrap_or_default(),
+            saved.last_remote_dirs.clone().unwrap_or_default(),
+        );
         self.auto_reconnect_pref = saved.auto_reconnect;
         self.inband_dirs = inband::InbandDirs {
             upload: saved.last_upload_dir.clone(),
@@ -5682,6 +5690,8 @@ impl ShelluneView {
             default_shell,
             last_upload_dir,
             last_download_dir,
+            last_local_dirs,
+            last_remote_dirs,
             shell_integration,
             ai_failure_hint,
             ai_redact_context,
@@ -5789,6 +5799,14 @@ impl ShelluneView {
             && default_shell.as_deref() == self.workspace.default_shell_name()
             && *last_upload_dir == self.inband_dirs.upload
             && *last_download_dir == self.inband_dirs.download
+            && match last_local_dirs {
+                Some(map) if !map.is_empty() => map == self.files.remembered_local_directories(),
+                _ => self.files.remembered_local_directories().is_empty(),
+            }
+            && match last_remote_dirs {
+                Some(map) if !map.is_empty() => map == self.files.remembered_remote_directories(),
+                _ => self.files.remembered_remote_directories().is_empty(),
+            }
             && *shell_integration == self.linkage.shell_integration
             && *ai_failure_hint == self.linkage.ai_failure_hint
             && *ai_redact_context == self.linkage.ai_redact_context
@@ -5933,6 +5951,10 @@ impl ShelluneView {
             // (R8): this device's folders, which a sync does not carry.
             last_upload_dir: self.inband_dirs.upload.clone(),
             last_download_dir: self.inband_dirs.download.clone(),
+            last_local_dirs: (!self.files.remembered_local_directories().is_empty())
+                .then(|| self.files.remembered_local_directories().clone()),
+            last_remote_dirs: (!self.files.remembered_remote_directories().is_empty())
+                .then(|| self.files.remembered_remote_directories().clone()),
             // The AI x terminal linkage switches: a value the file never had stays
             // out of it, and one it had is written back unchanged.
             shell_integration: self.linkage.shell_integration,
@@ -11500,6 +11522,18 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.files.attach(session, host, target, channel);
+        if let Some(SessionKind::Remote { host: saved }) =
+            self.workspace.session(session).map(Session::kind)
+            && let Some(saved) = self.book.host(*saved)
+            && saved.target() == target
+        {
+            self.files.configure_host(
+                session,
+                Some(saved.id().to_string()),
+                saved.sftp_remote_dir().map(str::to_owned),
+            );
+            self.files.bind_bookmark_host(session, saved);
+        }
         self.on_session_reconnected_remote_edits(session, cx);
         cx.notify();
     }
@@ -13148,6 +13182,13 @@ impl ShelluneView {
                 cx,
             )
         });
+        let sftp_remote_dir = cx.new(|cx| {
+            TextField::with_text(
+                strings.host_sftp_dir_placeholder,
+                draft.text(HostField::SftpRemoteDir),
+                cx,
+            )
+        });
         let proxy = cx.new(|cx| {
             TextField::with_text(
                 strings.host_proxy_placeholder,
@@ -13186,6 +13227,7 @@ impl ShelluneView {
             identity,
             secret,
             startup,
+            sftp_remote_dir,
             proxy,
             proxy_host,
             proxy_port,
@@ -13239,6 +13281,7 @@ impl ShelluneView {
             fields.proxy_port.clone(),
             fields.proxy_user.clone(),
             fields.proxy.clone(),
+            fields.sftp_remote_dir.clone(),
             fields.startup.clone(),
             conn_fields.interval.clone(),
             conn_fields.misses.clone(),
@@ -13324,6 +13367,7 @@ impl ShelluneView {
                 }
                 visible.push(controls.switch_stop(HostSwitch::Reconnect));
                 visible.push(controls.switch_stop(HostSwitch::Transfer));
+                visible.push(TabStop::Field(fields.sftp_remote_dir.clone()));
                 visible.push(controls.switch_stop(HostSwitch::Charset));
                 visible.push(controls.switch_stop(HostSwitch::Backspace));
                 visible.push(controls.switch_stop(HostSwitch::Delete));
@@ -16840,7 +16884,13 @@ impl ShelluneView {
                 pane.read(cx).connected_target(),
                 Box::new(link),
             );
-            if !ephemeral {
+            let saved = !ephemeral && self.book.host(host.id()).is_some();
+            self.files.configure_host(
+                id,
+                saved.then(|| host.id().to_string()),
+                host.sftp_remote_dir().map(str::to_owned),
+            );
+            if saved {
                 self.files.bind_bookmark_host(id, &host);
             }
             if let Some((was_open, follow)) = restore {
@@ -23950,6 +24000,43 @@ impl ShelluneView {
         self.toast(Tone::Positive, copy::ux().toast_path_copied, Some(text), cx);
     }
 
+    /// Steps one file column back to its previous directory (R4).
+    fn files_back(&mut self, id: SessionId, source: FileSource, cx: &mut Context<Self>) {
+        self.close_files_question_for(id, source);
+        self.files.select(id, source, None);
+        if self.files.back_in(id, source) && source == FileSource::Remote {
+            self.cancel_pending_previews_for_session(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Steps one file column forward after going back (R4).
+    fn files_forward(&mut self, id: SessionId, source: FileSource, cx: &mut Context<Self>) {
+        self.close_files_question_for(id, source);
+        self.files.select(id, source, None);
+        if self.files.forward_in(id, source) && source == FileSource::Remote {
+            self.cancel_pending_previews_for_session(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens a directory from one column's recent list (R4).
+    fn files_open_recent(
+        &mut self,
+        id: SessionId,
+        source: FileSource,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_files_question_for(id, source);
+        self.files.select(id, source, None);
+        if source == FileSource::Remote {
+            self.cancel_pending_previews_for_session(id, cx);
+        }
+        self.files.list_at(id, source, path);
+        cx.notify();
+    }
+
     fn files_up(&mut self, id: SessionId, source: FileSource, cx: &mut Context<Self>) {
         // Leaving the directory ends any question about an entry in it: the question
         // names a target in that source, and a later answer would apply wherever the
@@ -28072,13 +28159,38 @@ impl ShelluneView {
             self.files_type_ahead(id, source, letter, cx);
             return true;
         }
+        if on_the_listing
+            && modifiers.alt
+            && !modifiers.control
+            && !modifiers.platform
+            && !modifiers.shift
+            && let Some(back) = match key {
+                "left" | "[" => Some(true),
+                "right" | "]" => Some(false),
+                _ => None,
+            }
+        {
+            if back {
+                self.files_back(id, source, cx);
+            } else {
+                self.files_forward(id, source, cx);
+            }
+            return true;
+        }
         if modifiers.modified() {
             return false;
         }
         if on_the_listing && key == "space" {
-            // A mark is made from the keyboard the same way it is made with Ctrl+click,
-            // and the cursor then moves on so a run of rows is marked by repeating Space.
-            if let Some(name) = self.files.selected(id, source).map(str::to_owned) {
+            // The `..` row is navigation, so Space on it — or on a column with no row
+            // chosen yet — opens the parent folder. On a listed entry a mark is made the
+            // same way it is made with Ctrl+click, and the cursor then moves on.
+            let selected = self.files.selected(id, source).map(str::to_owned);
+            if selected.is_none() || selected.as_deref() == Some(PARENT_NAME) {
+                if self.files.rows(id, source).has_parent() {
+                    self.files_up(id, source, cx);
+                    return true;
+                }
+            } else if let Some(name) = selected {
                 self.files.toggle_mark(id, source, &name);
                 self.files_move_selection(id, source, 1, cx);
             }
@@ -28139,7 +28251,9 @@ impl ShelluneView {
                 true
             }
             "f2" => {
-                if let Some(name) = self.files.selected(id, source).map(str::to_owned) {
+                if let Some(name) = self.files.selected(id, source).map(str::to_owned)
+                    && name != PARENT_NAME
+                {
                     self.files_ask_rename(id, source, &name, cx);
                 }
                 true
@@ -28447,11 +28561,10 @@ impl ShelluneView {
         if matches!(stop, FilesStop::RowAction(_))
             && let Some(id) = self.active
         {
+            let rows = self.files.rows(id, source);
             let index = self.files.selected(id, source).and_then(|name| {
-                self.files
-                    .rows(id, source)
-                    .iter()
-                    .position(|row| row.name() == name)
+                (0..rows.row_count())
+                    .find(|&index| rows.row(index).is_some_and(|row| row.name() == name))
             });
             if let Some(index) = index {
                 self.files_select_row(id, source, index, cx);
@@ -28857,6 +28970,10 @@ impl ShelluneView {
         preview: bool,
         cx: &mut Context<Self>,
     ) {
+        if name == PARENT_NAME {
+            self.files_up(id, source, cx);
+            return;
+        }
         let Some(entry) = self
             .files
             .browser_in(id, source)
@@ -28878,13 +28995,16 @@ impl ShelluneView {
 
     fn files_jump(&mut self, id: SessionId, source: FileSource, key: &str, cx: &mut Context<Self>) {
         let rows = self.files.rows(id, source);
-        let Some(last) = rows.len().checked_sub(1) else {
+        let Some(last) = rows.row_count().checked_sub(1) else {
             return;
         };
         let current = self
             .files
             .selected(id, source)
-            .and_then(|name| rows.iter().position(|entry| entry.name() == name))
+            .and_then(|name| {
+                (0..rows.row_count())
+                    .find(|&index| rows.row(index).is_some_and(|row| row.name() == name))
+            })
             .unwrap_or(0);
         let step = {
             let scroll = self.files_list_scroll(source).0.borrow();
@@ -28913,21 +29033,21 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         let rows = self.files.rows(id, source);
-        if rows.is_empty() {
+        let count = rows.row_count();
+        if count == 0 {
             return;
         }
-        let current = self
-            .files
-            .selected(id, source)
-            .and_then(|name| rows.iter().position(|item| item.name() == name));
+        let current = self.files.selected(id, source).and_then(|name| {
+            (0..count).find(|&index| rows.row(index).is_some_and(|row| row.name() == name))
+        });
         let next = match current {
             Some(index) => {
                 let moved = index as isize + delta;
-                moved.clamp(0, rows.len() as isize - 1) as usize
+                moved.clamp(0, count as isize - 1) as usize
             }
             None => {
                 if delta < 0 {
-                    rows.len() - 1
+                    count - 1
                 } else {
                     0
                 }
@@ -28947,8 +29067,8 @@ impl ShelluneView {
         let Some(name) = self
             .files
             .rows(id, source)
-            .get(index)
-            .map(|entry| entry.name().to_owned())
+            .row(index)
+            .map(|row| row.name().to_owned())
         else {
             return;
         };
@@ -28994,15 +29114,13 @@ impl ShelluneView {
         };
         typed.push(letter);
         let rows = self.files.rows(id, source);
-        let current = self
-            .files
-            .selected(id, source)
-            .and_then(|name| rows.iter().position(|item| item.name() == name));
-        if let Some(index) =
-            crate::app::files::type_ahead_index(rows.len(), current, &typed, |index| {
-                rows[index].name()
-            })
-        {
+        let count = rows.row_count();
+        let current = self.files.selected(id, source).and_then(|name| {
+            (0..count).find(|&index| rows.row(index).is_some_and(|row| row.name() == name))
+        });
+        if let Some(index) = crate::app::files::type_ahead_index(count, current, &typed, |index| {
+            rows.row(index).map_or("", |row| row.name())
+        }) {
             self.files_select_row(id, source, index, cx);
         }
         self.files_type_ahead = Some(FilesTypeAhead {
@@ -29290,6 +29408,11 @@ impl ShelluneView {
             && let Some(saved) = self.book.host(*host)
             && saved.target() == target
         {
+            self.files.configure_host(
+                id,
+                Some(saved.id().to_string()),
+                saved.sftp_remote_dir().map(str::to_owned),
+            );
             self.files.bind_bookmark_host(id, saved);
         }
         cx.notify();

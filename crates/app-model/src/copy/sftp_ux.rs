@@ -139,6 +139,14 @@ locale_table! {
         local_preview_reveal: "Reveal in Folder", "在文件夹中显示";
         local_opened_external: "Opened local file in external editor", "已在外部编辑器中打开本地文件";
         local_file_missing: "Local file could not be read", "无法读取本地文件";
+        // Directory navigation, remembered folders and conflict details (R4)
+        back: "Back", "后退";
+        forward: "Forward", "前进";
+        recent: "Recent folders", "最近目录";
+        directory_fallback: "Could not open {path}; showing the default folder instead.", "无法打开 {path}，已改为显示默认目录。";
+        conflict_local_line: "Local: {size} · modified {modified}", "本地：{size} · 修改时间 {modified}";
+        conflict_remote_line: "Remote: {size} · modified {modified}", "远端：{size} · 修改时间 {modified}";
+        conflict_unknown: "Unknown", "未知";
     }
 }
 

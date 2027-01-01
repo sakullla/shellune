@@ -36,14 +36,17 @@ use std::time::{Duration, Instant};
 
 use russh::client;
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
-use shellune_core::{ResumeRefusal, TransferDirection, TransferFailure};
+use shellune_core::{ResumeRefusal, TransferDirection, TransferFailure, numbered_target_name};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::session::Command;
 use crate::sftp::ChannelFailure;
-use crate::transfer::{End, Job, PROGRESS_INTERVAL, Question, TransferRequest, ask_about_target};
+use crate::transfer::{
+    End, Job, PROGRESS_INTERVAL, Question, TargetMeta, TransferRequest, ask_about_target,
+    local_meta, renamed_local_target, unix_secs,
+};
 
 /// How much file content is moved between two checks for a cancellation.
 const CHUNK: usize = 64 * 1024;
@@ -439,10 +442,11 @@ pub(crate) async fn upload(
 ) -> End {
     let mut written = 0u64;
     let mut started = false;
-    let result = upload_inner(commands, request, job, &mut written, &mut started).await;
+    let mut effective = request.clone();
+    let result = upload_inner(commands, &mut effective, job, &mut written, &mut started).await;
     // A traditional SCP upload writes into the target's own name: the protocol has no
     // rename, so a stopped copy leaves part of the content exactly there.
-    let residue = started.then(|| request.destination.clone());
+    let residue = started.then(|| effective.destination.clone());
     match result {
         Ok(()) => End::Completed(written),
         Err(Stop::Cancelled) => End::Cancelled(residue, None),
@@ -458,7 +462,7 @@ pub(crate) async fn upload(
 
 async fn upload_inner(
     commands: &UnboundedSender<Command>,
-    request: &TransferRequest,
+    request: &mut TransferRequest,
     job: &mut Job,
     written: &mut u64,
     started: &mut bool,
@@ -467,7 +471,8 @@ async fn upload_inner(
     let metadata = tokio::fs::metadata(&local)
         .await
         .map_err(|_| Stop::Failed(TransferFailure::SourceUnreadable))?;
-    let Some(name) = file_name(&request.destination) else {
+    let source_modified = metadata.modified().ok().and_then(unix_secs);
+    let Some(name) = file_name(&request.destination).map(str::to_owned) else {
         return Err(Stop::Failed(TransferFailure::Refused {
             reason: "the destination names no file".to_owned(),
         }));
@@ -482,16 +487,16 @@ async fn upload_inner(
         return Err(Stop::Failed(TransferFailure::SourceUnreadable));
     }
 
-    let plan = if metadata.is_dir() {
+    let mut plan = if metadata.is_dir() {
         let root = local.clone();
-        let name = name.to_owned();
+        let name = name.clone();
         tokio::task::spawn_blocking(move || plan_directory(&root, name))
             .await
             .map_err(|_| Stop::Failed(TransferFailure::SourceUnreadable))??
     } else {
         Node::File {
             path: local,
-            name: name.to_owned(),
+            name: name.clone(),
             size: metadata.len(),
         }
     };
@@ -499,9 +504,23 @@ async fn upload_inner(
 
     // Nothing is written until the question about an existing target is answered, so a
     // "keep the existing one" and a cancellation both leave the target as it was.
-    let existing = remote_exists(commands, &request.destination).await?;
-    match ask_about_target(existing, Some(total), job).await {
-        Question::Replace => {}
+    let existing = if remote_exists(commands, &request.destination).await? {
+        Some(TargetMeta::default())
+    } else {
+        None
+    };
+    match ask_about_target(existing, Some(total), source_modified, job).await {
+        Question::Proceed => {}
+        Question::Rename => {
+            let renamed = renamed_remote_target_scp(commands, &request.destination).await?;
+            request.destination = renamed;
+            let new_name = file_name(&request.destination)
+                .unwrap_or(name.as_str())
+                .to_owned();
+            match &mut plan {
+                Node::File { name, .. } | Node::Directory { name, .. } => *name = new_name,
+            }
+        }
         // The answer wrote nothing: keeping the target is the copy ending without it.
         Question::Stop(_) => return Err(Stop::Cancelled),
     }
@@ -611,13 +630,14 @@ pub(crate) async fn download(
     request: &TransferRequest,
     job: &mut Job,
 ) -> End {
-    let partial = PathBuf::from(shellune_core::partial_path(
+    let mut effective = request.clone();
+    let mut partial = PathBuf::from(shellune_core::partial_path(
         TransferDirection::Download,
-        &request.destination,
-        request.transfer,
+        &effective.destination,
+        effective.transfer,
     ));
     let mut written = 0u64;
-    let result = download_inner(commands, request, job, &partial, &mut written).await;
+    let result = download_inner(commands, &mut effective, job, &mut partial, &mut written).await;
     match result {
         Ok(()) => End::Completed(written),
         Err(Stop::Cancelled) => End::Cancelled(discard(&partial).await, None),
@@ -633,9 +653,9 @@ pub(crate) async fn download(
 
 async fn download_inner(
     commands: &UnboundedSender<Command>,
-    request: &TransferRequest,
+    request: &mut TransferRequest,
     job: &mut Job,
-    partial: &Path,
+    partial: &mut PathBuf,
     written: &mut u64,
 ) -> Step<()> {
     let Some(name) = file_name(&request.source) else {
@@ -656,10 +676,24 @@ async fn download_inner(
         RemoteKind::File => false,
     };
 
-    let target = PathBuf::from(&request.destination);
-    let existing = tokio::fs::symlink_metadata(&target).await.is_ok();
-    match ask_about_target(existing, None, job).await {
-        Question::Replace => {}
+    let mut target = PathBuf::from(&request.destination);
+    let existing_meta = tokio::fs::symlink_metadata(&target)
+        .await
+        .ok()
+        .map(|meta| local_meta(&meta));
+    let mut existing = existing_meta.is_some();
+    match ask_about_target(existing_meta, None, None, job).await {
+        Question::Proceed => {}
+        Question::Rename => {
+            target = renamed_local_target(&target);
+            request.destination = target.to_string_lossy().into_owned();
+            *partial = PathBuf::from(shellune_core::partial_path(
+                TransferDirection::Download,
+                &request.destination,
+                request.transfer,
+            ));
+            existing = false;
+        }
         Question::Stop(_) => return Err(Stop::Cancelled),
     }
 
@@ -687,7 +721,7 @@ async fn download_inner(
                 }));
             }
             pipe.write_all(&[0]).await?;
-            let mut file = tokio::fs::File::create(partial)
+            let mut file = tokio::fs::File::create(&*partial)
                 .await
                 .map_err(|_| Stop::Failed(TransferFailure::DestinationUnwritable))?;
             receive_file(&mut pipe, job, &mut file, size, Some(size), written).await?;
@@ -704,11 +738,11 @@ async fn download_inner(
                     ),
                 }));
             }
-            tokio::fs::create_dir_all(partial)
+            tokio::fs::create_dir_all(&*partial)
                 .await
                 .map_err(|_| Stop::Failed(TransferFailure::DestinationUnwritable))?;
             pipe.write_all(&[0]).await?;
-            receive_tree(&mut pipe, job, partial, written).await?;
+            receive_tree(&mut pipe, job, &*partial, written).await?;
         }
         Record::Done => {
             return Err(Stop::Failed(TransferFailure::Refused {
@@ -729,7 +763,7 @@ async fn download_inner(
     if existing && remove_local(&target).await.is_err() {
         return Err(Stop::Failed(TransferFailure::FinalizeFailed));
     }
-    tokio::fs::rename(partial, &target)
+    tokio::fs::rename(&*partial, &target)
         .await
         .map_err(|_| Stop::Failed(TransferFailure::FinalizeFailed))?;
     Ok(())
@@ -1106,6 +1140,28 @@ async fn remote_exists(commands: &UnboundedSender<Command>, path: &str) -> Step<
         _ => Err(Stop::Failed(TransferFailure::Refused {
             reason: "the server could not say whether the target exists".to_owned(),
         })),
+    }
+}
+
+/// The first free numbered remote path beside `target` for a keep-both choice (R4).
+async fn renamed_remote_target_scp(
+    commands: &UnboundedSender<Command>,
+    target: &str,
+) -> Step<String> {
+    let directory = parent_directory(target).unwrap_or_else(|| ".".to_owned());
+    let leaf = file_name(target).unwrap_or(target);
+    let mut number = 1u64;
+    loop {
+        let candidate = numbered_target_name(leaf, number);
+        let path = if directory == "." {
+            candidate
+        } else {
+            format!("{directory}/{candidate}")
+        };
+        if !remote_exists(commands, &path).await? {
+            return Ok(path);
+        }
+        number += 1;
     }
 }
 

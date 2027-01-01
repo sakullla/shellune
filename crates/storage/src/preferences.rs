@@ -10,6 +10,7 @@
 //! reporting form ([`PreferencesStore::load_reported`]): the shell shows that the
 //! saved choices were not applied instead of pretending they were read.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -352,6 +353,14 @@ pub struct Preferences {
     /// computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_download_dir: Option<String>,
+    /// The last local directory browsed for each saved host id (R4). Local to this
+    /// computer: excluded from `SharedPreferences` and sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_local_dirs: Option<BTreeMap<String, String>>,
+    /// The last remote directory browsed for each saved host id (R4). Local to this
+    /// computer: excluded from `SharedPreferences` and sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_remote_dirs: Option<BTreeMap<String, String>>,
     /// Whether local shells start with Shellune's shell integration injected (R1).
     /// Absent means on (`true`). Local to this computer.
     #[serde(skip_serializing_if = "Option::is_none")]

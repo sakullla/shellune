@@ -147,11 +147,13 @@ pub enum HostField {
     ProxyPort,
     /// The user that signs in to that proxy.
     ProxyUser,
+    /// Optional remote folder the SFTP file view opens in (R4).
+    SftpRemoteDir,
 }
 
 impl HostField {
     /// Every field, in form order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Name,
         Self::Address,
         Self::Port,
@@ -166,6 +168,7 @@ impl HostField {
         Self::ProxyHost,
         Self::ProxyPort,
         Self::ProxyUser,
+        Self::SftpRemoteDir,
     ];
 
     /// Label shown in front of the field.
@@ -188,6 +191,7 @@ impl HostField {
             Self::ProxyHost => crate::copy::proxy().host_label,
             Self::ProxyPort => crate::copy::proxy().port_label,
             Self::ProxyUser => crate::copy::proxy().user_label,
+            Self::SftpRemoteDir => strings.host_sftp_dir_label,
         }
     }
 
@@ -208,6 +212,7 @@ impl HostField {
             Self::ProxyHost => "hosts.field.proxy_host",
             Self::ProxyPort => "hosts.field.proxy_port",
             Self::ProxyUser => "hosts.field.proxy_user",
+            Self::SftpRemoteDir => "hosts.field.sftp_remote_dir",
         }
     }
 
@@ -1017,6 +1022,8 @@ pub struct HostDraft {
     /// The secret typed in this form; empty means "keep what is saved".
     secret: String,
     startup: String,
+    /// Optional remote folder the SFTP file view opens in (R4).
+    sftp_remote_dir: String,
     /// Saved hosts to dial before this one, in order.
     jumps: Vec<HostId>,
     /// ProxyCommand template. Blank clears it and nothing is executed.
@@ -1088,6 +1095,7 @@ impl HostDraft {
             has_saved_secret: false,
             secret: String::new(),
             startup: String::new(),
+            sftp_remote_dir: String::new(),
             jumps: Vec::new(),
             proxy: String::new(),
             proxy_server: ProxyDraft::default(),
@@ -1154,6 +1162,7 @@ impl HostDraft {
             has_saved_secret: host.remembers_secret(),
             secret: String::new(),
             startup: host.startup_command().unwrap_or_default().to_owned(),
+            sftp_remote_dir: host.sftp_remote_dir().unwrap_or_default().to_owned(),
             jumps: host.jumps().to_vec(),
             proxy: host.proxy_command().unwrap_or_default().to_owned(),
             proxy_server: ProxyDraft::of(host.proxy()),
@@ -1612,6 +1621,7 @@ impl HostDraft {
             HostField::ProxyHost => self.proxy_server.text(ProxyField::Host),
             HostField::ProxyPort => self.proxy_server.text(ProxyField::Port),
             HostField::ProxyUser => self.proxy_server.text(ProxyField::User),
+            HostField::SftpRemoteDir => &self.sftp_remote_dir,
         }
     }
 
@@ -1649,6 +1659,7 @@ impl HostDraft {
             HostField::Secret => &mut self.secret,
             HostField::StartupCommand => &mut self.startup,
             HostField::ProxyCommand => &mut self.proxy,
+            HostField::SftpRemoteDir => &mut self.sftp_remote_dir,
             HostField::ProxyHost | HostField::ProxyPort | HostField::ProxyUser => return false,
         };
         let text = text.into();
@@ -1811,6 +1822,7 @@ impl HostDraft {
                 self.apply_tags(&mut host)?;
                 self.apply_notes_color(&mut host)?;
                 self.apply_terminal(&mut host);
+                self.apply_sftp_remote_dir(&mut host);
                 // A blank field clears the path instead of storing an empty string, and
                 // the value is only ever the path to the key.
                 host.set_identity_file(self.identity_for_method());
@@ -1844,6 +1856,7 @@ impl HostDraft {
                 self.apply_tags(&mut host)?;
                 self.apply_notes_color(&mut host)?;
                 self.apply_terminal(&mut host);
+                self.apply_sftp_remote_dir(&mut host);
                 host.set_identity_file(self.identity_for_method());
                 self.apply_sign_in(&mut host);
                 self.apply_route(&mut host)?;
@@ -1909,6 +1922,11 @@ impl HostDraft {
         host.set_backspace_mode(Some(self.backspace.wire_name()));
         host.set_delete_mode(Some(self.delete.wire_name()));
         host.set_enter_mode(Some(self.enter.wire_name()));
+    }
+
+    /// Writes the optional SFTP starting folder, clearing it when blank (R4).
+    fn apply_sftp_remote_dir(&self, host: &mut HostConfig) {
+        host.set_sftp_remote_dir(Some(self.sftp_remote_dir.as_str()));
     }
 
     /// The jump hosts, in dial order.

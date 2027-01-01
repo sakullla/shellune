@@ -57,6 +57,7 @@ impl FileViews {
         let Some(files) = self.sessions.get_mut(&session) else {
             return false;
         };
+        files.prepare_navigation(source);
         if !files.probe_directory(source, path, false) {
             return false;
         }

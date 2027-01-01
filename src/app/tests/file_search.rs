@@ -975,14 +975,90 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
     assert!(cx.debug_bounds("files.actions.1.shown").is_some());
     press_key(cx, "escape");
 
-    // The listing holds entries alone, so the keyboard's row is in view wherever it goes.
-    // Going up has its button and Backspace, which stop at the root.
     let answer = |cx: &mut VisualTestContext, path: &str, entries: &[(&str, _)]| {
         remote.reply(requested(&remote, path), path, entries);
         pump_files(cx, &view);
         redraw(cx);
     };
     let folder = shellune_core::FileKind::Directory;
+    // The parent row is drawn above the entries; Space on it walks up. Back and forward,
+    // the recent folders and the mouse side buttons walk only listed directories (R4).
+    assert!(
+        bounds_of(cx, "files.parent").top() < bounds_of(cx, "files.row.0").top(),
+        "the `..` row is the first row of the listing"
+    );
+    click(cx, "files.parent");
+    press_key(cx, "space");
+    answer(cx, "/home", &[("deploy", folder)]);
+    assert_eq!(
+        column_rows(cx, &view, id, FileSource::Remote),
+        ["deploy"],
+        "Space on `..` opened the parent folder"
+    );
+    click(cx, "files.more");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.menu.back").is_some());
+    assert!(cx.debug_bounds("files.menu.recent.0").is_some());
+    assert!(
+        cx.debug_bounds("files.menu.forward").is_none(),
+        "there is nowhere forward yet"
+    );
+    tap(cx, "escape");
+    click(cx, "files.back");
+    answer(cx, "/home/deploy", &[("docs", folder), ("notes.txt", File)]);
+    click(cx, "files.more");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.menu.forward").is_some());
+    click(cx, "files.menu.recent.1");
+    answer(cx, "/home", &[("deploy", folder)]);
+    assert_eq!(
+        column_rows(cx, &view, id, FileSource::Remote),
+        ["deploy"],
+        "a recent folder opens from the menu"
+    );
+    press_key(cx, "alt-left");
+    answer(cx, "/home/deploy", &[("docs", folder), ("notes.txt", File)]);
+    assert_eq!(
+        column_rows(cx, &view, id, FileSource::Remote),
+        ["docs", "notes.txt"]
+    );
+    click(cx, "files.forward");
+    answer(cx, "/home", &[("deploy", folder)]);
+    let panel_center = bounds_of(cx, "files.panel").center();
+    cx.simulate_mouse_down(
+        panel_center,
+        MouseButton::Navigate(gpui::NavigationDirection::Back),
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        panel_center,
+        MouseButton::Navigate(gpui::NavigationDirection::Back),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    answer(cx, "/home/deploy", &[("docs", folder), ("notes.txt", File)]);
+    cx.simulate_mouse_down(
+        panel_center,
+        MouseButton::Navigate(gpui::NavigationDirection::Forward),
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        panel_center,
+        MouseButton::Navigate(gpui::NavigationDirection::Forward),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    answer(cx, "/home", &[("deploy", folder)]);
+    click(cx, "files.back");
+    answer(cx, "/home/deploy", &[("docs", folder), ("notes.txt", File)]);
+    assert_eq!(
+        column_rows(cx, &view, id, FileSource::Remote),
+        ["docs", "notes.txt"],
+        "the listing is back where the rest of the test expects it"
+    );
+
+    // The listing holds entries alone, so the keyboard's row is in view wherever it goes.
+    // Going up has its button and Backspace, which stop at the root.
     let names: Vec<String> = (0..200).map(|index| format!("file-{index:03}")).collect();
     let long: Vec<_> = names.iter().map(|name| (name.as_str(), File)).collect();
     click(cx, "files.row.0");
@@ -1011,9 +1087,13 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
     answer(cx, "/", &[]);
     assert!(cx.debug_bounds("files.empty").is_some());
     press_key(cx, "f5");
-    for (path, entry) in [("/", "home"), ("/home", "deploy")] {
+    for (path, entry, has_parent) in [("/", "home", false), ("/home", "deploy", true)] {
         answer(cx, path, &[(entry, folder)]);
         press_key(cx, "home");
+        if has_parent {
+            // Home lands on the leading `..` row of a folder that has a parent.
+            press_key(cx, "down");
+        }
         press_key(cx, "enter");
     }
     answer(cx, "/home/deploy", &[("docs", folder), ("notes.txt", File)]);
@@ -1305,6 +1385,7 @@ fn the_list_keeps_the_keyboard_when_the_control_that_had_it_goes(
         press_key(cx, "home");
         press_key(cx, "down");
         press_key(cx, "up");
+        press_key(cx, "down");
         assert_eq!(sent_bytes(&pane, cx), sent, "{why}");
     };
 

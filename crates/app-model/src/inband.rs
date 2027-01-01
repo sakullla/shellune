@@ -837,7 +837,17 @@ impl InbandDriver {
             target.to_string_lossy().into_owned(),
         );
         let task = transfer.id();
-        let exists = target.exists();
+        let existing_meta = std::fs::metadata(&target).ok();
+        let exists = existing_meta.is_some();
+        let existing_size = existing_meta.as_ref().map(std::fs::Metadata::len);
+        let existing_modified = existing_meta
+            .as_ref()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| {
+                time.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|elapsed| elapsed.as_secs())
+            });
         active.downloads.insert(
             file.index,
             Download {
@@ -862,7 +872,12 @@ impl InbandDriver {
             // Nothing is written until the user answers in the transfer list.
             self.report(
                 task,
-                TransferUpdate::TargetExists { total: file.size },
+                TransferUpdate::TargetExists {
+                    total: file.size,
+                    source_modified: None,
+                    existing_size,
+                    existing_modified,
+                },
                 step,
             );
             return Vec::new();

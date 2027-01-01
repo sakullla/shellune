@@ -741,11 +741,18 @@ impl FileAnswers {
 
 /// Mounts the shell on a store holding one host, as the connection tests do.
 fn remote_view(cx: &mut TestAppContext) -> (Entity<ShelluneView>, &mut VisualTestContext) {
+    remote_view_with_host(cx, |_| {})
+}
+
+/// [`remote_view`] with the seeded host adjusted before the window opens it.
+fn remote_view_with_host(
+    cx: &mut TestAppContext,
+    configure: impl FnOnce(&mut HostConfig),
+) -> (Entity<ShelluneView>, &mut VisualTestContext) {
     let dir = TempDir::new("files-view");
-    seed(
-        &dir.store(),
-        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
-    );
+    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    configure(&mut host);
+    seed(&dir.store(), vec![host]);
     let workspace = Workspace::new();
     let store = HostStore::at(dir.path());
     let trust = TrustStore::at(dir.path());

@@ -546,6 +546,12 @@ pub struct HostConfig {
     /// Which line break Enter sends: absent means CR (R2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enter_mode: Option<HostEnterChoice>,
+    /// Optional remote directory the SFTP file view starts in for this host (R4).
+    ///
+    /// Absent means the last remembered directory or the login directory. Kept with the
+    /// host record so it follows backups and sync; older files stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sftp_remote_dir: Option<String>,
 }
 
 /// The stored shape of a host.
@@ -639,6 +645,9 @@ struct HostConfigWire {
     /// Absent in files written before a host could remap Enter.
     #[serde(default)]
     enter_mode: Option<String>,
+    /// Absent in files written before a host could name an SFTP start folder.
+    #[serde(default)]
+    sftp_remote_dir: Option<String>,
 }
 
 impl TryFrom<HostConfigWire> for HostConfig {
@@ -716,6 +725,7 @@ impl TryFrom<HostConfigWire> for HostConfig {
             backspace_mode: normalize_backspace_mode(wire.backspace_mode),
             delete_mode: normalize_delete_mode(wire.delete_mode),
             enter_mode: normalize_enter_mode(wire.enter_mode),
+            sftp_remote_dir: normalize_sftp_remote_dir(wire.sftp_remote_dir),
         })
     }
 }
@@ -750,6 +760,15 @@ fn normalize_enter_mode(value: Option<String>) -> Option<HostEnterChoice> {
     match value?.trim().to_ascii_lowercase().as_str() {
         "crlf" => Some(HostEnterChoice::CrLf),
         _ => None,
+    }
+}
+
+fn normalize_sftp_remote_dir(value: Option<String>) -> Option<String> {
+    let dir = value?.trim().to_owned();
+    if dir.is_empty() || dir.chars().any(char::is_control) {
+        None
+    } else {
+        Some(dir)
     }
 }
 
@@ -826,6 +845,7 @@ impl HostConfig {
             backspace_mode: None,
             delete_mode: None,
             enter_mode: None,
+            sftp_remote_dir: None,
         })
     }
 
@@ -879,6 +899,7 @@ impl HostConfig {
             backspace_mode: None,
             delete_mode: None,
             enter_mode: None,
+            sftp_remote_dir: None,
         })
     }
 
@@ -1410,6 +1431,7 @@ impl HostConfig {
             || self.backspace_mode.is_some()
             || self.delete_mode.is_some()
             || self.enter_mode.is_some()
+            || self.sftp_remote_dir.is_some()
     }
 
     /// Optional free-form multi-line notes, shown on hover (R1).
@@ -1495,6 +1517,19 @@ impl HostConfig {
     /// Chooses which line break Enter sends (R2).
     pub fn set_enter_mode(&mut self, mode: Option<&str>) {
         self.enter_mode = normalize_enter_mode(mode.map(str::to_owned));
+    }
+
+    /// The remote directory the SFTP file view starts in, when one is configured (R4).
+    #[must_use]
+    pub fn sftp_remote_dir(&self) -> Option<&str> {
+        self.sftp_remote_dir.as_deref()
+    }
+
+    /// Sets or clears the host's SFTP starting directory (R4).
+    ///
+    /// A blank value or control characters clear it, so older records stay unchanged.
+    pub fn set_sftp_remote_dir(&mut self, dir: Option<&str>) {
+        self.sftp_remote_dir = normalize_sftp_remote_dir(dir.map(str::to_owned));
     }
 
     /// The tags attached to this host, in saved order (R6).
@@ -5094,6 +5129,7 @@ mod sign_in_tests {
         assert_eq!(old.backspace_mode(), None);
         assert_eq!(old.delete_mode(), None);
         assert_eq!(old.enter_mode(), None);
+        assert_eq!(old.sftp_remote_dir(), None);
         assert!(!old.needs_format_v3());
 
         // Terminal encoding and key mapping are optional, normalize defaults away and
@@ -5126,6 +5162,20 @@ mod sign_in_tests {
         assert_eq!(terminal.backspace_mode(), None);
         assert_eq!(terminal.delete_mode(), None);
         assert_eq!(terminal.enter_mode(), None);
+        assert!(!terminal.needs_format_v3());
+        // The SFTP start directory is optional, trimmed, clears when blank and
+        // round-trips through the record without changing older files (R4).
+        terminal.set_sftp_remote_dir(Some("  /srv/releases  "));
+        assert_eq!(terminal.sftp_remote_dir(), Some("/srv/releases"));
+        assert!(terminal.needs_format_v3());
+        let stored = serde_json::to_value(&terminal).expect("encodes");
+        assert_eq!(stored["sftp_remote_dir"], "/srv/releases");
+        let read: HostConfig = serde_json::from_value(stored).expect("reads");
+        assert_eq!(read.sftp_remote_dir(), Some("/srv/releases"));
+        terminal.set_sftp_remote_dir(Some("   "));
+        assert_eq!(terminal.sftp_remote_dir(), None);
+        terminal.set_sftp_remote_dir(Some("/tmp/\nbad"));
+        assert_eq!(terminal.sftp_remote_dir(), None);
         assert!(!terminal.needs_format_v3());
         let mut serial = SerialConfig::new("console", "COM3").expect("serial");
         assert!(!serial.receive_lf_as_crlf());

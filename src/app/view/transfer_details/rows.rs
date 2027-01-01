@@ -113,6 +113,11 @@ impl ShelluneView {
                 } else {
                     "Keep the existing file and skip this transfer"
                 }),
+                Action::Rename => Some(if locale == Locale::Chinese {
+                    "保留两个文件，新内容以编号副本保存"
+                } else {
+                    "Keep both files; the new copy is saved under a numbered name"
+                }),
                 Action::Remove | Action::Reveal => Some(label),
                 _ => None,
             };
@@ -171,8 +176,9 @@ impl ShelluneView {
             };
             format!("{} · {note}", action.label(task, self.strings(), locale))
         } else if conflict {
+            let (local, remote) = self.transfer_conflict_lines(task);
             format!(
-                "{} · {}",
+                "{} · {}\n{local}\n{remote}",
                 self.strings().transfers_overwrite_question,
                 task.destination()
             )
@@ -542,6 +548,60 @@ impl ShelluneView {
         )
     }
 
+    /// The local and remote sizes and modification times of a conflict (R4).
+    ///
+    /// A value the protocol did not report reads as unknown rather than being guessed
+    /// from the other side. The source is the local file for an upload and the remote
+    /// file for a download; the existing target is the other side.
+    fn transfer_conflict_lines(&self, task: &Transfer) -> (String, String) {
+        let locale = self.workspace.locale();
+        let words = copy::sftp_ux::sftp_ux_for(locale);
+        let size = |value: Option<u64>| {
+            value.map_or_else(|| words.conflict_unknown.to_owned(), human_size)
+        };
+        let modified = |value: Option<u64>| {
+            value.map_or_else(
+                || words.conflict_unknown.to_owned(),
+                |seconds| copy::relative_time(seconds, crate::app::remote::now_unix(), locale),
+            )
+        };
+        let source_size = task.state().total();
+        let source_modified = task.conflict_source_modified();
+        let existing_size = task.conflict_existing_size();
+        let existing_modified = task.conflict_existing_modified();
+        let (local_size, local_modified, remote_size, remote_modified) =
+            if task.direction() == TransferDirection::Upload {
+                (
+                    source_size,
+                    source_modified,
+                    existing_size,
+                    existing_modified,
+                )
+            } else {
+                (
+                    existing_size,
+                    existing_modified,
+                    source_size,
+                    source_modified,
+                )
+            };
+        let local = copy::fill(
+            words.conflict_local_line,
+            &[
+                ("size", &size(local_size)),
+                ("modified", &modified(local_modified)),
+            ],
+        );
+        let remote = copy::fill(
+            words.conflict_remote_line,
+            &[
+                ("size", &size(remote_size)),
+                ("modified", &modified(remote_modified)),
+            ],
+        );
+        (local, remote)
+    }
+
     pub(super) fn task_paths(
         &self,
         scope: Scope,
@@ -570,6 +630,20 @@ impl ShelluneView {
             .pb(metrics.space(spacing::TIGHT))
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_PRIMARY));
+        if task.state().is_awaiting_overwrite() {
+            let (local, remote) = self.transfer_conflict_lines(task);
+            for (side, text) in [("local", local), ("remote", remote)] {
+                let selector = format!("{prefix}.conflict.{side}.{index}");
+                paths = paths.child(
+                    div()
+                        .flex_none()
+                        .whitespace_normal()
+                        .px(metrics.space(spacing::TIGHT))
+                        .debug_selector(move || selector.clone())
+                        .child(SharedString::from(text)),
+                );
+            }
+        }
         for action in [Action::Source, Action::Target, Action::Partial] {
             let Some(value) = action.path(task) else {
                 continue;

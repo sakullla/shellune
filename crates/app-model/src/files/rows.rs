@@ -7,6 +7,9 @@ use std::rc::Rc;
 
 use super::{DirEntry, FileSort, SortKey, compare_entries};
 
+/// The name of the first, synthetic row that walks to the parent folder.
+pub const PARENT_NAME: &str = "..";
+
 #[derive(Default)]
 pub(super) struct RowCache(RefCell<Option<Projection>>);
 
@@ -14,6 +17,7 @@ struct Projection {
     sort: FileSort,
     filter: String,
     show_hidden: bool,
+    parent: bool,
     order: Rc<[usize]>,
 }
 
@@ -28,16 +32,19 @@ impl RowCache {
         sort: FileSort,
         filter: &str,
         show_hidden: bool,
+        parent: bool,
     ) -> FileRows<'a> {
         let filter = filter.trim();
         if let Some(cached) = &*self.0.borrow()
             && cached.sort == sort
             && cached.filter == filter
             && cached.show_hidden == show_hidden
+            && cached.parent == parent
         {
             return FileRows {
                 entries,
                 order: cached.order.clone(),
+                parent,
             };
         }
 
@@ -70,9 +77,14 @@ impl RowCache {
             sort,
             filter: filter.to_owned(),
             show_hidden,
+            parent,
             order: order.clone(),
         });
-        FileRows { entries, order }
+        FileRows {
+            entries,
+            order,
+            parent,
+        }
     }
 }
 
@@ -81,27 +93,107 @@ pub fn visible(name: &str, folded_filter: &str, show_hidden: bool) -> bool {
         && (folded_filter.is_empty() || name.to_lowercase().contains(folded_filter))
 }
 
+/// One row of the listing the view draws: the synthetic parent on top, then the
+/// entries the projection keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRow<'a> {
+    /// The first row, walking one folder up.
+    Parent,
+    /// One entry the directory really reported.
+    Entry(&'a DirEntry),
+}
+
+impl<'a> FileRow<'a> {
+    /// The name shown on the row.
+    #[must_use]
+    pub fn name(self) -> &'a str {
+        match self {
+            Self::Parent => PARENT_NAME,
+            Self::Entry(entry) => entry.name(),
+        }
+    }
+
+    /// Whether this is the synthetic parent row rather than a listed entry.
+    #[must_use]
+    pub const fn is_parent(self) -> bool {
+        matches!(self, Self::Parent)
+    }
+
+    /// The reported entry, when the row is not the synthetic parent.
+    #[must_use]
+    pub const fn entry(self) -> Option<&'a DirEntry> {
+        match self {
+            Self::Parent => None,
+            Self::Entry(entry) => Some(entry),
+        }
+    }
+
+    /// Whether activating the row opens a folder.
+    #[must_use]
+    pub fn is_directory(self) -> bool {
+        match self {
+            Self::Parent => true,
+            Self::Entry(entry) => entry.is_directory(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct FileRows<'a> {
     entries: &'a [DirEntry],
     order: Rc<[usize]>,
+    parent: bool,
 }
 
 impl<'a> FileRows<'a> {
+    /// One listed entry by its entry index (the synthetic parent is not counted).
     pub fn get(&self, index: usize) -> Option<&'a DirEntry> {
         self.order.get(index).map(|&row| &self.entries[row])
     }
 
+    /// Every listed entry, in view order, without the synthetic parent row.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a DirEntry> + '_ {
         self.order.iter().map(|&row| &self.entries[row])
     }
 
+    /// How many listed entries are shown (the synthetic parent is not counted).
     pub fn len(&self) -> usize {
         self.order.len()
     }
 
+    /// Whether no listed entry is shown.
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+
+    /// Whether the synthetic parent row is drawn above the entries.
+    #[must_use]
+    pub const fn has_parent(&self) -> bool {
+        self.parent
+    }
+
+    /// How many synthetic rows precede the first listed entry.
+    #[must_use]
+    pub const fn parent_count(&self) -> usize {
+        self.parent as usize
+    }
+
+    /// How many rows the view draws, including the synthetic parent row.
+    #[must_use]
+    pub fn row_count(&self) -> usize {
+        self.order.len() + self.parent_count()
+    }
+
+    /// One drawn row, counting the synthetic parent at index 0 when present.
+    #[must_use]
+    pub fn row(&self, index: usize) -> Option<FileRow<'a>> {
+        if self.parent && index == 0 {
+            return Some(FileRow::Parent);
+        }
+        let entry_index = index.checked_sub(self.parent_count())?;
+        self.order
+            .get(entry_index)
+            .map(|&row| FileRow::Entry(&self.entries[row]))
     }
 }
 

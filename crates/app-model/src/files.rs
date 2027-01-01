@@ -23,9 +23,10 @@ pub mod external_edit;
 pub mod preview;
 mod rows;
 pub mod search;
+pub use rows::{FileRow, PARENT_NAME};
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use indexmap::IndexSet;
@@ -256,6 +257,136 @@ impl FileSort {
 /// without copying every selected name for each visible row.
 pub type FileMarks = Rc<IndexSet<String>>;
 
+/// How many directories one column keeps in its recent list.
+const RECENT_DIRECTORY_LIMIT: usize = 8;
+
+/// A navigation a column asked for and has not seen answered yet.
+enum PendingMove {
+    Back {
+        target: String,
+        pushed_forward: Option<String>,
+    },
+    Forward {
+        target: String,
+        pushed_back: Option<String>,
+    },
+}
+
+/// Back, forward and recent directories of one column (R4).
+///
+/// Only a directory the server (or this computer) really listed becomes current or
+/// recent: a failed answer restores the stacks it came from instead of recording a
+/// place that could not be opened.
+#[derive(Default)]
+struct DirectoryHistory {
+    back: Vec<String>,
+    forward: Vec<String>,
+    recent: Vec<String>,
+    current: Option<String>,
+    pending: Option<PendingMove>,
+}
+
+impl DirectoryHistory {
+    fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    fn request_back(&mut self) -> Option<String> {
+        self.cancel_pending();
+        let target = self.back.pop()?;
+        let pushed_forward = self.current.clone();
+        if let Some(current) = &pushed_forward {
+            self.forward.push(current.clone());
+        }
+        self.pending = Some(PendingMove::Back {
+            target: target.clone(),
+            pushed_forward,
+        });
+        Some(target)
+    }
+
+    fn request_forward(&mut self) -> Option<String> {
+        self.cancel_pending();
+        let target = self.forward.pop()?;
+        let pushed_back = self.current.clone();
+        if let Some(current) = &pushed_back {
+            self.back.push(current.clone());
+        }
+        self.pending = Some(PendingMove::Forward {
+            target: target.clone(),
+            pushed_back,
+        });
+        Some(target)
+    }
+
+    fn cancel_pending(&mut self) {
+        match self.pending.take() {
+            Some(PendingMove::Back {
+                target,
+                pushed_forward,
+            }) => {
+                if let Some(pushed) = pushed_forward
+                    && self.forward.last() == Some(&pushed)
+                {
+                    self.forward.pop();
+                }
+                self.back.push(target);
+            }
+            Some(PendingMove::Forward {
+                target,
+                pushed_back,
+            }) => {
+                if let Some(pushed) = pushed_back
+                    && self.back.last() == Some(&pushed)
+                {
+                    self.back.pop();
+                }
+                self.forward.push(target);
+            }
+            None => {}
+        }
+    }
+
+    fn observe_success(&mut self, path: &str) {
+        let matched = matches!(
+            &self.pending,
+            Some(PendingMove::Back { target, .. } | PendingMove::Forward { target, .. })
+                if target == path
+        );
+        if matched {
+            self.pending = None;
+            self.current = Some(path.to_owned());
+        } else {
+            self.cancel_pending();
+            let previous = self.current.replace(path.to_owned());
+            if let Some(previous) = previous
+                && previous != path
+            {
+                self.back.push(previous);
+                self.forward.clear();
+            }
+        }
+        self.recent.retain(|dir| dir != path);
+        self.recent.insert(0, path.to_owned());
+        self.recent.truncate(RECENT_DIRECTORY_LIMIT);
+    }
+
+    fn observe_failure(&mut self, path: &str) {
+        let pending_failed = matches!(
+            &self.pending,
+            Some(PendingMove::Back { target, .. } | PendingMove::Forward { target, .. })
+                if target == path
+        );
+        if pending_failed || self.pending.is_some() {
+            self.cancel_pending();
+        }
+    }
+}
+
 /// One browsable session: the remote connection, the local disk, and both views.
 pub struct SessionFiles {
     remote: Box<dyn BrowseChannel>,
@@ -324,6 +455,26 @@ pub struct SessionFiles {
     local_pending: VecDeque<DeleteTarget>,
     /// Remote deletions still to send, one at a time (R14).
     remote_pending: VecDeque<DeleteTarget>,
+    /// Stable key of the saved host this session belongs to, for remembered directories.
+    host_key: Option<String>,
+    /// Optional SFTP starting directory configured on the host (R4).
+    remote_start: Option<String>,
+    /// Last local directory remembered for this host (R4).
+    remembered_local: Option<String>,
+    /// Last remote directory remembered for this host (R4).
+    remembered_remote: Option<String>,
+    /// Back, forward and recent directories of the local column (R4).
+    local_history: DirectoryHistory,
+    /// Back, forward and recent directories of the remote column (R4).
+    remote_history: DirectoryHistory,
+    /// Directory a fallback is waiting to confirm for the local column (R4).
+    local_fallback: Option<String>,
+    /// Directory a fallback is waiting to confirm for the remote column (R4).
+    remote_fallback: Option<String>,
+    /// A directory that could not be opened, said beside the local column (R4).
+    local_notice: Option<String>,
+    /// A directory that could not be opened, said beside the remote column (R4).
+    remote_notice: Option<String>,
 }
 
 impl SessionFiles {
@@ -357,6 +508,49 @@ impl SessionFiles {
     pub fn is_open(&self) -> bool {
         self.open
     }
+
+    fn history(&self, source: FileSource) -> &DirectoryHistory {
+        match source {
+            FileSource::Local => &self.local_history,
+            FileSource::Remote => &self.remote_history,
+        }
+    }
+
+    fn history_mut(&mut self, source: FileSource) -> &mut DirectoryHistory {
+        match source {
+            FileSource::Local => &mut self.local_history,
+            FileSource::Remote => &mut self.remote_history,
+        }
+    }
+
+    fn fallback_mut(&mut self, source: FileSource) -> &mut Option<String> {
+        match source {
+            FileSource::Local => &mut self.local_fallback,
+            FileSource::Remote => &mut self.remote_fallback,
+        }
+    }
+
+    fn notice_slot_mut(&mut self, source: FileSource) -> &mut Option<String> {
+        match source {
+            FileSource::Local => &mut self.local_notice,
+            FileSource::Remote => &mut self.remote_notice,
+        }
+    }
+
+    fn notice(&self, source: FileSource) -> Option<&str> {
+        match source {
+            FileSource::Local => self.local_notice.as_deref(),
+            FileSource::Remote => self.remote_notice.as_deref(),
+        }
+    }
+
+    /// A hand-picked directory ends any pending history move and clears the fallback
+    /// notice; a failed startup directory is news only until the user moves on.
+    fn prepare_navigation(&mut self, source: FileSource) {
+        self.history_mut(source).cancel_pending();
+        *self.notice_slot_mut(source) = None;
+        *self.fallback_mut(source) = None;
+    }
 }
 
 /// Process-global monotonic counter for extended SFTP file operation request IDs so
@@ -373,6 +567,10 @@ pub struct FileViews {
     default_local_show_hidden: bool,
     default_remote_show_hidden: bool,
     pending_ops: Vec<(SessionId, FileSource, FileOpResponse)>,
+    /// Last local directory remembered for each saved host id (R4, device-local).
+    remembered_local: BTreeMap<String, String>,
+    /// Last remote directory remembered for each saved host id (R4, device-local).
+    remembered_remote: BTreeMap<String, String>,
 }
 
 impl Default for FileViews {
@@ -382,6 +580,8 @@ impl Default for FileViews {
             default_local_show_hidden: true,
             default_remote_show_hidden: true,
             pending_ops: Vec::new(),
+            remembered_local: BTreeMap::new(),
+            remembered_remote: BTreeMap::new(),
         }
     }
 }
@@ -440,8 +640,75 @@ impl FileViews {
                 remote_rows: Default::default(),
                 local_pending: VecDeque::new(),
                 remote_pending: VecDeque::new(),
+                host_key: None,
+                remote_start: None,
+                remembered_local: None,
+                remembered_remote: None,
+                local_history: DirectoryHistory::default(),
+                remote_history: DirectoryHistory::default(),
+                local_fallback: None,
+                remote_fallback: None,
+                local_notice: None,
+                remote_notice: None,
             },
         );
+    }
+
+    /// Binds a session to its saved host and its remembered/start folder (R4).
+    ///
+    /// Remembered directories stay device-local; the start folder is the host's own
+    /// optional preference. A blank start folder is no preference at all.
+    pub fn configure_host(
+        &mut self,
+        session: SessionId,
+        host_key: Option<String>,
+        remote_start: Option<String>,
+    ) {
+        let remembered_local = host_key
+            .as_ref()
+            .and_then(|key| self.remembered_local.get(key).cloned());
+        let remembered_remote = host_key
+            .as_ref()
+            .and_then(|key| self.remembered_remote.get(key).cloned());
+        let Some(files) = self.sessions.get_mut(&session) else {
+            return;
+        };
+        files.host_key = host_key;
+        files.remote_start = remote_start
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        files.remembered_local = remembered_local;
+        files.remembered_remote = remembered_remote;
+    }
+
+    /// Replaces the remembered directory maps loaded from this device's preferences (R4).
+    pub fn set_remembered_directories(
+        &mut self,
+        local: BTreeMap<String, String>,
+        remote: BTreeMap<String, String>,
+    ) {
+        self.remembered_local = local;
+        self.remembered_remote = remote;
+        let local = &self.remembered_local;
+        let remote = &self.remembered_remote;
+        for files in self.sessions.values_mut() {
+            if let Some(key) = &files.host_key {
+                files.remembered_local = local.get(key).cloned();
+                files.remembered_remote = remote.get(key).cloned();
+            }
+        }
+    }
+
+    /// Last local directories remembered per saved host, for preferences (R4).
+    #[must_use]
+    pub fn remembered_local_directories(&self) -> &BTreeMap<String, String> {
+        &self.remembered_local
+    }
+
+    /// Last remote directories remembered per saved host, for preferences (R4).
+    #[must_use]
+    pub fn remembered_remote_directories(&self) -> &BTreeMap<String, String> {
+        &self.remembered_remote
     }
 
     /// Replaces the local channel, for a test or a capture that scripts this computer.
@@ -737,7 +1004,8 @@ impl FileViews {
         let Some(listing) = browser.state().listing() else {
             return Default::default();
         };
-        cache.rows(listing.entries(), sort, filter, hidden)
+        let has_parent = parent_path(listing.path()).is_some();
+        cache.rows(listing.entries(), sort, filter, hidden, has_parent)
     }
 
     /// Number of visible entries and total entries, including hidden files.
@@ -944,20 +1212,37 @@ impl FileViews {
         if !files.open {
             files.open = true;
             files.deferred_follow = false;
-            let remote = &mut files.remote_browser;
+            files.local_fallback = None;
+            files.remote_fallback = None;
+            files.local_notice = None;
+            files.remote_notice = None;
             let request = if let Some(path) = files.reported.clone().filter(|_| files.follow) {
                 files.follow_target = Some(path.clone());
                 files.note = FollowNote::Following { path: path.clone() };
-                remote.begin_list(path)
-            } else if let Some(path) = &files.last_good {
-                remote.begin_list(path)
+                files.remote_browser.begin_list(path)
+            } else if let Some(path) = files
+                .last_good
+                .clone()
+                .or_else(|| files.remembered_remote.clone())
+                .or_else(|| files.remote_start.clone())
+            {
+                // The remembered or configured start folder is tried before the login
+                // directory; an unreadable one falls back with a notice below.
+                files.remote_fallback = Some(path.clone());
+                files.remote_browser.begin_list(path)
             } else {
-                remote.begin_home()
+                files.remote_browser.begin_home()
             };
             let _ = deliver(files, FileSource::Remote, request);
-            let request = match &files.local_last_good {
-                Some(path) => files.local_browser.begin_list(path),
-                None => files.local_browser.begin_home(),
+            let request = if let Some(path) = files
+                .local_last_good
+                .clone()
+                .or_else(|| files.remembered_local.clone())
+            {
+                files.local_fallback = Some(path.clone());
+                files.local_browser.begin_list(path)
+            } else {
+                files.local_browser.begin_home()
             };
             let _ = deliver(files, FileSource::Local, request);
         }
@@ -985,11 +1270,19 @@ impl FileViews {
         files.follow = false;
         files.follow_target = None;
         files.note = FollowNote::Manual;
+        files.prepare_navigation(FileSource::Remote);
+        files.prepare_navigation(FileSource::Local);
         let remote_req = files.remote_browser.begin_list(path);
         let remote_sent = deliver(files, FileSource::Remote, remote_req);
-        let local_req = match &files.local_last_good {
-            Some(local_path) => files.local_browser.begin_list(local_path),
-            None => files.local_browser.begin_home(),
+        let local_req = if let Some(local_path) = files
+            .local_last_good
+            .clone()
+            .or_else(|| files.remembered_local.clone())
+        {
+            files.local_fallback = Some(local_path.clone());
+            files.local_browser.begin_list(local_path)
+        } else {
+            files.local_browser.begin_home()
         };
         let _ = deliver(files, FileSource::Local, local_req);
         remote_sent
@@ -1015,6 +1308,12 @@ impl FileViews {
             files.local_rows.invalidate();
             files.local_pending.clear();
             files.remote_pending.clear();
+            files.local_history.cancel_pending();
+            files.remote_history.cancel_pending();
+            files.local_fallback = None;
+            files.remote_fallback = None;
+            files.local_notice = None;
+            files.remote_notice = None;
         }
     }
 
@@ -1042,6 +1341,9 @@ impl FileViews {
         // is no parent to ask for - is not the user choosing a directory, so following
         // stays on. Turning it off there would leave the switch saying the user took
         // over while nothing moved (R15).
+        if let Some(files) = self.sessions.get_mut(&session) {
+            files.prepare_navigation(source);
+        }
         let moved = self.ask_in(session, source, |browser| browser.up());
         if moved {
             self.stop_following(session, source);
@@ -1059,10 +1361,88 @@ impl FileViews {
         self.ask_in(session, source, |browser| Some(browser.refresh()))
     }
 
+    /// Whether one column can step back to a directory it visited before (R4).
+    #[must_use]
+    pub fn can_back_in(&self, session: SessionId, source: FileSource) -> bool {
+        self.sessions
+            .get(&session)
+            .is_some_and(|files| files.open && files.history(source).can_back())
+    }
+
+    /// Whether one column can step forward again after going back (R4).
+    #[must_use]
+    pub fn can_forward_in(&self, session: SessionId, source: FileSource) -> bool {
+        self.sessions
+            .get(&session)
+            .is_some_and(|files| files.open && files.history(source).can_forward())
+    }
+
+    /// The directories one column visited recently, newest first (R4).
+    #[must_use]
+    pub fn recent_in(&self, session: SessionId, source: FileSource) -> Vec<String> {
+        self.sessions
+            .get(&session)
+            .filter(|files| files.open)
+            .map(|files| files.history(source).recent.clone())
+            .unwrap_or_default()
+    }
+
+    /// A directory that could not be opened as the remembered or start folder, when
+    /// the column fell back to its default folder (R4).
+    #[must_use]
+    pub fn directory_notice(&self, session: SessionId, source: FileSource) -> Option<&str> {
+        self.sessions
+            .get(&session)
+            .filter(|files| files.open)
+            .and_then(|files| files.notice(source))
+    }
+
+    /// Steps one column back to the previous directory it really listed (R4).
+    pub fn back_in(&mut self, session: SessionId, source: FileSource) -> bool {
+        self.history_move(session, source, true)
+    }
+
+    /// Steps one column forward again after going back (R4).
+    pub fn forward_in(&mut self, session: SessionId, source: FileSource) -> bool {
+        self.history_move(session, source, false)
+    }
+
+    fn history_move(&mut self, session: SessionId, source: FileSource, back: bool) -> bool {
+        let Some(files) = self.sessions.get_mut(&session) else {
+            return false;
+        };
+        if !files.open {
+            return false;
+        }
+        let target = if back {
+            files.history_mut(source).request_back()
+        } else {
+            files.history_mut(source).request_forward()
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        *files.notice_slot_mut(source) = None;
+        *files.fallback_mut(source) = None;
+        let Some(browser) = side_mut(files, source) else {
+            files.history_mut(source).cancel_pending();
+            return false;
+        };
+        let request = browser.begin_list(target);
+        let sent = deliver(files, source, request);
+        if !sent {
+            files.history_mut(source).cancel_pending();
+        }
+        sent
+    }
+
     /// A missing root has no parent to go up to. Ask the channel for its own
     /// home directory, without guessing a local or remote login path.
     pub fn home_in(&mut self, session: SessionId, source: FileSource) {
         self.stop_following(session, source);
+        if let Some(files) = self.sessions.get_mut(&session) {
+            files.prepare_navigation(source);
+        }
         self.ask_in(session, source, |browser| Some(browser.begin_home()));
     }
 
@@ -1211,6 +1591,11 @@ impl FileViews {
     ///
     /// Opening a row is browsing by hand, so the remote side stops following (R15).
     pub fn enter_in(&mut self, session: SessionId, source: FileSource, name: &str) -> bool {
+        if name != PARENT_NAME
+            && let Some(files) = self.sessions.get_mut(&session)
+        {
+            files.prepare_navigation(source);
+        }
         // Only a row this source really opened is browsing by hand: a click on a file,
         // or on a folder that is no longer there, must not stop following either.
         let opened = self.ask_in(session, source, |browser| browser.open(name));
@@ -1226,6 +1611,9 @@ impl FileViews {
     /// reverses, so a breadcrumb cannot point the remote browser at a local disk.
     pub fn list_at(&mut self, session: SessionId, source: FileSource, path: &str) -> bool {
         self.stop_following(session, source);
+        if let Some(files) = self.sessions.get_mut(&session) {
+            files.prepare_navigation(source);
+        }
         self.ask_in(session, source, |browser| Some(browser.begin_list(path)))
     }
 
@@ -1473,12 +1861,25 @@ impl FileViews {
     /// a cancelled bookmark until that action has released the row.
     pub fn pump_preserving(&mut self, in_use: impl Fn(SessionId, FileSource) -> bool) -> bool {
         let mut changed = false;
+        let mut remembered_updates: Vec<(String, FileSource, String)> = Vec::new();
         for (&session_id, files) in &mut self.sessions {
-            if pump_side(files, FileSource::Remote) {
+            let remote = pump_side(files, FileSource::Remote);
+            if remote.changed {
                 changed = true;
             }
-            if pump_side(files, FileSource::Local) {
+            if let Some((source, path)) = remote.remembered
+                && let Some(key) = files.host_key.clone()
+            {
+                remembered_updates.push((key, source, path));
+            }
+            let local = pump_side(files, FileSource::Local);
+            if local.changed {
                 changed = true;
+            }
+            if let Some((source, path)) = local.remembered
+                && let Some(key) = files.host_key.clone()
+            {
+                remembered_updates.push((key, source, path));
             }
             for response in files.remote.drain_ops() {
                 self.pending_ops
@@ -1507,6 +1908,16 @@ impl FileViews {
             for source in [FileSource::Remote, FileSource::Local] {
                 if !in_use(session_id, source) {
                     files.flush_bookmark_refresh(source);
+                }
+            }
+        }
+        for (key, source, path) in remembered_updates {
+            match source {
+                FileSource::Local => {
+                    self.remembered_local.insert(key, path);
+                }
+                FileSource::Remote => {
+                    self.remembered_remote.insert(key, path);
                 }
             }
         }
@@ -1612,13 +2023,21 @@ fn side_mut(files: &mut SessionFiles, source: FileSource) -> Option<&mut FileBro
     })
 }
 
+/// What one source's answers changed, and the directory to remember for its host.
+#[derive(Default)]
+struct PumpedSide {
+    changed: bool,
+    remembered: Option<(FileSource, String)>,
+}
+
 /// Applies one source's answers and, after a change, asks that source to list again.
-fn pump_side(files: &mut SessionFiles, source: FileSource) -> bool {
+fn pump_side(files: &mut SessionFiles, source: FileSource) -> PumpedSide {
     let responses = match source {
         FileSource::Local => files.local.drain(),
         FileSource::Remote => files.remote.drain(),
     };
     let mut changed = false;
+    let mut remembered = None;
     for response in responses {
         if source == FileSource::Remote && files.search_response(&response) {
             changed = true;
@@ -1636,6 +2055,31 @@ fn pump_side(files: &mut SessionFiles, source: FileSource) -> bool {
         }
         changed = true;
         reconcile_selection(files, source);
+        let landed = side_mut(files, source).map(|browser| match browser.state() {
+            BrowseState::Ready(listing) => Ok(listing.path().to_owned()),
+            BrowseState::Failed(_) => Err(browser.path().map(str::to_owned)),
+            BrowseState::Loading => Ok(String::new()),
+        });
+        match landed {
+            Some(Ok(path)) if !path.is_empty() => {
+                files.history_mut(source).observe_success(&path);
+                *files.fallback_mut(source) = None;
+                remembered = Some((source, path));
+            }
+            Some(Err(Some(path))) => {
+                files.history_mut(source).observe_failure(&path);
+                let pending = files.fallback_mut(source).take();
+                if pending.as_deref() == Some(path.as_str()) {
+                    *files.notice_slot_mut(source) = Some(path);
+                    let request = side_mut(files, source).map(|browser| browser.begin_home());
+                    if let Some(request) = request {
+                        deliver(files, source, request);
+                    }
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
         if source == FileSource::Remote {
             files.resolve_reveal(number);
         }
@@ -1647,7 +2091,10 @@ fn pump_side(files: &mut SessionFiles, source: FileSource) -> bool {
             deliver(files, source, refreshed);
         }
     }
-    changed
+    PumpedSide {
+        changed,
+        remembered,
+    }
 }
 
 /// Drops the marks of entries the latest listing no longer contains (R14).
@@ -1692,7 +2139,11 @@ fn reconcile_selection(files: &mut SessionFiles, source: FileSource) {
         pending.clear();
     }
     *last = Some(path.to_owned());
-    if selected
+    if selected.as_deref() == Some(PARENT_NAME) {
+        if parent_path(path).is_none() {
+            *selected = None;
+        }
+    } else if selected
         .as_deref()
         .is_some_and(|name| browser.entry(name).is_none())
     {
@@ -3626,6 +4077,155 @@ mod tests {
             views.browser(session).and_then(FileBrowser::path),
             Some("/etc"),
             "a late listing for a directory the user left changes nothing"
+        );
+
+        // The first drawn row is the synthetic parent, and history steps only through
+        // directories the server really listed (R4).
+        let rows = views.rows(session, FileSource::Remote);
+        assert_eq!(rows.row_count(), 2);
+        assert!(rows.row(0).is_some_and(FileRow::is_parent));
+        assert_eq!(rows.row(1).map(FileRow::name), Some("hosts"));
+        assert!(views.list_at(session, FileSource::Remote, "/home"));
+        let request = match channel.requests().last() {
+            Some(BrowseRequest::List { request, path, .. }) => {
+                assert_eq!(path, "/home");
+                *request
+            }
+            other => panic!("a listing was asked for, got {other:?}"),
+        };
+        channel.reply(request, "/home", &[("web", FileKind::Directory)]);
+        views.pump();
+        assert_eq!(
+            views.browser(session).and_then(FileBrowser::path),
+            Some("/home")
+        );
+        assert_eq!(
+            views.recent_in(session, FileSource::Remote),
+            vec![
+                "/home".to_owned(),
+                "/etc".to_owned(),
+                "/home/deploy".to_owned(),
+            ]
+        );
+        assert!(views.can_back_in(session, FileSource::Remote));
+        assert!(!views.can_forward_in(session, FileSource::Remote));
+        assert!(views.back_in(session, FileSource::Remote));
+        let request = match channel.requests().last() {
+            Some(BrowseRequest::List { request, path, .. }) => {
+                assert_eq!(path, "/etc");
+                *request
+            }
+            other => panic!("back asked for /etc, got {other:?}"),
+        };
+        channel.reply(request, "/etc", &[("hosts", FileKind::File)]);
+        views.pump();
+        assert!(views.can_forward_in(session, FileSource::Remote));
+        assert!(views.forward_in(session, FileSource::Remote));
+        let request = match channel.requests().last() {
+            Some(BrowseRequest::List { request, path, .. }) => {
+                assert_eq!(path, "/home");
+                *request
+            }
+            other => panic!("forward asked for /home, got {other:?}"),
+        };
+        // A failed history move restores the stacks instead of forgetting a directory.
+        channel
+            .0
+            .lock()
+            .expect("a free lock")
+            .answers
+            .push(BrowseResponse::Failed {
+                request,
+                failure: BrowseFailure::NotFound {
+                    path: "/home".to_owned(),
+                },
+            });
+        views.pump();
+        assert!(views.can_forward_in(session, FileSource::Remote));
+        assert!(views.can_back_in(session, FileSource::Remote));
+
+        // A host's configured SFTP start folder is tried first; an unreadable one falls
+        // back to the login directory with a notice, and the remembered directory follows
+        // the host to its next session (R4).
+        let second = SessionId::new();
+        let remote = FakeChannel::accepting();
+        let mut host_views = FileViews::new();
+        host_views.attach(
+            second,
+            "web",
+            "deploy@10.0.0.7:22",
+            Box::new(remote.clone()),
+        );
+        host_views.configure_host(
+            second,
+            Some("host-one".to_owned()),
+            Some("/start".to_owned()),
+        );
+        assert!(host_views.open(second));
+        let request = match remote.requests().last() {
+            Some(BrowseRequest::List { request, path, .. }) => {
+                assert_eq!(path, "/start");
+                *request
+            }
+            other => panic!("the start folder was asked for, got {other:?}"),
+        };
+        remote
+            .0
+            .lock()
+            .expect("a free lock")
+            .answers
+            .push(BrowseResponse::Failed {
+                request,
+                failure: BrowseFailure::NotFound {
+                    path: "/start".to_owned(),
+                },
+            });
+        host_views.pump();
+        assert_eq!(
+            host_views.directory_notice(second, FileSource::Remote),
+            Some("/start")
+        );
+        let request = match remote.requests().last() {
+            Some(BrowseRequest::Home { request }) => *request,
+            other => panic!("the fallback asked for home, got {other:?}"),
+        };
+        remote.reply(request, "/home/ops", &[("logs", FileKind::Directory)]);
+        host_views.pump();
+        assert_eq!(
+            host_views.browser(second).and_then(FileBrowser::path),
+            Some("/home/ops")
+        );
+        assert_eq!(
+            host_views.remembered_remote_directories().get("host-one"),
+            Some(&"/home/ops".to_owned())
+        );
+
+        let third = SessionId::new();
+        let next = FakeChannel::accepting();
+        let mut next_views = FileViews::new();
+        next_views.set_remembered_directories(
+            host_views.remembered_local_directories().clone(),
+            host_views.remembered_remote_directories().clone(),
+        );
+        next_views.attach(third, "web", "deploy@10.0.0.7:22", Box::new(next.clone()));
+        next_views.configure_host(
+            third,
+            Some("host-one".to_owned()),
+            Some("/start".to_owned()),
+        );
+        assert!(next_views.open(third));
+        let request = match next.requests().last() {
+            Some(BrowseRequest::List { request, path, .. }) => {
+                assert_eq!(path, "/home/ops");
+                *request
+            }
+            other => panic!("the remembered folder was asked for, got {other:?}"),
+        };
+        next.reply(request, "/home/ops", &[("logs", FileKind::Directory)]);
+        next_views.pump();
+        assert_eq!(
+            next_views.browser(third).and_then(FileBrowser::path),
+            Some("/home/ops")
         );
     }
 }

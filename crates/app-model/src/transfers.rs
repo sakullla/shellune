@@ -1348,6 +1348,38 @@ mod tests {
             views.get(id).is_some_and(|task| !task.state().is_success()),
             "keeping the existing file never looks like a finished transfer"
         );
+
+        // Keep both is a decision like any other answer, and the reported sizes and
+        // times travel with the task for the conflict dialog (R4).
+        let second = views
+            .upload(session, "C:/work/report-2.txt", Some("/home/deploy"))
+            .expect("the second upload starts");
+        channel.push(TransferEvent::target_exists_with(
+            second,
+            Some(1200),
+            Some(1_700_000_200),
+            Some(800),
+            Some(1_700_000_100),
+        ));
+        views.pump();
+        let task = views.get(second).expect("the second task is listed");
+        assert_eq!(task.conflict_existing_size(), Some(800));
+        assert_eq!(task.conflict_existing_modified(), Some(1_700_000_100));
+        assert_eq!(task.conflict_source_modified(), Some(1_700_000_200));
+        assert!(views.decide(second, OverwriteChoice::Rename));
+        assert_eq!(
+            channel.commands().last(),
+            Some(&TransferCommand::Decide {
+                transfer: second,
+                choice: OverwriteChoice::Rename,
+            })
+        );
+        assert_eq!(
+            views
+                .get(second)
+                .and_then(|task| views.pending_decision(task)),
+            Some(OverwriteChoice::Rename)
+        );
     }
 
     #[test]
