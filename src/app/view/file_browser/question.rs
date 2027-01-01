@@ -195,14 +195,33 @@ impl ShelluneView {
             _ => {
                 if let Some(directory) = dialog.mutation_directory() {
                     let path = match dialog {
-                        FilesDialog::Rename { from: name, .. }
-                        | FilesDialog::SetPermissions { name, .. } => join_path(directory, name),
+                        FilesDialog::Rename { from: name, .. } => join_path(directory, name),
+                        FilesDialog::SetPermissions { targets, .. } if targets.len() == 1 => {
+                            join_path(directory, &targets[0].name)
+                        }
                         _ => directory.to_owned(),
                     };
                     rows.push((
                         Vec::new(),
                         self.files_path_summary(display_path(source, &path)),
                     ));
+                    if let FilesDialog::SetPermissions { targets, .. } = dialog
+                        && targets.len() > 1
+                    {
+                        let label = copy::fill(
+                            strings.files_chmod_many_target,
+                            &[("count", &targets.len().to_string())],
+                        );
+                        rows.push((
+                            Vec::new(),
+                            div()
+                                .flex_none()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .debug_selector(|| "files.question.chmod.many".to_owned())
+                                .child(SharedString::from(label)),
+                        ));
+                    }
                 }
                 let label = match dialog {
                     FilesDialog::NewDirectory { .. } => strings.files_new_placeholder,
@@ -213,10 +232,14 @@ impl ShelluneView {
                 };
                 self.files_input_row(false, label, &mut rows);
                 if let FilesDialog::SetPermissions {
-                    source, kind, text, ..
+                    source,
+                    targets,
+                    text,
+                    ..
                 } = dialog
                 {
                     let local_unavailable = *source == FileSource::Local && !cfg!(unix);
+                    let has_folder = targets.iter().any(PermissionTarget::is_folder);
                     if local_unavailable {
                         rows.push((
                             Vec::new(),
@@ -283,7 +306,7 @@ impl ShelluneView {
                                 .child(SharedString::from(preview)),
                         ));
                     }
-                    if *kind == FileKind::Directory && !local_unavailable {
+                    if has_folder && !local_unavailable {
                         rows.push((
                             vec![FilesStop::QuestionRecursive],
                             div().flex_none().child(

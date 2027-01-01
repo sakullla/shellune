@@ -508,12 +508,23 @@ impl ShelluneView {
                     }),
                 )));
                 let chmod = name.clone();
+                let in_batch = self.files_row_in_batch(id, source, &name);
                 lines.push(Some((
-                    strings.files_chmod,
+                    if in_batch {
+                        strings.files_chmod_marked
+                    } else {
+                        strings.files_chmod
+                    },
                     Icon::Lock,
                     false,
                     "files.menu.chmod",
-                    Box::new(move |view, _window, cx| view.files_ask_chmod(id, source, &chmod, cx)),
+                    Box::new(move |view, _window, cx| {
+                        if in_batch {
+                            view.files_ask_chmod_marked(id, source, cx);
+                        } else {
+                            view.files_ask_chmod(id, source, &chmod, cx);
+                        }
+                    }),
                 )));
                 let copied = name.clone();
                 lines.push(Some((

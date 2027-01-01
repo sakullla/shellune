@@ -1817,14 +1817,14 @@ async fn answer(
             Ok(Answer::Changed(delete(sftp, path, kind).await))
         }
         BrowseRequest::SetPermissions {
-            path,
+            paths,
             mode,
             recursive,
             ..
         } => {
             let sftp = open_session(session, commands).await?;
             Ok(Answer::Changed(
-                set_permissions(sftp, path, mode, recursive).await,
+                set_permissions(sftp, paths, mode, recursive).await,
             ))
         }
     };
@@ -1909,20 +1909,20 @@ async fn rename(session: &SftpSession, from: String, to: String) -> MutationOutc
     }
 }
 
-/// Changes POSIX permissions on one remote entry, or on a directory and everything
-/// inside it when `recursive` is set.
+/// Changes POSIX permissions on remote entries, and on each directory's contents when
+/// `recursive` is set.
 ///
 /// Every path that was reached is reported: a directory whose contents could not be
 /// read, and each entry whose `setstat` the server refused, keep their own reason so a
-/// partly applied change is visible instead of being reported as done.
+/// partly applied batch is visible instead of being reported as done.
 async fn set_permissions(
     session: &SftpSession,
-    path: String,
+    paths: Vec<String>,
     mode: u32,
     recursive: bool,
 ) -> MutationOutcome {
     let action = MutationAction::SetPermissions {
-        path: path.clone(),
+        paths: paths.clone(),
         mode,
         recursive,
     };
@@ -1934,12 +1934,22 @@ async fn set_permissions(
             },
         );
     }
-    let (targets, mut steps) = if recursive {
-        permission_targets(session, path).await
-    } else {
-        (vec![path], Vec::new())
-    };
+    let mut steps = Vec::new();
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for path in paths {
+        if recursive {
+            let (found, mut failures) = permission_targets(session, path).await;
+            steps.append(&mut failures);
+            targets.extend(found);
+        } else {
+            targets.push(path);
+        }
+    }
     for target in targets {
+        if !seen.insert(target.clone()) {
+            continue;
+        }
         let attrs = FileAttributes {
             permissions: Some(mode),
             ..FileAttributes::empty()
@@ -2494,7 +2504,7 @@ mod tests {
         // A recursive chmod says it reaches the directory's contents.
         assert!(
             MutationAction::SetPermissions {
-                path: "/tmp/tree".to_owned(),
+                paths: vec!["/tmp/tree".to_owned(), "/tmp/file".to_owned()],
                 mode: 0o750,
                 recursive: true,
             }
@@ -2502,7 +2512,7 @@ mod tests {
         );
         assert!(
             !MutationAction::SetPermissions {
-                path: "/tmp/tree".to_owned(),
+                paths: vec!["/tmp/tree".to_owned()],
                 mode: 0o750,
                 recursive: false,
             }

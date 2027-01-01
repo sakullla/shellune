@@ -547,12 +547,12 @@ pub enum BrowseRequest {
         /// What the entry is, as the listing reported it.
         kind: FileKind,
     },
-    /// Change POSIX permissions of one entry of the directory on screen.
+    /// Change POSIX permissions of entries of the directory on screen.
     SetPermissions {
         /// Request number the answer must carry.
         request: u64,
-        /// The full path whose permissions are changed.
-        path: String,
+        /// The full paths whose permissions are changed.
+        paths: Vec<String>,
         /// POSIX permission bits (`0o0000..=0o7777`).
         mode: u32,
         /// Whether a directory's entries are changed with it.
@@ -623,10 +623,10 @@ pub enum MutationAction {
         /// What the entry was, as the listing reported it.
         kind: FileKind,
     },
-    /// Change POSIX permissions of one entry.
+    /// Change POSIX permissions of one or more entries.
     SetPermissions {
-        /// The full path whose permissions are changed.
-        path: String,
+        /// The full paths whose permissions are changed.
+        paths: Vec<String>,
         /// POSIX permission bits (`0o0000..=0o7777`).
         mode: u32,
         /// Whether a directory's entries are changed with it.
@@ -636,12 +636,14 @@ pub enum MutationAction {
 
 impl MutationAction {
     /// The path the change is about: what is created, renamed, deleted or modified.
+    ///
+    /// A batch permissions change names several paths; its first path is returned here
+    /// and [`MutationOutcome`] carries the full list in its steps.
     #[must_use]
     pub fn target(&self) -> &str {
         match self {
-            Self::CreateDirectory { path }
-            | Self::Delete { path, .. }
-            | Self::SetPermissions { path, .. } => path,
+            Self::CreateDirectory { path } | Self::Delete { path, .. } => path,
+            Self::SetPermissions { paths, .. } => paths.first().map_or("", String::as_str),
             Self::Rename { from, .. } => from,
         }
     }
@@ -796,20 +798,24 @@ impl MutationOutcome {
 impl std::fmt::Display for MutationOutcome {
     /// One line about the whole change; the steps carry the details.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let target = match &self.action {
+            MutationAction::SetPermissions { paths, .. } if paths.len() > 1 => {
+                format!("{} paths", paths.len())
+            }
+            other => other.target().to_owned(),
+        };
         if self.succeeded() {
             return write!(
                 formatter,
-                "{} changed {} path(s) on the server",
-                self.action.target(),
+                "{target} changed {} path(s) on the server",
                 self.steps.len()
             );
         }
         write!(
             formatter,
-            "{} of {} path(s) under {} were not changed",
+            "{} of {} path(s) under {target} were not changed",
             self.refused_paths(),
-            self.steps.len(),
-            self.action.target()
+            self.steps.len()
         )?;
         if let Some(failure) = self.first_failure() {
             write!(formatter, ": {failure}")?;
@@ -1177,6 +1183,20 @@ impl FileBrowser {
         mode: u32,
         recursive: bool,
     ) -> Result<BrowseRequest, NameProblem> {
+        self.set_permissions_many(&[name.to_owned()], mode, recursive)
+    }
+
+    /// Asks to change POSIX permissions of several entries of the directory on screen in
+    /// one request, and of each directory's contents too when `recursive` is set.
+    ///
+    /// Every name is checked against the listing on screen before anything is sent, so
+    /// the request can only name entries the user really saw.
+    pub fn set_permissions_many(
+        &mut self,
+        names: &[String],
+        mode: u32,
+        recursive: bool,
+    ) -> Result<BrowseRequest, NameProblem> {
         let directory = self
             .current_directory()
             .ok_or(NameProblem::NoDirectory)?
@@ -1184,14 +1204,20 @@ impl FileBrowser {
         if mode > 0o7777 {
             return Err(NameProblem::InvalidPermissions);
         }
-        let entry = self.entry(name).ok_or(NameProblem::Missing)?;
-        let path = join_path(&directory, entry.name());
+        if names.is_empty() {
+            return Err(NameProblem::Missing);
+        }
+        let mut paths = Vec::with_capacity(names.len());
+        for name in names {
+            let entry = self.entry(name).ok_or(NameProblem::Missing)?;
+            paths.push(join_path(&directory, entry.name()));
+        }
         let request = self.take_number();
         self.outcome = None;
         self.changing = true;
         Ok(BrowseRequest::SetPermissions {
             request,
-            path,
+            paths,
             mode,
             recursive,
         })
@@ -1429,19 +1455,38 @@ mod tests {
         let sent = browser.create_directory("logs").expect("a free name");
         assert_eq!(sent.request(), 2);
         assert!(browser.last_outcome().is_none(), "nothing was changed");
-        // A recursive permissions change carries the explicit choice with the request.
+        // A recursive permissions change carries the explicit choice with the request,
+        // and a batch names every checked entry in one request.
         assert_eq!(
             browser.set_permissions_recursive("docs", 0o750, true),
             Ok(BrowseRequest::SetPermissions {
                 request: 3,
-                path: "/home/deploy/docs".to_owned(),
+                paths: vec!["/home/deploy/docs".to_owned()],
                 mode: 0o750,
                 recursive: true,
             })
         );
+        assert_eq!(
+            browser
+                .set_permissions_many(&["docs".to_owned(), "notes.txt".to_owned()], 0o640, true,),
+            Ok(BrowseRequest::SetPermissions {
+                request: 4,
+                paths: vec![
+                    "/home/deploy/docs".to_owned(),
+                    "/home/deploy/notes.txt".to_owned()
+                ],
+                mode: 0o640,
+                recursive: true,
+            })
+        );
+        assert_eq!(
+            browser.set_permissions_many(&["missing".to_owned()], 0o640, false),
+            Err(NameProblem::Missing),
+            "a batch cannot name an entry the listing does not have"
+        );
         assert!(
             MutationAction::SetPermissions {
-                path: "/home/deploy/docs".to_owned(),
+                paths: vec!["/home/deploy/docs".to_owned()],
                 mode: 0o750,
                 recursive: true,
             }
@@ -1450,7 +1495,7 @@ mod tests {
         );
         assert!(
             !MutationAction::SetPermissions {
-                path: "/home/deploy/docs".to_owned(),
+                paths: vec!["/home/deploy/docs".to_owned()],
                 mode: 0o750,
                 recursive: false,
             }

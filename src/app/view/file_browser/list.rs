@@ -656,6 +656,7 @@ impl ShelluneView {
         let count = self.files.marked(id, source).len().to_string();
         let selected = copy::fill(strings.files_marked_count, &[("count", &count)]);
         let copy_paths = copy::fill(strings.files_copy_selected, &[("count", &count)]);
+        let chmod = copy::fill(strings.files_chmod_selected, &[("count", &count)]);
         let delete = copy::fill(strings.files_delete_selected, &[("count", &count)]);
         let selector = files_element_id(source, "selection");
         let count_id = files_element_id(source, "selection.count");
@@ -686,6 +687,7 @@ impl ShelluneView {
                 &[("count", &count)],
             ))))
         };
+        let chmod_id = files_element_id(source, "mark.chmod");
         let copy_id = files_element_id(source, "mark.copy");
         let delete_id = files_element_id(source, "mark.delete");
         div()
@@ -712,6 +714,15 @@ impl ShelluneView {
                     .child(SharedString::from(selected)),
             )
             .child(transfer)
+            .child(
+                components::icon_only_button(Icon::Lock, metrics)
+                    .id(chmod_id.clone())
+                    .debug_selector(move || chmod_id.to_string())
+                    .tooltip(components::tooltip(SharedString::from(chmod)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.files_ask_chmod_marked(id, source, cx)
+                    })),
+            )
             .child(
                 components::icon_only_button(Icon::Copy, metrics)
                     .id(copy_id.clone())

@@ -802,6 +802,12 @@ pub struct Strings {
     pub files_delete_selected: &'static str,
     /// Menu line that deletes the whole marked batch, said where the row is right-clicked.
     pub files_delete_marked: &'static str,
+    /// Button that changes permissions of every marked entry. The count is filled in.
+    pub files_chmod_selected: &'static str,
+    /// Menu line that changes permissions of the whole marked batch.
+    pub files_chmod_marked: &'static str,
+    /// What a multi-entry permissions question is about. The count is filled in.
+    pub files_chmod_many_target: &'static str,
     /// Button that copies the paths of every marked entry. The count is filled in.
     pub files_copy_selected: &'static str,
     /// How the marks are made, said beside them.
@@ -1783,6 +1789,9 @@ pub static ENGLISH: Strings = Strings {
     files_download_selected: "Download {count}",
     files_delete_selected: "Delete {count}",
     files_delete_marked: "Delete the selection",
+    files_chmod_selected: "Permissions ({count})",
+    files_chmod_marked: "Change permissions of the selection",
+    files_chmod_many_target: "Change permissions of {count} selected entries",
     files_copy_selected: "Copy {count} paths",
     files_marked_hint: "Ctrl/⌘ + click toggles a row. Shift + click selects a range. Space marks the current item.",
     files_delete_many_note: "{files} file(s) and {folders} folder(s). A folder is deleted with everything inside it.",
@@ -2447,6 +2456,9 @@ pub static CHINESE: Strings = Strings {
     files_download_selected: "下载 {count} 项",
     files_delete_selected: "删除 {count} 项",
     files_delete_marked: "删除所选项目",
+    files_chmod_selected: "权限（{count} 项）",
+    files_chmod_marked: "修改所选项目的权限",
+    files_chmod_many_target: "修改所选的 {count} 项权限",
     files_copy_selected: "复制 {count} 条路径",
     files_marked_hint: "Ctrl 或 ⌘ 加单击可多选，Shift 加单击选择连续范围，空格切换当前项。",
     files_delete_many_note: "{files} 个文件，{folders} 个文件夹。文件夹会连同其中内容一起删除。",

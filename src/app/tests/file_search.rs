@@ -1111,11 +1111,11 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
     let chmod_request = match chmod {
         Some(BrowseRequest::SetPermissions {
             request,
-            path,
+            paths,
             mode,
             recursive,
         }) => {
-            assert_eq!(path, "/meta/docs");
+            assert_eq!(paths, ["/meta/docs"]);
             assert_eq!(mode, 0o555, "clicking owner write cleared that bit");
             assert!(recursive, "the recursive box travelled with the request");
             request
@@ -1124,7 +1124,7 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
     };
     let outcome = shellune_core::MutationOutcome::new(
         shellune_core::MutationAction::SetPermissions {
-            path: "/meta/docs".to_owned(),
+            paths: vec!["/meta/docs".to_owned()],
             mode: 0o555,
             recursive: true,
         },
@@ -1146,9 +1146,81 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
                 shellune_core::DirEntry::new("docs", Directory, None)
                     .unwrap()
                     .with_permissions(Some(0o555)),
+                shellune_core::DirEntry::new("a.txt", File, Some(2))
+                    .unwrap()
+                    .with_permissions(Some(0o600)),
             ],
         });
     pump_files(cx, &view);
+    redraw(cx);
+
+    // Marking several rows turns both the selection bar and the marked row's menu into
+    // one permissions question for the whole batch.
+    click(cx, "files.mark.0");
+    click(cx, "files.mark.1");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.mark.chmod").is_some());
+    right_click(cx, "files.row.0");
+    redraw(cx);
+    click(cx, "files.menu.chmod");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("files.question.chmod.many").is_some(),
+        "the marked row's menu asks about the whole selection"
+    );
+    click(cx, "files.question.cancel");
+    redraw(cx);
+    click(cx, "files.mark.chmod");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.question.chmod.many").is_some());
+    assert!(
+        cx.debug_bounds("files.question.recursive").is_some(),
+        "a marked folder makes the recursive choice available"
+    );
+    click(cx, "files.question.rwx.owner.write");
+    redraw(cx);
+    click(cx, "files.question.recursive");
+    redraw(cx);
+    click(cx, "files.question.confirm");
+    redraw(cx);
+    let batch_request = match remote.requests().last().cloned() {
+        Some(BrowseRequest::SetPermissions {
+            request,
+            paths,
+            mode,
+            recursive,
+        }) => {
+            assert_eq!(paths, ["/meta/docs", "/meta/a.txt"]);
+            assert_eq!(mode, 0o755, "the box and the mode agree for the batch");
+            assert!(recursive);
+            request
+        }
+        other => panic!("a batch permissions request was expected, got {other:?}"),
+    };
+    let batch_outcome = shellune_core::MutationOutcome::new(
+        shellune_core::MutationAction::SetPermissions {
+            paths: vec!["/meta/docs".to_owned(), "/meta/a.txt".to_owned()],
+            mode: 0o755,
+            recursive: true,
+        },
+        vec![
+            shellune_core::MutationStep::done("/meta/docs", None),
+            shellune_core::MutationStep::done("/meta/a.txt", None),
+        ],
+    );
+    remote.changed(batch_request, batch_outcome);
+    pump_files(cx, &view);
+    redraw(cx);
+    let batch_refresh = remote.requests().last().expect("refresh").request();
+    remote.reply(
+        batch_refresh,
+        "/meta",
+        &[("docs", Directory), ("a.txt", File)],
+    );
+    pump_files(cx, &view);
+    redraw(cx);
+    click(cx, "files.mark.clear");
+    redraw(cx);
     cx.update(|_, app| {
         view.update(app, |view, cx| {
             view.files_list_at_for_test(id, FileSource::Remote, "/home/deploy", cx);

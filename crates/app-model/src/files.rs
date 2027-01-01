@@ -1291,8 +1291,21 @@ impl FileViews {
         mode: u32,
         recursive: bool,
     ) -> Result<(), NameProblem> {
+        self.set_permissions_many_in(session, source, &[name.to_owned()], mode, recursive)
+    }
+
+    /// Asks one source to change POSIX permissions of several entries in one request,
+    /// and of each directory's contents when `recursive` is set.
+    pub fn set_permissions_many_in(
+        &mut self,
+        session: SessionId,
+        source: FileSource,
+        names: &[String],
+        mode: u32,
+        recursive: bool,
+    ) -> Result<(), NameProblem> {
         self.mutate_in(session, source, |browser| {
-            browser.set_permissions_recursive(name, mode, recursive)
+            browser.set_permissions_many(names, mode, recursive)
         })
     }
 
@@ -2058,13 +2071,13 @@ fn local_answer(request: &BrowseRequest) -> BrowseResponse {
             }
         }
         BrowseRequest::SetPermissions {
-            path,
+            paths,
             mode,
             recursive,
             ..
         } => BrowseResponse::Changed {
             request: number,
-            outcome: apply_local_permissions(path, *mode, *recursive),
+            outcome: apply_local_permissions(paths, *mode, *recursive),
         },
     }
 }
@@ -2281,9 +2294,9 @@ fn delete_local(path: &str, kind: FileKind) -> Result<(), BrowseFailure> {
     removed.map_err(|error| io_failure(error, path))
 }
 
-fn apply_local_permissions(path: &str, mode: u32, recursive: bool) -> MutationOutcome {
+fn apply_local_permissions(paths: &[String], mode: u32, recursive: bool) -> MutationOutcome {
     let action = MutationAction::SetPermissions {
-        path: path.to_owned(),
+        paths: paths.to_vec(),
         mode,
         recursive,
     };
@@ -2297,23 +2310,51 @@ fn apply_local_permissions(path: &str, mode: u32, recursive: bool) -> MutationOu
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, recursive);
-        return MutationOutcome::refused(
-            action,
-            BrowseFailure::Refused {
-                reason: "POSIX permissions are not supported on local files on this platform"
-                    .to_owned(),
-            },
-        );
+        let _ = recursive;
+        let reason = "POSIX permissions are not supported on local files on this platform";
+        let steps: Vec<MutationStep> = paths
+            .iter()
+            .map(|path| {
+                MutationStep::failed(
+                    path.clone(),
+                    None,
+                    BrowseFailure::Refused {
+                        reason: reason.to_owned(),
+                    },
+                )
+            })
+            .collect();
+        let steps = if steps.is_empty() {
+            vec![MutationStep::failed(
+                action.target().to_owned(),
+                None,
+                BrowseFailure::Refused {
+                    reason: "no path was reached".to_owned(),
+                },
+            )]
+        } else {
+            steps
+        };
+        return MutationOutcome::new(action, steps);
     }
     #[cfg(unix)]
     {
-        let (targets, mut steps) = if recursive {
-            local_permission_targets(path)
-        } else {
-            (vec![path.to_owned()], Vec::new())
-        };
+        let mut steps = Vec::new();
+        let mut targets = Vec::new();
+        for path in paths {
+            if recursive {
+                let (found, mut failures) = local_permission_targets(path);
+                steps.append(&mut failures);
+                targets.extend(found);
+            } else {
+                targets.push(path.clone());
+            }
+        }
+        let mut seen = HashSet::new();
         for target in targets {
+            if !seen.insert(target.clone()) {
+                continue;
+            }
             match set_local_permissions(&target, mode) {
                 Ok(()) => steps.push(MutationStep::done(target, None)),
                 Err(failure) => {
@@ -2323,7 +2364,7 @@ fn apply_local_permissions(path: &str, mode: u32, recursive: bool) -> MutationOu
         }
         if steps.is_empty() {
             steps.push(MutationStep::failed(
-                path.to_owned(),
+                paths.first().map_or("", String::as_str).to_owned(),
                 None,
                 BrowseFailure::Refused {
                     reason: "no path was reached".to_owned(),
@@ -2485,6 +2526,36 @@ impl DeleteTarget {
     }
 }
 
+/// One entry a permissions question is about (R14).
+///
+/// The name and kind travel together from the listing, so a batch states what it
+/// covers and a target that changed since the listing is refused before anything is
+/// sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionTarget {
+    /// The entry as the listing named it.
+    pub name: String,
+    /// What the entry is, as the listing reported it.
+    pub kind: FileKind,
+}
+
+impl PermissionTarget {
+    /// One entry of a listing.
+    #[must_use]
+    pub fn new(name: impl Into<String>, kind: FileKind) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+        }
+    }
+
+    /// Whether this target's permissions can be applied recursively.
+    #[must_use]
+    pub fn is_folder(&self) -> bool {
+        self.kind.is_directory()
+    }
+}
+
 /// The question the file view is asking before anything is sent (R11, R10).
 ///
 /// A change to a server is asked for twice: once in the dialog, where the user sees
@@ -2606,19 +2677,18 @@ pub enum FilesDialog {
         /// Why the path could not be used, when it was empty.
         problem: Option<PathProblem>,
     },
-    /// Change POSIX permissions (chmod) of one entry.
+    /// Change POSIX permissions (chmod) of one entry or a marked batch.
     SetPermissions {
-        /// The session whose directory holds the entry.
+        /// The session whose directory holds the entries.
         session: SessionId,
-        /// Which source holds the entry.
+        /// Which source holds the entries.
         source: FileSource,
         directory: String,
-        kind: FileKind,
-        /// The entry as the listing named it.
-        name: String,
+        /// The entries the question applies to.
+        targets: Rc<[PermissionTarget]>,
         /// The octal mode text the user typed (e.g. `0755`).
         text: String,
-        /// Whether a directory's contents are changed with it.
+        /// Whether each directory's contents are changed with it.
         recursive: bool,
         /// Why the last attempt to send it was refused, when it was.
         problem: Option<NameProblem>,
@@ -2651,9 +2721,15 @@ impl FilesDialog {
         // Deletion validates all target kinds together just before queuing.
         if let Self::Rename {
             from: name, kind, ..
-        }
-        | Self::SetPermissions { name, kind, .. } = self
+        } = self
             && browser.entry(name).map(DirEntry::kind) != Some(*kind)
+        {
+            return Err(NameProblem::Missing);
+        }
+        if let Self::SetPermissions { targets, .. } = self
+            && targets
+                .iter()
+                .any(|target| browser.entry(&target.name).map(DirEntry::kind) != Some(target.kind))
         {
             return Err(NameProblem::Missing);
         }
@@ -2939,6 +3015,15 @@ impl FilesDialog {
             .iter()
             .filter(|target| target.is_folder())
             .count()
+    }
+
+    /// The entries a permissions question applies to, and nothing for any other question.
+    #[must_use]
+    pub fn permission_targets(&self) -> &[PermissionTarget] {
+        match self {
+            Self::SetPermissions { targets, .. } => targets,
+            _ => &[],
+        }
     }
 }
 
@@ -3365,7 +3450,8 @@ mod tests {
 
         // A recursive local chmod reaches the nested entry and reports every path.
         let root = join_path(&directory, "说明");
-        let outcome = apply_local_permissions(&root, 0o750, true);
+        let root_paths = vec![root.clone()];
+        let outcome = apply_local_permissions(&root_paths, 0o750, true);
         #[cfg(unix)]
         {
             assert!(outcome.succeeded(), "{outcome:?}");
@@ -3387,14 +3473,15 @@ mod tests {
             !outcome.succeeded(),
             "local POSIX chmod is unavailable here"
         );
-        let missing = apply_local_permissions(&join_path(&directory, "missing"), 0o755, true);
+        let missing_paths = vec![join_path(&directory, "missing")];
+        let missing = apply_local_permissions(&missing_paths, 0o755, true);
         assert!(
             !missing.succeeded(),
             "a missing root is reported, not swallowed"
         );
         assert_eq!(missing.refused_paths(), 1);
         assert!(missing.first_failure().is_some());
-        let one = apply_local_permissions(&root, 0o755, false);
+        let one = apply_local_permissions(&root_paths, 0o755, false);
         #[cfg(unix)]
         {
             assert!(one.succeeded(), "{one:?}");
@@ -3402,6 +3489,50 @@ mod tests {
         }
         #[cfg(not(unix))]
         assert!(!one.succeeded());
+
+        // A batch names every checked target; a directory and a file inside it are each
+        // changed once, and a missing member is reported beside the paths that changed.
+        let batch = vec![root.clone(), join_path(&root, "note.txt")];
+        let batch_outcome = apply_local_permissions(&batch, 0o700, true);
+        #[cfg(unix)]
+        {
+            assert!(batch_outcome.succeeded(), "{batch_outcome:?}");
+            assert_eq!(
+                batch_outcome.changed(),
+                2,
+                "overlapping targets are not repeated"
+            );
+            use std::os::unix::fs::PermissionsExt;
+            for path in [work.join("说明"), work.join("说明").join("note.txt")] {
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        assert_eq!(batch_outcome.refused_paths(), 2);
+        let partial = apply_local_permissions(
+            &[root.clone(), join_path(&directory, "missing")],
+            0o710,
+            true,
+        );
+        #[cfg(unix)]
+        {
+            assert!(!partial.succeeded());
+            assert_eq!(partial.changed(), 2);
+            assert_eq!(partial.refused_paths(), 1);
+            assert_eq!(
+                partial.steps().len(),
+                3,
+                "one step per reached path plus the missing one"
+            );
+            assert!(
+                partial
+                    .failures()
+                    .any(|step| step.path().ends_with("/missing"))
+            );
+        }
 
         // Column visibility and widths persist together, and a legacy file still loads.
         let columns_root = TempDir::new();

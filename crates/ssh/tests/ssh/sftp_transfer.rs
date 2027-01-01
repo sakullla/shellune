@@ -709,7 +709,7 @@ chmod 644 '{remote_base}/chmod-tree/sub/leaf.txt'"
     assert_eq!(tree.permissions(), Some(0o755));
     assert!(files.send(shellune_core::BrowseRequest::SetPermissions {
         request: 2,
-        path: format!("{remote_base}/chmod-tree"),
+        paths: vec![format!("{remote_base}/chmod-tree")],
         mode: 0o750,
         recursive: true,
     }));
@@ -732,7 +732,7 @@ chmod 644 '{remote_base}/chmod-tree/sub/leaf.txt'"
     );
     assert!(files.send(shellune_core::BrowseRequest::SetPermissions {
         request: 3,
-        path: format!("{remote_base}/missing-tree"),
+        paths: vec![format!("{remote_base}/missing-tree")],
         mode: 0o750,
         recursive: true,
     }));

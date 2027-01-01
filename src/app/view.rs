@@ -56,8 +56,8 @@ use crate::app::copy::{self, Locale, Strings};
 use crate::app::files::BrowseChannel;
 use crate::app::files::{
     self, DeleteTarget, FileSort, FileSource, FileViews, FilesDialog, FilesStop, FollowNote,
-    SortKey, browse_failure_text, display_path, kind_label, local_protocol_to_os, path_crumbs,
-    path_problem_text, problem_text, transfer_problem_text,
+    PermissionTarget, SortKey, browse_failure_text, display_path, kind_label, local_protocol_to_os,
+    path_crumbs, path_problem_text, problem_text, transfer_problem_text,
 };
 use crate::app::forwarding::ForwardCenter;
 use crate::app::hosts::{
@@ -23787,6 +23787,35 @@ impl ShelluneView {
             .collect()
     }
 
+    /// The marked entries a batch permissions change acts on, with each kind (R14).
+    fn files_marked_permission_targets(
+        &self,
+        id: SessionId,
+        source: FileSource,
+    ) -> Vec<PermissionTarget> {
+        let Some(listing) = self
+            .files
+            .browser_in(id, source)
+            .and_then(|browser| browser.state().listing())
+        else {
+            return Vec::new();
+        };
+        let kinds: HashMap<_, _> = listing
+            .entries()
+            .iter()
+            .map(|entry| (entry.name(), entry.kind()))
+            .collect();
+        self.files
+            .marked(id, source)
+            .iter()
+            .filter_map(|name| {
+                kinds
+                    .get(name.as_str())
+                    .map(|kind| PermissionTarget::new(name, *kind))
+            })
+            .collect()
+    }
+
     /// Uploads every marked local file into the remote directory on screen (R14).
     ///
     /// Each file becomes its own task, because a transfer is one path at a time; the
@@ -27075,7 +27104,7 @@ impl ShelluneView {
         );
     }
 
-    /// Asks for new octal POSIX permissions (`0000..=07777`) for one remote entry.
+    /// Asks for new octal POSIX permissions (`0000..=07777`) for one entry.
     fn files_ask_chmod(
         &mut self,
         id: SessionId,
@@ -27083,17 +27112,51 @@ impl ShelluneView {
         name: &str,
         cx: &mut Context<Self>,
     ) {
+        let Some(kind) = self
+            .files
+            .browser_in(id, source)
+            .and_then(|browser| browser.entry(name))
+            .map(shellune_core::DirEntry::kind)
+        else {
+            return;
+        };
+        self.files_ask_chmod_many(id, source, vec![PermissionTarget::new(name, kind)], cx);
+    }
+
+    /// Asks for new POSIX permissions for every marked entry of one column (R14).
+    fn files_ask_chmod_marked(
+        &mut self,
+        id: SessionId,
+        source: FileSource,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = self.files_marked_permission_targets(id, source);
+        if targets.is_empty() {
+            return;
+        }
+        self.files_ask_chmod_many(id, source, targets, cx);
+    }
+
+    /// Shows the permissions form for one target or a marked batch.
+    fn files_ask_chmod_many(
+        &mut self,
+        id: SessionId,
+        source: FileSource,
+        targets: Vec<PermissionTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
         let Some(browser) = self.files.browser_in(id, source) else {
             return;
         };
         let Some(directory) = browser.current_directory().map(str::to_owned) else {
             return;
         };
-        let Some(kind) = browser.entry(name).map(shellune_core::DirEntry::kind) else {
-            return;
-        };
-        let initial = browser
-            .entry(name)
+        let initial = targets
+            .first()
+            .and_then(|target| browser.entry(&target.name))
             .and_then(shellune_core::DirEntry::octal_permissions)
             .unwrap_or_default();
         let placeholder = self.strings().files_chmod_placeholder;
@@ -27103,8 +27166,7 @@ impl ShelluneView {
                 session: id,
                 source,
                 directory,
-                kind,
-                name: name.to_owned(),
+                targets: targets.into(),
                 text: initial,
                 recursive: false,
                 problem: None,
@@ -27457,14 +27519,17 @@ impl ShelluneView {
             FilesDialog::SetPermissions {
                 session,
                 source,
-                name,
+                targets,
                 text,
                 recursive,
                 ..
             } => match shellune_core::DirEntry::parse_permissions_octal(text) {
-                Ok(mode) => self
-                    .files
-                    .set_permissions_recursive_in(*session, *source, name, mode, *recursive),
+                Ok(mode) => {
+                    let names: Vec<String> =
+                        targets.iter().map(|target| target.name.clone()).collect();
+                    self.files
+                        .set_permissions_many_in(*session, *source, &names, mode, *recursive)
+                }
                 Err(problem) => Err(problem),
             },
             FilesDialog::Upload { .. }
@@ -28291,11 +28356,9 @@ impl ShelluneView {
             }
         } else if matches!(
             dialog,
-            FilesDialog::SetPermissions {
-                kind: FileKind::Directory,
-                source,
-                ..
-            } if !(*source == FileSource::Local && !cfg!(unix))
+            FilesDialog::SetPermissions { targets, source, .. }
+                if targets.iter().any(PermissionTarget::is_folder)
+                    && !(*source == FileSource::Local && !cfg!(unix))
         ) {
             stops.push(FilesStop::QuestionRecursive);
         }
