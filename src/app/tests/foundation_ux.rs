@@ -309,6 +309,31 @@ fn exercise_tab_and_window_preferences(cx: &mut TestAppContext) {
         );
         assert_ne!(first_tab, Some(second_tab));
 
+        // Opening a menu or modal cancels a pending hover switch.
+        click(vcx, "session.tab.0");
+        let guarded = vcx.update(|_, app| view.read(app).workspace().layout().active_tab_id());
+        hover(vcx, "session.tab.1");
+        right_click(vcx, "session.tab.0");
+        assert!(vcx.debug_bounds("tab.menu.lock").is_some());
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).workspace().layout().active_tab_id()),
+            guarded,
+            "a menu cancels hover switching"
+        );
+        press_key(vcx, "escape");
+        hover(vcx, "session.tab.1");
+        go(vcx, crate::app::actions::OpenPalette);
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).workspace().layout().active_tab_id()),
+            guarded,
+            "the palette rejects a pending hover switch"
+        );
+        press_key(vcx, "escape");
+
         // Double-click Close follows the preference too.
         click(vcx, "nav.settings");
         click(vcx, "settings.search.open");
@@ -326,6 +351,86 @@ fn exercise_tab_and_window_preferences(cx: &mut TestAppContext) {
             vcx.update(|_, app| view.read(app).open_tabs().len()),
             tabs_before_close - 1
         );
+    }
+    close_test_windows(cx);
+
+    // A busy split tab keeps the whole original snapshot when it is finally reopened.
+    {
+        let dir = TempDir::new("t9-busy-split-reopen");
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        let (view, vcx) = sync_window(cx, &dir, &secrets, Destination::LocalShells);
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).expect("work dir");
+        let file = dir.path().join("busy.txt");
+        std::fs::write(&file, b"busy").expect("file");
+        let first = vcx.update(|window, app| {
+            view.update(app, |view, cx| {
+                let shell = LocalShell::new("Test shell", program).with_cwd(Some(work.clone()));
+                view.attach_local_shell_for_test(shell, b"", Some(window), cx)
+            })
+        });
+        vcx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.split_active_for_test(SplitAxis::LeftRight, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).active_leaf_sessions_for_test().len()),
+            2,
+            "split has two panes"
+        );
+        let task = vcx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.attach_transfers_for_test(first, Box::new(TransferAnswers::accepting()), cx);
+                view.transfers_mut_for_test()
+                    .upload(first, &file.display().to_string(), Some("/remote"))
+                    .expect("active transfer")
+            })
+        });
+        assert!(vcx.update(|_, app| view.read(app).transfer_active_count(first)) > 0);
+        click(vcx, "session.tab.close.0");
+        assert!(vcx.debug_bounds("session.close.question").is_some());
+        click(vcx, "session.close.confirm");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).open_tabs().len()),
+            0,
+            "busy split tab closes after confirmation"
+        );
+        go(vcx, crate::app::actions::OpenPalette);
+        type_here(vcx, "reopen closed");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).palette_selected_title())
+                .as_deref(),
+            Some("Reopen closed tab")
+        );
+        press_key(vcx, "enter");
+        vcx.run_until_parked();
+        vcx.run_until_parked();
+        let sessions = vcx.update(|_, app| {
+            let view = view.read(app);
+            let sessions = view.active_leaf_sessions_for_test();
+            assert_eq!(sessions.len(), 2, "split layout restored from busy close");
+            assert!(
+                view.layout_ratios_for_test()
+                    .contains(&(SplitAxis::LeftRight, 5000)),
+                "split ratio restored"
+            );
+            for session in sessions.into_iter().flatten() {
+                assert_eq!(
+                    view.workspace()
+                        .local_entry(session)
+                        .and_then(|shell| shell.cwd()),
+                    Some(work.as_path()),
+                    "each restored pane keeps its working directory"
+                );
+            }
+            view.open_tabs().len()
+        });
+        assert_eq!(sessions, 1);
+        let _ = task;
     }
     close_test_windows(cx);
 
@@ -465,6 +570,55 @@ fn exercise_tab_and_window_preferences(cx: &mut TestAppContext) {
                 "the saved second window is opened after Restore"
             );
         });
+    }
+
+    // Quitting without answering Ask must leave the full multi-window file untouched.
+    {
+        let tab = |name: &str| {
+            WorkspaceTab::new(
+                name,
+                PaneNode::leaf(
+                    PaneTarget::local(Some(program.to_owned())),
+                    Default::default(),
+                ),
+            )
+            .expect("tab")
+        };
+        let snapshot = WorkspaceSnapshot::from_windows(vec![
+            WindowWorkspace::new(vec![tab("First")], Default::default()).expect("window 1"),
+            WindowWorkspace::new(vec![tab("Second")], Default::default()).expect("window 2"),
+        ])
+        .expect("multi-window snapshot");
+        let dir = TempDir::new("t9-restore-ask-quit");
+        seed_restore_workspace(&dir, &snapshot);
+        let prefs = Preferences {
+            restore_windows: Some("ask".to_owned()),
+            ..Preferences::default()
+        };
+        PreferencesStore::at(dir.path())
+            .save(&prefs)
+            .expect("prefs");
+        use crate::app::view::{BRAND_ENTRANCE, PAGE_ENTRANCE};
+        let store = HostStore::at(dir.path());
+        let (view, vcx) = cx.add_window_view(move |_window, cx| {
+            ShelluneView::launching_for_test(cx, Workspace::new(), store)
+        });
+        vcx.simulate_resize(design_window());
+        vcx.run_until_parked();
+        vcx.executor().advance_clock(BRAND_ENTRANCE + PAGE_ENTRANCE);
+        vcx.run_until_parked();
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("startup.restore.question").is_some());
+        let path = dir.path().join(WORKSPACE_FILE_NAME);
+        let before = std::fs::read(&path).expect("saved workspace");
+        let _ = view;
+        cx.update(crate::app::AppHub::begin_app_quit);
+        assert_eq!(
+            std::fs::read(&path).expect("saved workspace"),
+            before,
+            "unanswered Ask keeps every saved window"
+        );
+        close_test_windows(cx);
     }
 }
 

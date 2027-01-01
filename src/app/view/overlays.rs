@@ -200,6 +200,7 @@ impl ShelluneView {
             self.close_palette(window, cx);
             return;
         }
+        self.cancel_tab_hover();
         self.dismiss_open_launcher();
         self.tab_menu = None;
         self.host_menu = None;
@@ -387,6 +388,7 @@ impl ShelluneView {
     /// A page-level focus does not replace a field noted on the previous frame. The
     /// click that opens the overlay may already have blurred that field.
     pub(super) fn remember_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_tab_hover();
         if self.files_menu.is_some() {
             self.leave_files_menu(window, cx);
         }
@@ -423,6 +425,7 @@ impl ShelluneView {
     /// press moves no focus, so a page that has the keyboard is where the user was, and
     /// not a field noted earlier.
     pub(super) fn remember_exact_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cancel_tab_hover();
         if let Some(handle) = window.focused(cx)
             && handle != self.root_focus
             && !self.is_overlay_internal_focus(&handle, cx)

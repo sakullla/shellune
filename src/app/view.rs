@@ -1540,8 +1540,13 @@ pub struct ShelluneView {
     restore_windows_pref: Option<String>,
     /// The saved workspace waiting for the Ask startup choice (R7).
     pending_restore_windows: Option<shellune_core::WorkspaceSnapshot>,
+    /// Whether saved sibling windows are being reopened after an Ask Restore answer (R7).
+    restore_windows_materializing: bool,
     /// Recently closed tabs, newest first, in memory only (R7).
     closed_tabs: std::collections::VecDeque<ClosedTabSnapshot>,
+    /// Full-tab snapshots captured at whole-tab close intent while busy sessions wait
+    /// for close confirmation (R7).
+    pending_tab_snapshots: HashMap<TabId, ClosedTabSnapshot>,
     /// Locked tabs waiting for the close confirmation (R7).
     closing_locked: Option<LockedTabClose>,
     /// The tab the hover timer is waiting for, with its generation (R7).
@@ -4277,6 +4282,28 @@ impl ShelluneView {
         trust: TrustStore,
         window_index: usize,
     ) -> Self {
+        Self::for_restored_window_inner(cx, store, trust, window_index, None)
+    }
+
+    /// Builds a restored secondary window from the in-memory Ask snapshot, so the
+    /// pending answer never depends on `workspace.json` being rewritten first (R7).
+    pub(crate) fn for_restored_window_from_snapshot(
+        cx: &mut Context<Self>,
+        store: HostStore,
+        trust: TrustStore,
+        window_index: usize,
+        snapshot: shellune_core::WorkspaceSnapshot,
+    ) -> Self {
+        Self::for_restored_window_inner(cx, store, trust, window_index, Some(snapshot))
+    }
+
+    fn for_restored_window_inner(
+        cx: &mut Context<Self>,
+        store: HostStore,
+        trust: TrustStore,
+        window_index: usize,
+        snapshot: Option<shellune_core::WorkspaceSnapshot>,
+    ) -> Self {
         let data_root = store.root().to_path_buf();
         let secrets = AppHub::shared_secrets(&data_root, cx).unwrap_or_else(default_secrets);
         AppHub::register_secrets(&data_root, secrets.clone(), cx);
@@ -4286,7 +4313,11 @@ impl ShelluneView {
         view.restore_groups();
         view.restore_trust();
         view.reload_forwards();
-        view.restore_workspace_layout();
+        if let Some(snapshot) = snapshot {
+            view.adopt_workspace_layout(Ok(snapshot));
+        } else {
+            view.restore_workspace_layout();
+        }
         view.restore_preferences(cx);
         view.relabel_fields(cx);
         view.last_broadcast_prefs = Some(view.current_preferences());
@@ -4898,7 +4929,9 @@ impl ShelluneView {
             tab_hover_switch_ms_pref: None,
             restore_windows_pref: None,
             pending_restore_windows: None,
+            restore_windows_materializing: false,
             closed_tabs: std::collections::VecDeque::new(),
+            pending_tab_snapshots: HashMap::new(),
             closing_locked: None,
             tab_hover_pending: None,
             tab_hover_token: 0,
@@ -10131,7 +10164,9 @@ impl ShelluneView {
     /// the same way, so a tab can be closed while its connection is still being made,
     /// and the other sessions keep answering.
     pub fn close_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        if let Some(tab_id) = self.workspace.tab_of_session(id)
+        let closing_tab = self.workspace.tab_of_session(id);
+        if let Some(tab_id) = closing_tab
+            && !self.pending_tab_snapshots.contains_key(&tab_id)
             && self
                 .workspace
                 .layout()
@@ -10147,6 +10182,12 @@ impl ShelluneView {
         self.drop_pane(id, cx);
         self.forget_reconnect_screen(id);
         self.workspace.session_closed(id);
+        if let Some(tab_id) = closing_tab
+            && self.workspace.layout().tab(tab_id).is_none()
+            && let Some(snapshot) = self.pending_tab_snapshots.remove(&tab_id)
+        {
+            self.push_closed_tab(snapshot);
+        }
         // A connecting attempt has no terminal, so closing it does not move the
         // selection by itself. Point it at a session that is still open.
         if self.active == Some(id) && self.pane_for(id).is_none() {
@@ -10750,6 +10791,7 @@ impl ShelluneView {
     fn cancel_close_session(&mut self, cx: &mut Context<Self>) {
         self.closing = None;
         self.closing_queue.clear();
+        self.pending_tab_snapshots.clear();
         cx.notify();
     }
 
@@ -10963,12 +11005,14 @@ impl ShelluneView {
         self.session_menu = None;
         self.session_more = None;
         self.tab_drag = None;
+        self.cancel_tab_hover();
         if !self.tab_ready_to_move(tab_id, cx) {
             return None;
         }
         // The tab leaves broadcasting nothing: its group stays behind and ends, and its
         // panes arrive in the other window unmarked (R1).
         self.end_broadcast_of_tab(tab_id, cx);
+        self.pending_tab_snapshots.remove(&tab_id);
         let tab = self.workspace.layout_mut().remove_tab_struct(tab_id)?;
         let unread = self.workspace.take_tab_unread(tab_id);
         let session_ids = tab.session_ids();
@@ -30223,6 +30267,7 @@ impl ShelluneView {
                 this.tab_drag_suppress_click = false;
                 let can_drag = this.workspace.layout().tabs().len() > 1
                     || !AppHub::sibling_windows(this.window_id, this.store.root(), cx).is_empty();
+                this.cancel_tab_hover();
                 if event.click_count == 1
                     && !this.header_compact()
                     && can_drag
@@ -30422,6 +30467,32 @@ impl ShelluneView {
         }
     }
 
+    /// Whether hover-to-switch must not fire because the user is dragging a tab or a
+    /// menu, dialog or confirmation is on screen (R7).
+    fn tab_hover_blocked(&self, cx: &gpui::App) -> bool {
+        self.tab_drag.is_some()
+            || self.tab_menu.is_some()
+            || self.session_menu.is_some()
+            || self.session_more.is_some()
+            || self.host_menu.is_some()
+            || self.home_menu.is_some()
+            || self.files_menu.is_some()
+            || self.monitor_row_menu.is_some()
+            || self.files_dialog.is_some()
+            || self.open_picker.is_some()
+            || self.palette.is_some()
+            || self.confirmation_open()
+            || self.close_question_visible()
+            || self.has_blocking_modal(cx)
+    }
+
+    /// Cancels a pending hover-to-switch timer (R7).
+    fn cancel_tab_hover(&mut self) {
+        if self.tab_hover_pending.take().is_some() {
+            self.tab_hover_token = self.tab_hover_token.wrapping_add(1);
+        }
+    }
+
     /// Schedules or cancels hover-to-switch for one tab (R7).
     pub(super) fn tab_hover_changed(
         &mut self,
@@ -30444,7 +30515,8 @@ impl ShelluneView {
         let Some(delay) = self.tab_hover_switch_delay() else {
             return;
         };
-        if self.workspace.layout().active_tab_id() == Some(tab) {
+        if self.workspace.layout().active_tab_id() == Some(tab) || self.tab_hover_blocked(cx) {
+            self.cancel_tab_hover();
             return;
         }
         self.tab_hover_token = self.tab_hover_token.wrapping_add(1);
@@ -30459,7 +30531,7 @@ impl ShelluneView {
                     return;
                 }
                 view.tab_hover_pending = None;
-                if view.tab_hover_switch_delay() != Some(delay) {
+                if view.tab_hover_switch_delay() != Some(delay) || view.tab_hover_blocked(cx) {
                     return;
                 }
                 if let Some(index) = view
@@ -30477,14 +30549,16 @@ impl ShelluneView {
         .detach();
     }
 
-    /// Remembers a tab that is being closed so it can be reopened (R7).
-    fn remember_closed_tab(&mut self, tab_id: TabId, cx: &gpui::App) {
-        let Some(saved) = self.workspace.layout().saved_tab(tab_id) else {
-            return;
-        };
-        let Some(tab) = self.workspace.layout().tab(tab_id) else {
-            return;
-        };
+    /// Whether persistence must keep the saved workspace untouched while the Ask choice
+    /// or the reopening of its other windows is still pending (R7).
+    pub(crate) fn restore_persistence_blocked(&self) -> bool {
+        self.pending_restore_windows.is_some() || self.restore_windows_materializing
+    }
+
+    /// Captures a tab that is being closed so it can be reopened (R7).
+    fn capture_closed_tab(&self, tab_id: TabId, cx: &gpui::App) -> Option<ClosedTabSnapshot> {
+        let saved = self.workspace.layout().saved_tab(tab_id)?;
+        let tab = self.workspace.layout().tab(tab_id)?;
         let mut local_shells = std::collections::BTreeMap::new();
         for leaf in tab.leaves() {
             let Some(session_id) = leaf.session() else {
@@ -30512,12 +30586,24 @@ impl ShelluneView {
                 local_shells.insert(leaf.id(), entry);
             }
         }
-        self.closed_tabs.push_front(ClosedTabSnapshot {
+        Some(ClosedTabSnapshot {
             saved,
             local_shells,
-        });
+        })
+    }
+
+    /// Records a captured closed tab, keeping the recent stack bounded (R7).
+    fn push_closed_tab(&mut self, snapshot: ClosedTabSnapshot) {
+        self.closed_tabs.push_front(snapshot);
         while self.closed_tabs.len() > MAX_CLOSED_TABS {
             self.closed_tabs.pop_back();
+        }
+    }
+
+    /// Remembers a tab that is being closed so it can be reopened (R7).
+    pub(super) fn remember_closed_tab(&mut self, tab_id: TabId, cx: &gpui::App) {
+        if let Some(snapshot) = self.capture_closed_tab(tab_id, cx) {
+            self.push_closed_tab(snapshot);
         }
     }
 
@@ -31252,6 +31338,7 @@ impl ShelluneView {
             }
             drag.active = true;
             self.tab_drag = Some(drag);
+            self.cancel_tab_hover();
             cx.notify();
         }
         let source_bounds = self.window_bounds.or(fallback_bounds);
@@ -32079,6 +32166,9 @@ impl Render for ShelluneView {
         self.reap_aborted_ephemeral_ssh_secrets();
         self.refresh_palette_log(cx);
         self.mcp_reset_reveal_if_hidden();
+        if self.tab_hover_pending.is_some() && self.tab_hover_blocked(cx) {
+            self.cancel_tab_hover();
+        }
         // A banner control that went away under the keyboard hands it back before
         // this frame is laid out, so no key is spent on a control nobody sees.
         self.mcp_settle_banner_focus(window, cx);

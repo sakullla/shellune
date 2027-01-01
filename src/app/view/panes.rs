@@ -155,11 +155,18 @@ impl ShelluneView {
         let Some(snapshot) = self.pending_restore_windows.take() else {
             return;
         };
+        let materializing = snapshot.windows().len() > 1;
+        self.restore_windows_materializing = materializing;
         self.install_restored_workspace_snapshot(&snapshot);
-        if snapshot.windows().len() > 1 {
+        if materializing {
             let root = self.store.root().to_path_buf();
+            let weak = cx.entity().downgrade();
             cx.defer(move |cx| {
-                crate::app::open_restored_additional_windows(&root, cx);
+                crate::app::open_restored_additional_windows(&snapshot, &root, cx);
+                let _ = weak.update(cx, |view, cx| {
+                    view.restore_windows_materializing = false;
+                    cx.notify();
+                });
             });
         }
         cx.notify();
@@ -170,6 +177,7 @@ impl ShelluneView {
         if self.pending_restore_windows.take().is_none() {
             return;
         }
+        self.restore_windows_materializing = false;
         self.layout_persist = true;
         self.publish_own_workspace_to_hub();
         cx.notify();
@@ -246,7 +254,7 @@ impl ShelluneView {
     /// replace the saved tree with an empty one. The snapshot has no secrets,
     /// sockets or process handles.
     pub(super) fn checkpoint_layout(&mut self) {
-        if !self.layout_persist {
+        if !self.layout_persist || self.restore_persistence_blocked() {
             return;
         }
         let Ok(own_window) = self.workspace.capture_window_workspace(self.window_bounds) else {
@@ -1237,9 +1245,15 @@ impl ShelluneView {
             // not stay with it.
             let busy = in_tab.iter().any(|id| self.close_needs_confirmation(*id));
             if busy {
+                // Remember the whole tab before any pane is closed, so a split tab
+                // with a busy pane can still be reopened with its original layout.
+                if let Some(snapshot) = self.capture_closed_tab(tab, cx) {
+                    self.pending_tab_snapshots.insert(tab, snapshot);
+                }
                 self.workspace.layout_mut().drop_pending_on_tab(tab);
                 sessions.extend(in_tab);
             } else {
+                self.pending_tab_snapshots.remove(&tab);
                 self.remember_closed_tab(tab, cx);
                 sessions.extend(self.workspace.layout_mut().take_tab(tab));
             }

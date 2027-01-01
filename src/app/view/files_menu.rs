@@ -74,6 +74,7 @@ impl ShelluneView {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_tab_hover();
         self.files.cancel_bookmark(session, source);
         if let Some(entry) = &entry {
             self.files.select(session, source, Some(entry.name.clone()));

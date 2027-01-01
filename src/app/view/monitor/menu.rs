@@ -150,6 +150,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_tab_hover();
         let commands = self.monitor_row_commands(session_id, &row);
         let Some(state) = self.monitor.get_mut(session_id) else {
             return;

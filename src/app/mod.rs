@@ -462,11 +462,12 @@ fn open_startup_windows(cx: &mut App) -> Result<(), String> {
 
 /// Opens the saved workspaces after window index 0 when the startup Ask prompt was
 /// answered with Restore (R7).
-pub(crate) fn open_restored_additional_windows(data_root: &std::path::Path, cx: &mut App) {
+pub(crate) fn open_restored_additional_windows(
+    snapshot: &shellune_core::WorkspaceSnapshot,
+    data_root: &std::path::Path,
+    cx: &mut App,
+) {
     AppHub::ensure(cx);
-    let Ok(snapshot) = WorkspaceStore::at(data_root).load() else {
-        return;
-    };
     if snapshot.windows().len() <= 1 {
         return;
     }
@@ -475,13 +476,15 @@ pub(crate) fn open_restored_additional_windows(data_root: &std::path::Path, cx: 
         let bounds = hub::initial_window_bounds(saved_window.bounds(), idx, cx);
         let options = shellune_window_options(bounds, cx);
         let root_clone = data_root.clone();
+        let saved_snapshot = snapshot.clone();
         let Ok(handle) = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| {
-                ShelluneView::for_restored_window(
+                ShelluneView::for_restored_window_from_snapshot(
                     cx,
                     HostStore::at(root_clone.clone()),
                     TrustStore::at(root_clone),
                     idx,
+                    saved_snapshot.clone(),
                 )
             });
             window.focus(view.read(cx).root_focus());

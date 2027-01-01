@@ -456,6 +456,16 @@ impl AppHub {
             });
 
         for (data_root, entries) in by_root {
+            let blocked = entries.iter().any(|(_, _, handle)| {
+                handle
+                    .read_with(cx, |view, _| view.restore_persistence_blocked())
+                    .unwrap_or(false)
+            });
+            if blocked {
+                // An unanswered Ask prompt (or windows still being reopened for its
+                // Restore answer) must leave workspace.json exactly as saved (R7).
+                continue;
+            }
             let existing_published: HashMap<WindowId, WindowWorkspace> = cx
                 .try_global::<Self>()
                 .and_then(|hub| hub.roots.get(&data_root))
@@ -615,7 +625,9 @@ impl AppHub {
         if should_resave_siblings {
             let any_persist = notify_targets.iter().any(|handle| {
                 handle
-                    .read_with(cx, |view, _| view.layout_persist_enabled())
+                    .read_with(cx, |view, _| {
+                        view.layout_persist_enabled() && !view.restore_persistence_blocked()
+                    })
                     .unwrap_or(false)
             });
             if any_persist {
