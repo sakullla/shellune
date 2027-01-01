@@ -416,12 +416,29 @@ async fn chinese_text_is_sent_as_utf8_and_composition_is_not_sent_early(cx: &mut
         shellune_terminal::TerminalCharset::Gbk
     );
 
-    // A local shell whose encoding is not UTF-8 offers a top notice; the action
-    // repairs only this session and does not touch any saved preference (R2).
+    // A locale already repaired to UTF-8 by startup asks for no notice, while a
+    // shell that really starts under a legacy locale names its decoder (R2).
+    assert_eq!(
+        crate::app::terminal::local_shell_charset_repair(&[(
+            "LANG".to_owned(),
+            "en_US.UTF-8".to_owned()
+        )]),
+        None
+    );
+    assert_eq!(
+        crate::app::terminal::local_shell_charset_repair(&[(
+            "LANG".to_owned(),
+            "zh_CN.GBK".to_owned()
+        )]),
+        Some(shellune_terminal::TerminalCharset::Gbk)
+    );
+
+    // A local shell whose effective locale is legacy offers a top notice; the
+    // action selects the matching decoder for this session only (R2).
     cx.update(|_window, app| {
         pane.update(app, |pane, cx| {
-            pane.set_charset(shellune_terminal::TerminalCharset::Gbk, cx);
-            pane.show_local_charset_notice(cx);
+            pane.set_charset(shellune_terminal::TerminalCharset::Utf8, cx);
+            pane.show_local_charset_notice(shellune_terminal::TerminalCharset::Gbk, cx);
         });
     });
     redraw(cx);
@@ -430,10 +447,22 @@ async fn chinese_text_is_sent_as_utf8_and_composition_is_not_sent_early(cx: &mut
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_window, app| pane.read(app).charset()),
-        shellune_terminal::TerminalCharset::Utf8
+        shellune_terminal::TerminalCharset::Gbk
     );
     assert!(!cx.update(|_window, app| pane.read(app).charset_notice_visible()));
     assert!(cx.debug_bounds("terminal.charset_notice").is_none());
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(&[0xce, 0xc4, b'\r', b'\n'], cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| pane.read(app).visible_text())
+            .iter()
+            .any(|line| line == "文"),
+        "the repaired session decodes its legacy output"
+    );
 }
 
 #[gpui::test]
@@ -900,6 +929,24 @@ async fn broadcast_input_reaches_the_chosen_terminals_and_never_the_desktop(
             Some("crlf")
         ),
         "a pane created from a host uses that host's encoding and key mapping"
+    );
+    // The default workbench session menu exposes the same runtime encoding switch.
+    redraw(cx);
+    click(cx, "session.more");
+    redraw(cx);
+    assert!(cx.debug_bounds("session.more.charset.gbk").is_some());
+    cx.simulate_keystrokes("end up up up up up up enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| {
+            view.read(app)
+                .pane_of(singles[1])
+                .expect("the active SSH pane exists")
+                .read(app)
+                .charset()
+        }),
+        shellune_terminal::TerminalCharset::Utf8,
+        "the workbench menu switches the session encoding"
     );
     focus_broadcast_pane(cx, &view, singles[1]);
     cx.simulate_keystrokes(&key);

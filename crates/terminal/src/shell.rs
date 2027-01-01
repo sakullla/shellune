@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use shellune_core::LocalShell;
 
+use crate::charset::TerminalCharset;
+
 /// The flag that makes a known shell read the same files a login shell reads.
 ///
 /// `-l` is the spelling zsh, bash, fish and sh all accept for "login shell". A
@@ -204,6 +206,59 @@ pub fn plan_locale(lookup: &dyn Fn(&str) -> Option<String>) -> LocalePlan {
         variable: Some("LANG"),
         replaced: false,
     }
+}
+
+/// The terminal encoding a locale name asks for, when this build supports it.
+///
+/// UTF-8 maps to [`TerminalCharset::Utf8`]; the legacy names map to the closest
+/// supported encoding. A name without an encoding this build knows, including the
+/// ASCII-only `C` and `POSIX` locales, answers `None`.
+#[must_use]
+pub fn locale_charset(name: &str) -> Option<TerminalCharset> {
+    if is_utf8_locale(name) {
+        return Some(TerminalCharset::Utf8);
+    }
+    let normalized: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|character| !matches!(character, '-' | '_'))
+        .collect();
+    if normalized.contains("gb18030") {
+        Some(TerminalCharset::Gb18030)
+    } else if normalized.contains("gbk")
+        || normalized.contains("gb2312")
+        || normalized.contains("eucn")
+    {
+        Some(TerminalCharset::Gbk)
+    } else if normalized.contains("big5") {
+        Some(TerminalCharset::Big5)
+    } else if normalized.contains("shiftjis") || normalized.contains("sjis") {
+        Some(TerminalCharset::ShiftJis)
+    } else if normalized.contains("latin1") || normalized.contains("88591") {
+        Some(TerminalCharset::Latin1)
+    } else {
+        None
+    }
+}
+
+/// The encoding repair a local shell's effective locale asks for, if any (R2).
+///
+/// The lookup sees the environment the shell will actually start with, after the
+/// startup locale repair in [`shell_environment`] has run. A locale already
+/// repaired to UTF-8 therefore needs none, while a shell that still runs under a
+/// legacy locale names the decoder that makes its output readable.
+#[must_use]
+pub fn needs_session_charset_repair(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<TerminalCharset> {
+    let plan = plan_locale(lookup);
+    if !plan.replaced {
+        return None;
+    }
+    let variable = plan.variable?;
+    let value = lookup(variable)?;
+    locale_charset(&value).filter(|charset| *charset != TerminalCharset::Utf8)
 }
 
 /// The variables a local shell needs beyond what the application inherited.
@@ -868,6 +923,36 @@ mod tests {
             let expected = LocalePlan { variable, replaced };
             assert_eq!(plan_locale(&lookup(set)), expected, "{set:?}");
         }
+
+        // The encoding a locale names and whether a session-only repair is still
+        // needed after the startup locale repair has run (R2).
+        let encodings: [(&str, Option<TerminalCharset>); 9] = [
+            ("zh_CN.UTF-8", Some(TerminalCharset::Utf8)),
+            ("zh_CN.GB18030", Some(TerminalCharset::Gb18030)),
+            ("zh_CN.GBK", Some(TerminalCharset::Gbk)),
+            ("zh_TW.Big5", Some(TerminalCharset::Big5)),
+            ("ja_JP.Shift_JIS", Some(TerminalCharset::ShiftJis)),
+            ("en_US.ISO-8859-1", Some(TerminalCharset::Latin1)),
+            ("C", None),
+            ("POSIX", None),
+            ("fr_FR.UTF8", Some(TerminalCharset::Utf8)),
+        ];
+        for (name, expected) in encodings {
+            assert_eq!(locale_charset(name), expected, "{name}");
+        }
+        assert_eq!(
+            needs_session_charset_repair(&lookup(&[("LANG", "zh_CN.GBK")])),
+            Some(TerminalCharset::Gbk)
+        );
+        assert_eq!(
+            needs_session_charset_repair(&lookup(&[("LANG", "en_US.UTF-8")])),
+            None,
+            "a locale already repaired to UTF-8 needs no session repair"
+        );
+        assert_eq!(
+            needs_session_charset_repair(&lookup(&[("LANG", "C")])),
+            None
+        );
     }
 
     #[test]

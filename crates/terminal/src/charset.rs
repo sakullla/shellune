@@ -5,7 +5,7 @@
 //! encoded back with the same encoding. Legacy multi-byte encodings keep their
 //! state across chunks so a character split between two reads still decodes.
 
-use encoding_rs::{BIG5, CoderResult, GB18030, GBK, SHIFT_JIS};
+use encoding_rs::{BIG5, CoderResult, EncoderResult, GB18030, GBK, SHIFT_JIS};
 
 /// A character encoding a terminal session can use (R2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -189,9 +189,41 @@ pub fn encode_charset_text(charset: TerminalCharset, text: &str) -> Vec<u8> {
             .collect(),
         _ => charset.encoding().map_or_else(
             || text.as_bytes().to_vec(),
-            |encoding| encoding.encode(text).0.into_owned(),
+            |encoding| encode_legacy(encoding, text),
         ),
     }
+}
+
+/// Encodes text with a legacy encoding, replacing each unmappable character with
+/// a single `?` instead of the HTML numeric character references encoding_rs'
+/// infallible helper emits.
+fn encode_legacy(encoding: &'static encoding_rs::Encoding, text: &str) -> Vec<u8> {
+    let mut encoder = encoding.new_encoder();
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let room = encoder
+            .max_buffer_length_from_utf8_without_replacement(rest.len())
+            .unwrap_or(rest.len() * 4 + 16)
+            .max(8);
+        out.reserve(room);
+        let (result, read) =
+            encoder.encode_from_utf8_to_vec_without_replacement(rest, &mut out, false);
+        if read > 0 {
+            rest = &rest[read..];
+        }
+        match result {
+            EncoderResult::InputEmpty => break,
+            EncoderResult::OutputFull => {}
+            EncoderResult::Unmappable(character) => {
+                out.push(b'?');
+                if read == 0 {
+                    rest = rest.get(character.len_utf8()..).unwrap_or_default();
+                }
+            }
+        }
+    }
+    out
 }
 
 fn decode_latin1(bytes: &[u8]) -> Vec<u8> {
@@ -247,6 +279,20 @@ pub(crate) mod tests {
         assert_eq!(
             encode_charset_text(TerminalCharset::Latin1, "é"),
             vec![0xe9]
+        );
+        assert_eq!(
+            encode_charset_text(TerminalCharset::Latin1, "😀"),
+            vec![b'?']
+        );
+        assert_eq!(
+            encode_charset_text(TerminalCharset::Gbk, "中😀文"),
+            vec![0xd6, 0xd0, b'?', 0xce, 0xc4],
+            "unmappable characters become one '?' and not numeric character references"
+        );
+        assert_eq!(encode_charset_text(TerminalCharset::Big5, "😀"), vec![b'?']);
+        assert_eq!(
+            encode_charset_text(TerminalCharset::ShiftJis, "😀"),
+            vec![b'?']
         );
         assert_eq!(
             String::from_utf8(CharsetDecoder::new(TerminalCharset::Latin1).decode(&[0xe9]))

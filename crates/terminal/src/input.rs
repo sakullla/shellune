@@ -387,7 +387,7 @@ pub fn encode_key_with_policy(
     policy: InputPolicy,
 ) -> Option<Vec<u8>> {
     match key {
-        Key::Character(character) => encode_character(character, modifiers),
+        Key::Character(character) => encode_character(character, modifiers, policy.charset),
         Key::Space => {
             if modifiers.control {
                 Some(vec![0x00])
@@ -543,23 +543,39 @@ pub fn encode_paste_with_policy(text: &str, mode: TermMode, policy: InputPolicy)
 
 /// Converts line feeds received from a serial device to CRLF when asked (R2).
 ///
-/// An existing CRLF pair is left as it is, so enabling the conversion never doubles
-/// the carriage return of a device that already sends both bytes.
-#[must_use]
-pub fn normalize_received_lf(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 16);
-    let mut previous = None;
-    for &byte in bytes {
-        if byte == b'\n' && previous != Some(b'\r') {
-            out.push(b'\r');
-        }
-        out.push(byte);
-        previous = Some(byte);
-    }
-    out
+/// The previous byte is carried across calls, so a CRLF pair split between two
+/// reads or drains still produces one carriage return.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReceivedLfNormalizer {
+    last_was_cr: bool,
 }
 
-fn encode_character(character: char, modifiers: KeyModifiers) -> Option<Vec<u8>> {
+impl ReceivedLfNormalizer {
+    /// Forgets the previous byte, for a new device or a reconnect.
+    pub fn reset(&mut self) {
+        self.last_was_cr = false;
+    }
+
+    /// Normalises one chunk, keeping whether its last byte was CR for the next one.
+    #[must_use]
+    pub fn normalize(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+        for &byte in bytes {
+            if byte == b'\n' && !self.last_was_cr {
+                out.push(b'\r');
+            }
+            out.push(byte);
+            self.last_was_cr = byte == b'\r';
+        }
+        out
+    }
+}
+
+fn encode_character(
+    character: char,
+    modifiers: KeyModifiers,
+    charset: TerminalCharset,
+) -> Option<Vec<u8>> {
     if modifiers.control {
         let control = control_code(character)?;
         let mut bytes = modifiers.escape_prefix();
@@ -571,8 +587,7 @@ fn encode_character(character: char, modifiers: KeyModifiers) -> Option<Vec<u8>>
             return None;
         }
         let mut bytes = vec![0x1b];
-        let mut buffer = [0u8; 4];
-        bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+        bytes.extend_from_slice(&encode_charset_text(charset, &character.to_string()));
         return Some(bytes);
     }
     // Plain text arrives through the text-input path.
@@ -767,7 +782,19 @@ mod tests {
             encode_text_with_policy("中\n", custom),
             vec![0xd6, 0xd0, b'\r', b'\n']
         );
-        assert_eq!(normalize_received_lf(b"a\nb\r\nc"), b"a\r\nb\r\nc");
+        let mut normalizer = ReceivedLfNormalizer::default();
+        assert_eq!(normalizer.normalize(b"a\r"), b"a\r");
+        assert_eq!(
+            normalizer.normalize(b"\nb\r\nc"),
+            b"\nb\r\nc",
+            "a CRLF split across chunks is not doubled"
+        );
+        assert_eq!(normalizer.normalize(b"\nd"), b"\r\nd");
+        assert_eq!(
+            encode_key_with_policy(Key::Character('中'), alt, normal, custom),
+            Some(vec![0x1b, 0xd6, 0xd0]),
+            "Alt-modified non-ASCII uses the session encoding"
+        );
         crate::charset::tests::assert_charset_behaviour();
     }
 }

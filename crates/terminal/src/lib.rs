@@ -69,9 +69,9 @@ pub use highlight::{
     osc8_target_allowed, path_at, paths, trigger_colour, validate_custom_highlight_rule,
 };
 pub use input::{
-    BackspaceMode, DeleteMode, EnterMode, InputPolicy, Key, KeyModifiers, encode_key,
-    encode_key_with_policy, encode_paste, encode_paste_with_policy, encode_text,
-    encode_text_with_policy, normalize_received_lf, paste_needs_confirmation, paste_preview,
+    BackspaceMode, DeleteMode, EnterMode, InputPolicy, Key, KeyModifiers, ReceivedLfNormalizer,
+    encode_key, encode_key_with_policy, encode_paste, encode_paste_with_policy, encode_text,
+    encode_text_with_policy, paste_needs_confirmation, paste_preview,
 };
 pub use kitty::{KittyError, MAX_KITTY_SIDE, MAX_KITTY_TRANSFER_BYTES};
 pub use metrics::{

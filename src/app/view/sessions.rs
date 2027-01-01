@@ -17,6 +17,7 @@ use crate::app::copy::menus_redesign_ux::menus_redesign_ux_for;
 use crate::app::icons::Icon;
 use crate::app::terminal::FontStep;
 use crate::app::theme::{self, palette, spacing};
+use shellune_terminal::TerminalCharset;
 
 // The menu pieces are the shared components: a session row's menu is the same object as
 // every other context menu.
@@ -547,6 +548,10 @@ impl ShelluneView {
             for (step, enabled) in pane.read(cx).font_steps_enabled() {
                 rows.push(MoreRow::Font(step, enabled));
             }
+            rows.push(MoreRow::Divider);
+            for charset in TerminalCharset::ALL {
+                rows.push(MoreRow::Action(MoreAction::Charset(charset)));
+            }
         }
         if !closed {
             rows.push(MoreRow::Divider);
@@ -743,6 +748,11 @@ impl ShelluneView {
                 "session.more.highlights",
                 Icon::Sparkle,
             ),
+            MoreAction::Charset(charset) => (
+                charset.label(),
+                session_more_charset_selector(charset),
+                Icon::Terminal,
+            ),
             MoreAction::Close => (strings.session_close, "session.more.close", Icon::Close),
         }
     }
@@ -790,6 +800,9 @@ impl ShelluneView {
             MoreAction::CommandBlocks => self
                 .pane_for(id)
                 .is_some_and(|pane| pane.read(cx).command_blocks_on()),
+            MoreAction::Charset(charset) => self
+                .pane_for(id)
+                .is_some_and(|pane| pane.read(cx).charset() == charset),
             _ => false,
         };
         components::menu_entry_selected(
@@ -933,6 +946,11 @@ impl ShelluneView {
             }
             MoreAction::Highlights => {
                 self.open_custom_highlights_modal(shellune_core::HighlightScope::Global, cx);
+            }
+            MoreAction::Charset(charset) => {
+                if let Some(pane) = self.pane_for(id).cloned() {
+                    pane.update(cx, |pane, cx| pane.set_charset(charset, cx));
+                }
             }
             MoreAction::Close => self.request_close_session(id, cx),
         }
@@ -1537,7 +1555,21 @@ pub(super) enum MoreAction {
     GlobalForwards,
     CommandBlocks,
     Highlights,
+    /// Switch this terminal session's character encoding (R2).
+    Charset(TerminalCharset),
     Close,
+}
+
+/// Stable selector of one encoding row in the session more menu (R2).
+fn session_more_charset_selector(charset: TerminalCharset) -> &'static str {
+    match charset {
+        TerminalCharset::Utf8 => "session.more.charset.utf8",
+        TerminalCharset::Gb18030 => "session.more.charset.gb18030",
+        TerminalCharset::Gbk => "session.more.charset.gbk",
+        TerminalCharset::Big5 => "session.more.charset.big5",
+        TerminalCharset::ShiftJis => "session.more.charset.shift_jis",
+        TerminalCharset::Latin1 => "session.more.charset.latin1",
+    }
 }
 
 #[cfg(feature = "ui-capture")]

@@ -43,11 +43,12 @@ use shellune_terminal::shell::ShellEnvironmentNote;
 use shellune_terminal::{
     BlockFilter, BlockStatus, CellSize, CommandBlock, CommandBlockId, CopyPart, CursorShape,
     DetectedLink, ExitReport, GridSize, InputPolicy, Key, KeyModifiers, LocalSession, MouseAction,
-    MouseButton as TerminalMouseButton, MouseModifiers, PtyEvent, RenderedCell, RerunCheck, Rgb,
-    SelectionType, ShownPalette, Side, Snapshot, TermMode, TerminalCharset, TerminalCore,
-    TerminalEffects, encode_alternate_scroll, encode_key_with_policy, encode_mouse,
-    encode_paste_with_policy, encode_text_with_policy, grid_for, mouse_reporting,
-    normalize_received_lf, palette, paste_needs_confirmation, sanitize_font_size, step_font_size,
+    MouseButton as TerminalMouseButton, MouseModifiers, PtyEvent, ReceivedLfNormalizer,
+    RenderedCell, RerunCheck, Rgb, SelectionType, ShownPalette, Side, Snapshot, TermMode,
+    TerminalCharset, TerminalCore, TerminalEffects, encode_alternate_scroll,
+    encode_key_with_policy, encode_mouse, encode_paste_with_policy, encode_text_with_policy,
+    grid_for, mouse_reporting, palette, paste_needs_confirmation, sanitize_font_size,
+    step_font_size,
 };
 use shellune_terminal::{
     FinishedCommand, LinkKind, LogFormat, LogReport, ProgramNotice, SessionLog,
@@ -2713,8 +2714,12 @@ pub struct TerminalPane {
     input_policy: InputPolicy,
     /// Whether the local shell's non-UTF-8 locale should offer a session-only repair (R2).
     charset_notice: bool,
+    /// The decoder a session-only local-shell repair selects, when one is offered (R2).
+    local_charset_repair: Option<TerminalCharset>,
     /// Whether received serial LF bytes are shown as CRLF (R2).
     serial_receive_lf_as_crlf: bool,
+    /// The previous-byte state of serial LF conversion across reads (R2).
+    serial_lf_normalizer: ReceivedLfNormalizer,
     /// What a serial pane remembers beside its session (R21).
     ///
     /// Kept in the pane rather than in [`SerialLink`] because it outlives the port: the
@@ -4106,19 +4111,15 @@ struct ActiveLog {
     _tick: gpui::Task<()>,
 }
 
-/// Whether a local shell's inherited locale asks for a repair notice (R2).
+/// The decoder a local shell's effective locale asks a session-only repair for (R2).
 ///
-/// The note the shell environment already recorded is the first evidence; on the
-/// platforms that do not probe a login environment, the process locale is checked
-/// with the same rule the shell startup uses.
-fn local_charset_repair_needed(
-    notes: &[ShellEnvironmentNote],
+/// The shell's own startup variables come first, so a locale already repaired to
+/// UTF-8 by [`shellune_terminal::shell::shell_environment`] asks for nothing; only
+/// a shell that really starts under a legacy locale offers the repair.
+pub(crate) fn local_shell_charset_repair(
     variables: &[(String, String)],
-) -> bool {
-    if notes.contains(&ShellEnvironmentNote::LocaleReplaced) {
-        return true;
-    }
-    shellune_terminal::shell::plan_locale(&|key| {
+) -> Option<TerminalCharset> {
+    shellune_terminal::shell::needs_session_charset_repair(&|key| {
         variables
             .iter()
             .rev()
@@ -4126,7 +4127,6 @@ fn local_charset_repair_needed(
             .map(|(_, value)| value.clone())
             .or_else(|| std::env::var(key).ok())
     })
-    .replaced
 }
 
 impl TerminalPane {
@@ -4151,8 +4151,7 @@ impl TerminalPane {
             font_size,
         );
         let environment_notes = session.environment().notes().to_vec();
-        let charset_notice =
-            local_charset_repair_needed(&environment_notes, session.environment().variables());
+        let local_charset_repair = local_shell_charset_repair(session.environment().variables());
         let mut pane = Self {
             tag,
             core,
@@ -4308,11 +4307,13 @@ impl TerminalPane {
             environment_notes,
             input_policy: InputPolicy::default(),
             charset_notice: false,
+            local_charset_repair: None,
             serial_receive_lf_as_crlf: false,
+            serial_lf_normalizer: ReceivedLfNormalizer::default(),
             serial: None,
         };
-        if charset_notice {
-            pane.show_local_charset_notice(cx);
+        if let Some(repair) = local_charset_repair {
+            pane.show_local_charset_notice(repair, cx);
         }
         pane.start_polling(cx);
         pane
@@ -4498,7 +4499,9 @@ impl TerminalPane {
             environment_notes: Vec::new(),
             input_policy: InputPolicy::default(),
             charset_notice: false,
+            local_charset_repair: None,
             serial_receive_lf_as_crlf: false,
+            serial_lf_normalizer: ReceivedLfNormalizer::default(),
             serial: None,
         };
         pane.start_polling(cx);
@@ -4685,7 +4688,9 @@ impl TerminalPane {
             environment_notes: Vec::new(),
             input_policy: InputPolicy::default(),
             charset_notice: false,
+            local_charset_repair: None,
             serial_receive_lf_as_crlf: false,
+            serial_lf_normalizer: ReceivedLfNormalizer::default(),
             serial: None,
         };
         pane.start_polling(cx);
@@ -4869,7 +4874,9 @@ impl TerminalPane {
             environment_notes: Vec::new(),
             input_policy: InputPolicy::default(),
             charset_notice: false,
+            local_charset_repair: None,
             serial_receive_lf_as_crlf: false,
+            serial_lf_normalizer: ReceivedLfNormalizer::default(),
             serial: None,
         };
         pane.start_polling(cx);
@@ -4900,6 +4907,7 @@ impl TerminalPane {
             self.core.set_charset(policy.charset);
         }
         self.charset_notice = false;
+        self.local_charset_repair = None;
         cx.notify();
     }
 
@@ -4916,21 +4924,26 @@ impl TerminalPane {
         self.charset_notice
     }
 
-    /// Shows the local-shell encoding notice for a session (R2).
-    pub fn show_local_charset_notice(&mut self, cx: &mut Context<Self>) {
+    /// Shows the local-shell encoding notice for a session (R2), naming the decoder
+    /// the session-only repair will select so its legacy output becomes readable.
+    pub fn show_local_charset_notice(&mut self, repair: TerminalCharset, cx: &mut Context<Self>) {
+        self.local_charset_repair = Some(repair);
         if !self.charset_notice {
             self.charset_notice = true;
             cx.notify();
         }
     }
 
-    /// Repairs only this session by switching it to UTF-8 and discarding any
-    /// incomplete legacy sequence, without changing any saved setting (R2).
+    /// Repairs only this local session by selecting the decoder its legacy locale
+    /// needs and discarding any incomplete sequence, without changing the shell's
+    /// saved settings or the system locale (R2).
     pub fn repair_charset_current_session(&mut self, cx: &mut Context<Self>) {
+        let charset = self.local_charset_repair.unwrap_or(TerminalCharset::Utf8);
         let mut policy = self.input_policy;
-        policy.charset = TerminalCharset::Utf8;
+        policy.charset = charset;
         self.input_policy = policy;
-        self.core.set_charset(TerminalCharset::Utf8);
+        self.core.set_charset(charset);
+        self.local_charset_repair = None;
         self.charset_notice = false;
         cx.notify();
     }
@@ -4944,6 +4957,7 @@ impl TerminalPane {
 
     /// Chooses whether received serial LF bytes are converted to CRLF (R2).
     pub fn set_serial_receive_lf_as_crlf(&mut self, receive: bool) {
+        self.serial_lf_normalizer.reset();
         self.serial_receive_lf_as_crlf = receive;
     }
 
@@ -5149,7 +5163,9 @@ impl TerminalPane {
             environment_notes: Vec::new(),
             input_policy: InputPolicy::default(),
             charset_notice: false,
+            local_charset_repair: None,
             serial_receive_lf_as_crlf: false,
+            serial_lf_normalizer: ReceivedLfNormalizer::default(),
             serial: None,
         };
         pane.start_polling(cx);
@@ -5423,7 +5439,9 @@ impl TerminalPane {
             environment_notes: Vec::new(),
             input_policy: InputPolicy::default(),
             charset_notice: false,
+            local_charset_repair: None,
             serial_receive_lf_as_crlf: false,
+            serial_lf_normalizer: ReceivedLfNormalizer::default(),
             serial: Some(SerialPane::with_format(
                 device, settings, local_echo, newline,
             )),
@@ -5668,6 +5686,7 @@ impl TerminalPane {
         let Some(PaneSource::Serial(link)) = self.source.as_ref() else {
             return;
         };
+        self.serial_lf_normalizer.reset();
         let hardware_flow = link.flow() == shellune_serial::FlowControl::Hardware;
         if let Some(serial) = self.serial.as_mut() {
             serial.set_hardware_flow(hardware_flow);
@@ -6026,7 +6045,9 @@ impl TerminalPane {
             environment_notes: Vec::new(),
             input_policy: InputPolicy::default(),
             charset_notice: false,
+            local_charset_repair: None,
             serial_receive_lf_as_crlf: false,
+            serial_lf_normalizer: ReceivedLfNormalizer::default(),
             serial: None,
         }
     }
@@ -6909,8 +6930,9 @@ impl TerminalPane {
         while !events.is_empty() {
             for event in coalesce_output(events) {
                 if let SourceEvent::Data(bytes) = event {
-                    let bytes = if self.serial.is_some() && self.serial_receive_lf_as_crlf {
-                        normalize_received_lf(&bytes)
+                    let normalize_lf = self.serial.is_some() && self.serial_receive_lf_as_crlf;
+                    let bytes = if normalize_lf {
+                        self.serial_lf_normalizer.normalize(&bytes)
                     } else {
                         bytes
                     };
@@ -7010,8 +7032,9 @@ impl TerminalPane {
     fn handle_event(&mut self, event: SourceEvent, cx: &mut Context<Self>) -> bool {
         match event {
             SourceEvent::Data(bytes) => {
-                let bytes = if self.serial.is_some() && self.serial_receive_lf_as_crlf {
-                    normalize_received_lf(&bytes)
+                let normalize_lf = self.serial.is_some() && self.serial_receive_lf_as_crlf;
+                let bytes = if normalize_lf {
+                    self.serial_lf_normalizer.normalize(&bytes)
                 } else {
                     bytes
                 };
