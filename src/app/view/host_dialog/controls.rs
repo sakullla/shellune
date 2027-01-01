@@ -16,6 +16,7 @@ pub(in crate::app::view) enum HostSwitch {
     Backspace,
     Delete,
     Enter,
+    Mcp,
 }
 
 impl HostSwitch {
@@ -32,6 +33,7 @@ impl HostSwitch {
             Self::Backspace => "hosts.field.backspace",
             Self::Delete => "hosts.field.delete",
             Self::Enter => "hosts.field.enter",
+            Self::Mcp => "hosts.editor.mcp_access",
         }
     }
 }
@@ -62,7 +64,7 @@ pub(in crate::app::view) struct HostEditorControls {
     pub(super) action_cursor: Cell<Option<usize>>,
     pub(super) discard: Cell<bool>,
     pub(super) diagnostics: ScrollHandle,
-    switches: [FocusHandle; 11],
+    switches: [FocusHandle; 12],
     switch_cursor: Cell<Option<(HostSwitch, usize)>>,
     revealed: Rc<Cell<Option<HostFocus>>>,
 }

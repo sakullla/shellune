@@ -555,6 +555,13 @@ pub struct HostConfig {
     /// stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sftp_remote_dir: Option<String>,
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    ///
+    /// Off by default and omitted when false so records written before the choice
+    /// existed stay byte-identical; enabling it makes the host file a format 3
+    /// document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_mcp: bool,
 }
 
 /// The stored shape of a host.
@@ -651,6 +658,9 @@ struct HostConfigWire {
     /// Absent in files written before a host could name an SFTP start folder.
     #[serde(default)]
     sftp_remote_dir: Option<String>,
+    /// Absent in files written before host-level MCP authorization existed.
+    #[serde(default)]
+    allow_mcp: bool,
 }
 
 impl TryFrom<HostConfigWire> for HostConfig {
@@ -729,6 +739,7 @@ impl TryFrom<HostConfigWire> for HostConfig {
             delete_mode: normalize_delete_mode(wire.delete_mode),
             enter_mode: normalize_enter_mode(wire.enter_mode),
             sftp_remote_dir: normalize_sftp_remote_dir(wire.sftp_remote_dir),
+            allow_mcp: wire.allow_mcp,
         })
     }
 }
@@ -849,6 +860,7 @@ impl HostConfig {
             delete_mode: None,
             enter_mode: None,
             sftp_remote_dir: None,
+            allow_mcp: false,
         })
     }
 
@@ -903,6 +915,7 @@ impl HostConfig {
             delete_mode: None,
             enter_mode: None,
             sftp_remote_dir: None,
+            allow_mcp: false,
         })
     }
 
@@ -1435,6 +1448,7 @@ impl HostConfig {
             || self.delete_mode.is_some()
             || self.enter_mode.is_some()
             || self.sftp_remote_dir.is_some()
+            || self.allow_mcp
     }
 
     /// Optional free-form multi-line notes, shown on hover (R1).
@@ -1535,6 +1549,26 @@ impl HostConfig {
     /// older records stay unchanged.
     pub fn set_sftp_remote_dir(&mut self, dir: Option<&str>) {
         self.sftp_remote_dir = normalize_sftp_remote_dir(dir.map(str::to_owned));
+    }
+
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    ///
+    /// Off unless the user explicitly enables it. Off records omit the field so an
+    /// older host file stays byte-identical.
+    #[must_use]
+    pub fn allow_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Alias of [`Self::allow_mcp`].
+    #[must_use]
+    pub fn allows_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Enables or disables MCP/AI agent access to this host (R6).
+    pub fn set_allow_mcp(&mut self, allow: bool) {
+        self.allow_mcp = allow;
     }
 
     /// The tags attached to this host, in saved order (R6).
@@ -2188,6 +2222,9 @@ pub struct RdpConfig {
     /// Optional tags for filtering and organization (R3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_mcp: bool,
 }
 
 /// The stored shape of an RDP connection.
@@ -2226,6 +2263,9 @@ struct RdpConfigWire {
     /// Absent in format 1 and format 2 files.
     #[serde(default)]
     tags: Vec<String>,
+    /// Absent in files written before host-level MCP authorization existed.
+    #[serde(default)]
+    allow_mcp: bool,
 }
 
 impl TryFrom<RdpConfigWire> for RdpConfig {
@@ -2252,6 +2292,7 @@ impl TryFrom<RdpConfigWire> for RdpConfig {
             proxy: wire.proxy,
             audio: wire.audio,
             tags: normalize_connection_tags(wire.tags)?,
+            allow_mcp: wire.allow_mcp,
         })
     }
 }
@@ -2285,6 +2326,7 @@ impl RdpConfig {
             proxy: None,
             audio: false,
             tags: Vec::new(),
+            allow_mcp: false,
         })
     }
 
@@ -2529,10 +2571,27 @@ impl RdpConfig {
         Ok(())
     }
 
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[must_use]
+    pub fn allow_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Alias of [`Self::allow_mcp`].
+    #[must_use]
+    pub fn allows_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Enables or disables MCP/AI agent access to this host (R6).
+    pub fn set_allow_mcp(&mut self, allow: bool) {
+        self.allow_mcp = allow;
+    }
+
     /// Whether this record uses a field only a format 3 host book can hold (R3, R8).
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
-        self.audio || !self.tags.is_empty()
+        self.audio || !self.tags.is_empty() || self.allow_mcp
     }
 }
 
@@ -2586,6 +2645,9 @@ pub struct VncConfig {
     /// Optional tags for filtering and organization (R3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_mcp: bool,
 }
 
 /// The stored shape of a VNC connection.
@@ -2620,6 +2682,9 @@ struct VncConfigWire {
     /// Absent in format 1 and format 2 files.
     #[serde(default)]
     tags: Vec<String>,
+    /// Absent in files written before host-level MCP authorization existed.
+    #[serde(default)]
+    allow_mcp: bool,
 }
 
 impl TryFrom<VncConfigWire> for VncConfig {
@@ -2642,6 +2707,7 @@ impl TryFrom<VncConfigWire> for VncConfig {
             proxy: wire.proxy,
             audio: wire.audio,
             tags: normalize_connection_tags(wire.tags)?,
+            allow_mcp: wire.allow_mcp,
         })
     }
 }
@@ -2672,6 +2738,7 @@ impl VncConfig {
             proxy: None,
             audio: false,
             tags: Vec::new(),
+            allow_mcp: false,
         })
     }
 
@@ -2882,10 +2949,27 @@ impl VncConfig {
         Ok(())
     }
 
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[must_use]
+    pub fn allow_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Alias of [`Self::allow_mcp`].
+    #[must_use]
+    pub fn allows_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Enables or disables MCP/AI agent access to this host (R6).
+    pub fn set_allow_mcp(&mut self, allow: bool) {
+        self.allow_mcp = allow;
+    }
+
     /// Whether this record uses a field only a format 3 host book can hold (R3, R8).
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
-        self.audio || !self.tags.is_empty()
+        self.audio || !self.tags.is_empty() || self.allow_mcp
     }
 }
 
@@ -2937,6 +3021,9 @@ pub struct SerialConfig {
     /// Off by default so a binary protocol and an untouched record keep their bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     receive_lf_as_crlf: bool,
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_mcp: bool,
 }
 
 /// The stored shape of a serial connection.
@@ -2980,6 +3067,9 @@ struct SerialConfigWire {
     /// Absent in files written before received line feeds could be converted (R2).
     #[serde(default)]
     receive_lf_as_crlf: bool,
+    /// Absent in files written before host-level MCP authorization existed.
+    #[serde(default)]
+    allow_mcp: bool,
 }
 
 fn default_baud() -> u32 {
@@ -3016,6 +3106,7 @@ impl TryFrom<SerialConfigWire> for SerialConfig {
             triggers: wire.triggers,
             tags: normalize_connection_tags(wire.tags)?,
             receive_lf_as_crlf: wire.receive_lf_as_crlf,
+            allow_mcp: wire.allow_mcp,
         })
     }
 }
@@ -3048,6 +3139,7 @@ impl SerialConfig {
             triggers: Vec::new(),
             tags: Vec::new(),
             receive_lf_as_crlf: false,
+            allow_mcp: false,
         })
     }
 
@@ -3317,10 +3409,27 @@ impl SerialConfig {
         Ok(())
     }
 
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[must_use]
+    pub fn allow_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Alias of [`Self::allow_mcp`].
+    #[must_use]
+    pub fn allows_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Enables or disables MCP/AI agent access to this host (R6).
+    pub fn set_allow_mcp(&mut self, allow: bool) {
+        self.allow_mcp = allow;
+    }
+
     /// Whether this record uses a field only a format 3 host book can hold (R3).
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
-        !self.tags.is_empty() || self.receive_lf_as_crlf
+        !self.tags.is_empty() || self.receive_lf_as_crlf || self.allow_mcp
     }
 }
 
@@ -3374,6 +3483,9 @@ pub struct TelnetConfig {
     /// Optional tags for filtering and organization (R3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_mcp: bool,
 }
 
 /// The stored shape of a Telnet connection.
@@ -3406,6 +3518,9 @@ struct TelnetConfigWire {
     /// Absent in format 1 and format 2 files.
     #[serde(default)]
     tags: Vec<String>,
+    /// Absent in files written before host-level MCP authorization existed.
+    #[serde(default)]
+    allow_mcp: bool,
 }
 
 fn default_telnet_port() -> Port {
@@ -3434,6 +3549,7 @@ impl TryFrom<TelnetConfigWire> for TelnetConfig {
             auto_reconnect: wire.auto_reconnect.map(AutoReconnectConfig::normalized),
             plaintext_confirmed: wire.plaintext_confirmed,
             tags: normalize_connection_tags(wire.tags)?,
+            allow_mcp: wire.allow_mcp,
         })
     }
 }
@@ -3464,6 +3580,7 @@ impl TelnetConfig {
             auto_reconnect: None,
             plaintext_confirmed: false,
             tags: Vec::new(),
+            allow_mcp: false,
         })
     }
 
@@ -3690,10 +3807,27 @@ impl TelnetConfig {
         Ok(())
     }
 
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[must_use]
+    pub fn allow_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Alias of [`Self::allow_mcp`].
+    #[must_use]
+    pub fn allows_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Enables or disables MCP/AI agent access to this host (R6).
+    pub fn set_allow_mcp(&mut self, allow: bool) {
+        self.allow_mcp = allow;
+    }
+
     /// Whether this record uses a field only a format 3 host book can hold (R3).
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
-        !self.tags.is_empty()
+        !self.tags.is_empty() || self.allow_mcp
     }
 }
 
@@ -3926,6 +4060,24 @@ impl ConnectionRecord {
             Self::Vnc(config) => config.audio(),
             Self::Ssh(_) | Self::Serial(_) | Self::Telnet(_) => false,
         }
+    }
+
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[must_use]
+    pub fn allow_mcp(&self) -> bool {
+        match self {
+            Self::Ssh(host) => host.allow_mcp(),
+            Self::Rdp(config) => config.allow_mcp(),
+            Self::Vnc(config) => config.allow_mcp(),
+            Self::Serial(config) => config.allow_mcp(),
+            Self::Telnet(config) => config.allow_mcp(),
+        }
+    }
+
+    /// Alias of [`Self::allow_mcp`].
+    #[must_use]
+    pub fn allows_mcp(&self) -> bool {
+        self.allow_mcp()
     }
 
     /// Whether the record uses anything only a format 3 host book can hold (R3, R6, R8).
@@ -5135,7 +5287,31 @@ mod sign_in_tests {
         assert_eq!(old.delete_mode(), None);
         assert_eq!(old.enter_mode(), None);
         assert_eq!(old.sftp_remote_dir(), None);
+        assert!(!old.allow_mcp());
+        assert!(!old.allows_mcp());
         assert!(!old.needs_format_v3());
+        // Host-level MCP authorization is off by default, omitted when off and
+        // round-trips when enabled (R6).
+        let mut mcp = host();
+        assert!(!mcp.allow_mcp());
+        mcp.set_allow_mcp(true);
+        assert!(mcp.allow_mcp());
+        assert!(mcp.allows_mcp());
+        assert!(mcp.needs_format_v3());
+        let stored = serde_json::to_value(&mcp).expect("encodes");
+        assert_eq!(stored["allow_mcp"], true);
+        let read: HostConfig = serde_json::from_value(stored).expect("reads");
+        assert!(read.allow_mcp());
+        mcp.set_allow_mcp(false);
+        assert!(
+            !serde_json::to_value(&mcp)
+                .expect("encodes")
+                .get("allow_mcp")
+                .is_some()
+        );
+        let mut serial_mcp = SerialConfig::new("serial-mcp", "COM4").expect("serial");
+        serial_mcp.set_allow_mcp(true);
+        assert!(serial_mcp.allow_mcp() && serial_mcp.needs_format_v3());
 
         // Terminal encoding and key mapping are optional, normalize defaults away and
         // round-trip through the stored record (R2).
@@ -5614,6 +5790,11 @@ mod connection_tests {
             ("ssh", "x11", json!("Restricted"), Some(json!("Off"))),
             ("ssh", "forward_agent", json!(true), Some(json!(false))),
             ("ssh", "shell_integration", json!(true), Some(json!(false))),
+            ("ssh", "allow_mcp", json!(true), Some(json!(false))),
+            ("rdp", "allow_mcp", json!(true), Some(json!(false))),
+            ("vnc", "allow_mcp", json!(true), Some(json!(false))),
+            ("serial", "allow_mcp", json!(true), Some(json!(false))),
+            ("telnet", "allow_mcp", json!(true), Some(json!(false))),
             ("ssh", "identity_file", json!("C:/keys/work key.pem"), None),
             ("ssh", "startup_command", json!("tmux attach"), None),
             ("ssh", "jumps", json!([HostId::new()]), Some(json!([]))),

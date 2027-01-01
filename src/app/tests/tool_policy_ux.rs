@@ -204,10 +204,9 @@ fn assistant_with_live_terminal<'a>(
     server: &shellune_ai::testing::MockAiServer,
     policy: Option<ToolPolicy>,
 ) -> (Entity<ShelluneView>, &'a mut VisualTestContext, SessionId) {
-    seed(
-        &dir.store(),
-        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
-    );
+    let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    host.set_allow_mcp(true);
+    seed(&dir.store(), vec![host]);
     seed_plain_ai_providers(dir, &["Local"], &server.base_url("/v1"));
     let (view, cx) = sync_window(cx, dir, secrets, Destination::Hosts);
     cx.simulate_resize(design_window());

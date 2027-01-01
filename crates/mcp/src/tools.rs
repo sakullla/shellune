@@ -1676,6 +1676,13 @@ async fn dispatch_tool_call_inner(
         raw_arguments
     };
 
+    // Host-level MCP authorization is enforced once here, before any tool parses
+    // or prompts: host ids named directly and session ids resolved through their
+    // bound saved host are both checked against the current allow_mcp state (R6).
+    if let Some(denied) = authorize_tool_target(tool_name, &args_value, backend).await {
+        return denied;
+    }
+
     match tool_name {
         "list_hosts" => {
             let args: ListHostsArgs = match parse_args(tool_name, args_value) {
@@ -1688,8 +1695,16 @@ async fn dispatch_tool_call_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|g| format!("group:{g}"));
+            let access = match backend.host_access().await {
+                Ok(access) => access,
+                Err(error) => return ToolDispatchResult::backend_err(&error, target, false),
+            };
             match backend.list_hosts(args.query, args.group).await {
                 Ok(hosts) => {
+                    let hosts: Vec<_> = hosts
+                        .into_iter()
+                        .filter(|host| access.host_is_allowed(&host.id))
+                        .collect();
                     ToolDispatchResult::read_ok(tool_ok(json!({ "hosts": hosts })), target)
                 }
                 Err(error) => ToolDispatchResult::backend_err(&error, target, false),
@@ -3482,6 +3497,91 @@ impl From<ApprovalError> for GateError {
 fn parse_args<T: for<'de> Deserialize<'de>>(tool_name: &str, value: Value) -> Result<T, String> {
     serde_json::from_value(value)
         .map_err(|error| format!("invalid arguments for tool '{tool_name}': {error}"))
+}
+
+fn string_arg<'a>(args: &'a Value, field: &str) -> Option<&'a str> {
+    args.get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// Extracts the `(session_id, host_id)` authorization targets a tool names.
+///
+/// `create_note` carries a `host:<uuid>` scope string rather than a host_id
+/// field; every other host/session-targeting tool names its target in the
+/// conventional argument.
+fn tool_authorization_targets<'a>(
+    tool_name: &str,
+    args: &'a Value,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let session = match tool_name {
+        "read_terminal_output"
+        | "read_command_blocks"
+        | "insert_terminal_text"
+        | "execute_terminal_command"
+        | "sftp_list_dir"
+        | "sftp_read_file"
+        | "sftp_write_file"
+        | "sftp_upload_file"
+        | "sftp_download_file"
+        | "sftp_delete_path"
+        | "sftp_rename_path"
+        | "read_monitor_metrics"
+        | "list_monitor_processes"
+        | "list_monitor_runtime" => string_arg(args, "session_id"),
+        _ => None,
+    };
+    let host = match tool_name {
+        "connect_host" | "search_notes" => string_arg(args, "host_id"),
+        "create_note" => string_arg(args, "scope").and_then(|scope| scope.strip_prefix("host:")),
+        _ => None,
+    };
+    (session, host)
+}
+
+/// Returns a refusal when the tool targets an unauthorized host or a session
+/// bound to one (R6). Unknown sessions and host ids pass through so the normal
+/// dispatch returns the existing not-found error.
+async fn authorize_tool_target(
+    tool_name: &str,
+    args: &Value,
+    backend: &dyn McpBackend,
+) -> Option<ToolDispatchResult> {
+    let (session_id, host_id) = tool_authorization_targets(tool_name, args);
+    if session_id.is_none() && host_id.is_none() {
+        return None;
+    }
+    let target = session_id.or(host_id).map(str::to_owned);
+    let access = match backend.host_access().await {
+        Ok(access) => access,
+        Err(error) => return Some(ToolDispatchResult::backend_err(&error, target, false)),
+    };
+    if let Some(session_id) = session_id
+        && let Some(host_id) = access.session_host(session_id)
+        && !access.host_is_allowed(host_id)
+    {
+        let error = McpBackendError::HostNotAuthorized {
+            host_id: host_id.to_owned(),
+            session_id: Some(session_id.to_owned()),
+        };
+        return Some(ToolDispatchResult::backend_err(&error, target, false));
+    }
+    if let Some(host_id) = host_id
+        && access.host_is_known(host_id)
+        && !access.host_is_allowed(host_id)
+    {
+        let error = McpBackendError::HostNotAuthorized {
+            host_id: host_id.to_owned(),
+            session_id: None,
+        };
+        return Some(ToolDispatchResult::backend_err(
+            &error,
+            Some(host_id.to_owned()),
+            false,
+        ));
+    }
+    None
 }
 
 fn parse_host_id(raw: &str) -> Result<HostId, String> {

@@ -69,6 +69,7 @@ fn windows_machine() -> Fixture {
     let mut web = HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("host");
     web.set_auth(Some(AuthMethodKind::Password));
     web.set_remember_secret(true);
+    web.set_allow_mcp(true);
     web.set_group_path(Some(GroupPath::parse("Prod").expect("path")));
     let password_host = web.id();
     hosts.insert(web).expect("inserted");
@@ -259,6 +260,20 @@ fn a_document_round_trips_through_json_and_onto_another_machine() {
     assert_eq!(applied.state, expected);
     assert!(loaded.hosts.is_favorite(fixture.key_host));
     assert_eq!(loaded.hosts.recents().len(), 1);
+    assert!(
+        loaded
+            .hosts
+            .host(fixture.password_host)
+            .is_some_and(HostConfig::allow_mcp),
+        "MCP host authorization travels with backups and imports (R6)"
+    );
+    assert!(
+        !loaded
+            .hosts
+            .host(fixture.key_host)
+            .is_some_and(HostConfig::allow_mcp),
+        "hosts without authorization stay unauthorized after import"
+    );
 
     // Applying the same document again changes nothing and writes nothing.
     let again = read

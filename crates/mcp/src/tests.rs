@@ -27,11 +27,21 @@ fn build_fixture_backend() -> Arc<MockMcpBackend> {
         .expect("valid ssh host");
     ssh_host.set_identity_file(Some("/home/ops/.ssh/id_prod_private_key"));
     ssh_host.set_group(Some("Production/Web"));
+    ssh_host.set_allow_mcp(true);
     let ssh_host_id = ssh_host.id();
     backend.add_host(ConnectionRecord::Ssh(ssh_host));
 
+    // A saved host that has not opted in to MCP/AI agent access (R6): default off.
+    let mut locked_host = HostConfig::new("locked-db", "10.20.30.41", 2222, "db-secret-user")
+        .expect("valid locked ssh host");
+    locked_host.set_group(Some("Production/Database"));
+    let locked_host_id = locked_host.id();
+    assert!(!locked_host.allow_mcp());
+    backend.add_host(ConnectionRecord::Ssh(locked_host));
+
     let mut serial = SerialConfig::new("router-console", "/dev/ttyUSB0").expect("valid serial");
     serial.set_group(Some("Lab/Hardware"));
+    serial.set_allow_mcp(true);
     backend.add_host(ConnectionRecord::Serial(serial));
 
     let mut lines = Vec::new();
@@ -140,6 +150,31 @@ fn build_fixture_backend() -> Arc<MockMcpBackend> {
             is_alternate_screen: false,
         },
         scrollback: String::new(),
+        blocks: Vec::new(),
+        inserted_texts: Vec::new(),
+        executed_commands: Vec::new(),
+        sftp_files: std::collections::HashMap::new(),
+        wait_completion_reply: None,
+    });
+
+    backend.add_session(MockSession {
+        summary: McpSessionSummary {
+            session_id: "sess-locked-4".to_owned(),
+            pane_id: "pane-4".to_owned(),
+            tab_id: "tab-3".to_owned(),
+            tab_title: "locked-db".to_owned(),
+            title: "locked-db".to_owned(),
+            protocol: "ssh".to_owned(),
+            host_id: Some(locked_host_id.to_string()),
+            host_name: Some("locked-db".to_owned()),
+            is_live: true,
+            is_active: false,
+            split_pane_count: 1,
+            supports_terminal_io: true,
+            cwd: Some("/srv/locked".to_owned()),
+            is_alternate_screen: false,
+        },
+        scrollback: "authorized-only secret scrollback".to_owned(),
         blocks: Vec::new(),
         inserted_texts: Vec::new(),
         executed_commands: Vec::new(),
@@ -1098,7 +1133,7 @@ fn audit_observer_records_all_ten_tools_outcomes_and_never_leaks_secrets() {
                 sink.lock().expect("lock").push(event);
             }));
 
-        let server = McpServer::start(config, token.clone(), backend, Arc::new(gate))
+        let server = McpServer::start(config, token.clone(), backend.clone(), Arc::new(gate))
             .await
             .expect("start");
         let addr = server.local_addr();
@@ -1391,6 +1426,159 @@ fn audit_observer_records_all_ten_tools_outcomes_and_never_leaks_secrets() {
                 );
             }
         }
+
+        // Host-level MCP authorization (R6): the unauthorized host is hidden from
+        // list_hosts, direct host-id and session-id calls are refused with an
+        // explicit error and every refusal is written to the existing audit log.
+        let locked_host_id = backend
+            .state()
+            .hosts
+            .iter()
+            .find(|host| host.name() == "locked-db")
+            .expect("locked fixture host")
+            .id()
+            .to_string();
+        let visible_hosts = call_tool(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "list_hosts",
+            json!({}),
+        )
+        .await;
+        assert_eq!(visible_hosts["result"]["isError"], false);
+        let visible_text = visible_hosts["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(visible_text.contains("prod-web-01"), "{visible_text}");
+        assert!(visible_text.contains("router-console"), "{visible_text}");
+        assert!(
+            !visible_text.contains("locked-db") && !visible_text.contains(&locked_host_id),
+            "unauthorized host must be filtered from list_hosts: {visible_text}"
+        );
+
+        let denied_direct = call_tool(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "connect_host",
+            json!({ "host_id": locked_host_id }),
+        )
+        .await;
+        assert_eq!(denied_direct["result"]["isError"], true, "{denied_direct}");
+        assert_eq!(
+            denied_direct["result"]["structuredContent"]["error"]["code"], "host_not_authorized",
+            "{denied_direct}"
+        );
+
+        let denied_session = call_tool(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "read_terminal_output",
+            json!({ "session_id": "sess-locked-4" }),
+        )
+        .await;
+        assert_eq!(
+            denied_session["result"]["isError"], true,
+            "{denied_session}"
+        );
+        assert_eq!(
+            denied_session["result"]["structuredContent"]["error"]["code"], "host_not_authorized",
+            "{denied_session}"
+        );
+
+        let denied_resource = rpc(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "resources/read",
+            json!({ "uri": "shellune://sessions/sess-locked-4/output" }),
+        )
+        .await;
+        assert!(
+            denied_resource["error"]["data"]["code"] == "host_not_authorized",
+            "{denied_resource}"
+        );
+        let denied_prompt = rpc(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "prompts/get",
+            json!({
+                "name": "troubleshoot_session",
+                "arguments": { "session_id": "sess-locked-4" }
+            }),
+        )
+        .await;
+        assert!(
+            denied_prompt["error"]["data"]["code"] == "host_not_authorized",
+            "{denied_prompt}"
+        );
+
+        // Authorized hosts still work through direct and session tools (enable
+        // one fixture host again through the shared lock would mutate it for
+        // other assertions; prod-web-01 is already authorized and read below).
+        let allowed_read = call_tool(
+            addr,
+            rotated_token.expose(),
+            &session_id,
+            "read_terminal_output",
+            json!({ "session_id": "sess-live-1", "max_lines": 2 }),
+        )
+        .await;
+        assert_eq!(allowed_read["result"]["isError"], false, "{allowed_read}");
+
+        let recorded = events.lock().expect("lock").clone();
+        let connect_denial = recorded
+            .iter()
+            .rev()
+            .find(|event| event.tool_name == "connect_host")
+            .expect("connect_host denial audit event");
+        assert_eq!(connect_denial.outcome, McpAuditOutcome::Failed);
+        assert_eq!(
+            connect_denial.target_summary.as_deref(),
+            Some(locked_host_id.as_str())
+        );
+        assert!(
+            connect_denial
+                .error_summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("host_not_authorized")
+                    || summary.contains("not authorized")),
+            "{connect_denial:?}"
+        );
+        let session_denials: Vec<&McpAuditEvent> = recorded
+            .iter()
+            .filter(|event| {
+                event.tool_name == "read_terminal_output"
+                    && event.outcome == McpAuditOutcome::Failed
+            })
+            .collect();
+        assert!(
+            session_denials
+                .iter()
+                .any(|event| event.target_summary.as_deref() == Some("sess-locked-4")),
+            "{session_denials:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|event| event.tool_name == "resources/read"
+                    && event.outcome == McpAuditOutcome::Failed
+                    && event.target_summary.as_deref()
+                        == Some("shellune://sessions/sess-locked-4/output")),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|event| event.tool_name == "prompts/get"
+                && event.outcome == McpAuditOutcome::Failed
+                && event
+                    .target_summary
+                    .as_deref()
+                    .is_some_and(|target| target.contains("sess-locked-4"))),
+            "{recorded:?}"
+        );
 
         server.shutdown().await;
     });

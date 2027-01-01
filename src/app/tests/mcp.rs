@@ -190,7 +190,18 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         shellune_core::HostConfig::new("prod-api", "10.99.0.10", 22, "deploy-secret-user")
             .expect("valid ssh host");
     ssh_host.set_group(Some("prod/web".to_owned()));
+    ssh_host.set_allow_mcp(true);
     book.insert(ssh_host).expect("insert host");
+    let mut locked_host =
+        shellune_core::HostConfig::new("locked-db", "10.99.0.11", 22, "db-secret-user")
+            .expect("valid locked ssh host");
+    locked_host.set_group(Some("prod/db".to_owned()));
+    assert!(
+        !locked_host.allow_mcp(),
+        "a host defaults to MCP use off (R6)"
+    );
+    let locked_host_id = locked_host.id();
+    book.insert(locked_host).expect("insert locked host");
     dir.store().save(&book).expect("save hosts");
 
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
@@ -329,6 +340,68 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         !hosts_reply.body.contains("deploy-secret-user"),
         "list_hosts must remain desensitized: {}",
         hosts_reply.body
+    );
+    assert!(
+        !hosts_reply.body.contains("locked-db")
+            && !hosts_reply.body.contains(&locked_host_id.to_string()),
+        "unauthorized hosts must not be listed by MCP (R6): {}",
+        hosts_reply.body
+    );
+
+    // Direct host-id calls to an unauthorized host are refused explicitly without
+    // opening an approval prompt, and the refusal is recorded in the audit log (R6).
+    let rx_locked = spawn_mcp_post(
+        port,
+        Some(token.clone()),
+        None,
+        Some(sid.clone()),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "connect_host",
+                "arguments": { "host_id": locked_host_id.to_string() }
+            }
+        })
+        .to_string(),
+    );
+    let locked_reply = pump_until_mcp_reply(cx, &rx_locked).expect("connect_host denied");
+    let locked_json: serde_json::Value = serde_json::from_str(&locked_reply.body).expect("json");
+    assert_eq!(
+        locked_json["result"]["isError"].as_bool(),
+        Some(true),
+        "{locked_json}"
+    );
+    assert_eq!(
+        locked_json["result"]["structuredContent"]["error"]["code"].as_str(),
+        Some("host_not_authorized"),
+        "{locked_json}"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).mcp_pending_approval_count_for_test()),
+        0,
+        "an unauthorized host is refused before any approval banner"
+    );
+    cx.run_until_parked();
+    let audits = cx.update(|_window, app| view.read(app).mcp_audit_events_for_test());
+    let locked_audit = audits
+        .iter()
+        .find(|event| {
+            event.tool_name == "connect_host"
+                && event.outcome == shellune_mcp::McpAuditOutcome::Failed
+        })
+        .unwrap_or_else(|| panic!("expected connect_host denial audit event: {audits:?}"));
+    assert_eq!(
+        locked_audit.target_summary.as_deref(),
+        Some(locked_host_id.to_string().as_str())
+    );
+    assert!(
+        locked_audit
+            .error_summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("not authorized")),
+        "{locked_audit:?}"
     );
 
     // 5. One-click copy for Streamable HTTP config (Claude Code preset: EnvVar default + Inline),
@@ -475,7 +548,7 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
 fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blocking(
     cx: &mut TestAppContext,
 ) {
-    let (view, cx) = remote_view(cx);
+    let (view, cx) = remote_view_with_host(cx, |host| host.set_allow_mcp(true));
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_id = live_remote(cx, &view);
 
@@ -944,7 +1017,7 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
 
 #[gpui::test]
 fn mcp_approval_toctou_expired_front_never_approves_unseen_queued_command(cx: &mut TestAppContext) {
-    let (view, cx) = remote_view(cx);
+    let (view, cx) = remote_view_with_host(cx, |host| host.set_allow_mcp(true));
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_id = live_remote(cx, &view);
 

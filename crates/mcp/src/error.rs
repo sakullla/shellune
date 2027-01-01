@@ -124,6 +124,14 @@ pub enum McpBackendError {
         /// Requested host identifier.
         host_id: String,
     },
+    /// The target host has not authorized MCP/AI agent use (R6).
+    #[error("{}", host_not_authorized_message(host_id, session_id.as_deref()))]
+    HostNotAuthorized {
+        /// Saved host identifier whose MCP permission is off.
+        host_id: String,
+        /// Session identifier that resolved to that host, when applicable.
+        session_id: Option<String>,
+    },
     /// The saved host's protocol is not supported by this MCP operation.
     #[error("protocol '{protocol}' is not supported by this MCP operation")]
     UnsupportedProtocol {
@@ -166,6 +174,17 @@ pub enum McpBackendError {
     },
 }
 
+fn host_not_authorized_message(host_id: &str, session_id: Option<&str>) -> String {
+    match session_id {
+        Some(session_id) => format!(
+            "session '{session_id}' belongs to host '{host_id}', which is not authorized for MCP or AI agent use; enable 'Allow MCP/AI agent use' for that host"
+        ),
+        None => format!(
+            "host '{host_id}' is not authorized for MCP or AI agent use; enable 'Allow MCP/AI agent use' for that host"
+        ),
+    }
+}
+
 impl McpBackendError {
     /// Stable machine-readable error code exposed in structured MCP tool errors.
     #[must_use]
@@ -179,6 +198,7 @@ impl McpBackendError {
             Self::SessionNotTerminal { .. } => "session_not_terminal",
             Self::NoteNotFound { .. } => "note_not_found",
             Self::HostNotFound { .. } => "host_not_found",
+            Self::HostNotAuthorized { .. } => "host_not_authorized",
             Self::UnsupportedProtocol { .. } => "unsupported_protocol",
             Self::SftpUnavailable { .. } => "sftp_unavailable",
             Self::BinaryFileRejected { .. } => "binary_file_rejected",

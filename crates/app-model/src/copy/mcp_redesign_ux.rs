@@ -191,6 +191,16 @@ locale_table! {
             "本地目标路径 ← 远端源文件（本地文件存在时将覆盖）";
         /// Content header in approval card for SFTP rename.
         approval_sftp_rename_label: "New remote path", "新的远端路径";
+        /// Host editor: heading of the per-host MCP/AI agent authorization switch (R6).
+        host_mcp_access_label: "Allow MCP/AI agent use", "允许 MCP/AI agent 使用";
+        /// Host editor: switch off segment for MCP authorization (R6).
+        host_mcp_access_off: "Off", "关闭";
+        /// Host editor: switch on segment for MCP authorization (R6).
+        host_mcp_access_on: "On", "开启";
+        /// Host editor: what enabling MCP authorization allows (R6).
+        host_mcp_access_note:
+            "Off by default. When on, MCP clients and the assistant may list this host and use its sessions, terminal and files. Tool policy and approvals still apply.",
+            "默认关闭。开启后，MCP 客户端与助手可以列出此主机并使用其会话、终端和文件；工具权限与审批仍然生效。";
     }
 }
 

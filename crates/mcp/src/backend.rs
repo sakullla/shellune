@@ -1186,6 +1186,52 @@ pub struct McpMonitorRuntimeResult {
     pub redacted: bool,
 }
 
+/// Current host-level MCP authorization snapshot used by the unified dispatch
+/// guard (R6).
+///
+/// A backend exposes which saved hosts exist, which of them explicitly allow
+/// MCP/AI access, and which saved host each session belongs to. The dispatch
+/// layer refuses calls that target an unauthorized host or a session bound to
+/// one, before any approval prompt or side effect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpHostAccess {
+    /// Every saved host identifier known to the backend.
+    pub known_host_ids: Vec<String>,
+    /// Saved host identifiers that explicitly allow MCP/AI access.
+    pub allowed_host_ids: Vec<String>,
+    /// Session identifier -> saved host identifier associations.
+    pub session_host_ids: Vec<(String, String)>,
+}
+
+impl McpHostAccess {
+    /// Whether `host_id` names a saved host, regardless of authorization.
+    #[must_use]
+    pub fn host_is_known(&self, host_id: &str) -> bool {
+        let needle = host_id.trim();
+        self.known_host_ids
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(needle))
+    }
+
+    /// Whether `host_id` is explicitly authorized for MCP/AI use.
+    #[must_use]
+    pub fn host_is_allowed(&self, host_id: &str) -> bool {
+        let needle = host_id.trim();
+        self.allowed_host_ids
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(needle))
+    }
+
+    /// The saved host id bound to `session_id`, when the session belongs to one.
+    #[must_use]
+    pub fn session_host(&self, session_id: &str) -> Option<&str> {
+        self.session_host_ids
+            .iter()
+            .find(|(session, _)| session == session_id)
+            .map(|(_, host)| host.as_str())
+    }
+}
+
 /// Render-independent backend interface implemented by Shellune's application
 /// controller (and by in-memory mocks in tests) to serve MCP tools, Resources,
 /// and Prompts (R7, R8, R10, R11).
@@ -1199,7 +1245,12 @@ pub struct McpMonitorRuntimeResult {
 /// * no method ever exposes Vault contents, passwords, passphrases, private
 ///   keys, or Bearer Tokens.
 pub trait McpBackend: Send + Sync + 'static {
-    /// Lists desensitized metadata for saved hosts/connections.
+    /// Returns the current host authorization snapshot used by the unified
+    /// MCP dispatch guard (R6).
+    fn host_access(&self) -> BoxFuture<'_, Result<McpHostAccess, McpBackendError>>;
+
+    /// Lists desensitized metadata for saved hosts/connections that allow
+    /// MCP/AI access (R6).
     fn list_hosts(
         &self,
         query: Option<String>,

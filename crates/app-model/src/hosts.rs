@@ -1050,6 +1050,10 @@ pub struct HostDraft {
     /// Whether SSH sessions to this host type the shell integration bootstrap at
     /// their first prompt (R1). Off by default.
     shell_integration: bool,
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    ///
+    /// Off by default; the field travels with the host record through backups and sync.
+    allow_mcp: bool,
     /// Optional per-host SSH transport security profile override (R2).
     /// `None` inherits the global security profile preference.
     security_profile: Option<SshSecurityProfile>,
@@ -1103,6 +1107,7 @@ impl HostDraft {
             x11: X11Forwarding::Off,
             forward_agent: false,
             shell_integration: false,
+            allow_mcp: false,
             security_profile: None,
             auto_reconnect: None,
             connection: HostConnectionDraft::of(None, ConnectionDefaults::default()),
@@ -1170,6 +1175,7 @@ impl HostDraft {
             x11: host.x11(),
             forward_agent: host.forward_agent(),
             shell_integration: host.shell_integration(),
+            allow_mcp: host.allow_mcp(),
             security_profile: host.security_profile(),
             auto_reconnect: host.auto_reconnect(),
             connection: HostConnectionDraft::of(host.connection(), ConnectionDefaults::default()),
@@ -1380,6 +1386,19 @@ impl HostDraft {
     pub fn set_shell_integration(&mut self, on: bool) -> bool {
         let changed = self.shell_integration != on;
         self.shell_integration = on;
+        changed
+    }
+
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[must_use]
+    pub fn allow_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Enables or disables MCP/AI agent access, returning whether it changed (R6).
+    pub fn set_allow_mcp(&mut self, allow: bool) -> bool {
+        let changed = self.allow_mcp != allow;
+        self.allow_mcp = allow;
         changed
     }
 
@@ -2012,6 +2031,7 @@ impl HostDraft {
         host.set_x11(self.x11);
         host.set_forward_agent(self.forward_agent);
         host.set_shell_integration(self.shell_integration);
+        host.set_allow_mcp(self.allow_mcp);
         host.set_security_profile(self.security_profile);
         host.set_auto_reconnect(self.auto_reconnect);
         Ok(())
@@ -5882,6 +5902,8 @@ pub struct ProtocolDraft {
     local_echo: bool,
     /// Whether a received LF is shown as CRLF (R2).
     receive_lf_as_crlf: bool,
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    allow_mcp: bool,
     remember: bool,
     /// The proxy a desktop connection is carried through (R5).
     proxy: ProxyDraft,
@@ -5931,6 +5953,7 @@ impl ProtocolDraft {
             flow: SerialFlow::default(),
             local_echo: false,
             receive_lf_as_crlf: false,
+            allow_mcp: false,
             // Matches SSH's default: a password typed on a new connection is kept unless
             // the user unticks "Remember password" (R4).
             remember: true,
@@ -6001,6 +6024,7 @@ impl ProtocolDraft {
                 draft.certificate = config.certificate();
                 draft.clipboard = config.clipboard();
                 draft.audio = config.audio();
+                draft.allow_mcp = config.allow_mcp();
                 draft.drive_folder = config.drive_folder().unwrap_or_default().to_owned();
                 draft.remember = config.remembers_secret();
                 draft.has_saved_secret = config.remembers_secret();
@@ -6024,6 +6048,7 @@ impl ProtocolDraft {
                 draft.security = config.security();
                 draft.clipboard = config.clipboard();
                 draft.audio = config.audio();
+                draft.allow_mcp = config.allow_mcp();
                 draft.remember = config.remembers_secret();
                 draft.has_saved_secret = config.remembers_secret();
                 draft.credential = config.credential_id();
@@ -6048,6 +6073,7 @@ impl ProtocolDraft {
                 draft.flow = config.flow();
                 draft.local_echo = config.local_echo();
                 draft.receive_lf_as_crlf = config.receive_lf_as_crlf();
+                draft.allow_mcp = config.allow_mcp();
                 draft.login_script = config.login_script().to_vec();
                 draft.triggers = config.triggers().to_vec();
                 draft
@@ -6067,6 +6093,7 @@ impl ProtocolDraft {
                 draft.user = config.user().unwrap_or_default().to_owned();
                 draft.proxy = ProxyDraft::of(config.proxy());
                 draft.jumps = config.jumps().to_vec();
+                draft.allow_mcp = config.allow_mcp();
                 draft.telnet_base = Some(config.clone());
                 draft.login_script = config.login_script().to_vec();
                 draft.triggers = config.triggers().to_vec();
@@ -6310,6 +6337,21 @@ impl ProtocolDraft {
             return false;
         }
         self.receive_lf_as_crlf = receive;
+        true
+    }
+
+    /// Whether MCP clients and the built-in AI assistant may use this host (R6).
+    #[must_use]
+    pub fn allow_mcp(&self) -> bool {
+        self.allow_mcp
+    }
+
+    /// Enables or disables MCP/AI agent access, returning whether it changed (R6).
+    pub fn set_allow_mcp(&mut self, allow: bool) -> bool {
+        if self.allow_mcp == allow {
+            return false;
+        }
+        self.allow_mcp = allow;
         true
     }
 
@@ -6568,6 +6610,7 @@ impl ProtocolDraft {
                 config.set_certificate(self.certificate);
                 config.set_clipboard(self.clipboard);
                 config.set_audio(self.audio);
+                config.set_allow_mcp(self.allow_mcp);
                 // A blank folder turns the mapping off; the domain trims it and
                 // refuses a control character on the folder field.
                 config
@@ -6600,6 +6643,7 @@ impl ProtocolDraft {
                 config.set_security(self.security);
                 config.set_clipboard(self.clipboard);
                 config.set_audio(self.audio);
+                config.set_allow_mcp(self.allow_mcp);
                 config.set_credential_id(self.credential_id());
                 config.set_remember_secret(self.keeps_secret());
                 config.set_proxy(proxy()?);
@@ -6629,6 +6673,7 @@ impl ProtocolDraft {
                 config.set_flow(self.flow);
                 config.set_local_echo(self.local_echo);
                 config.set_receive_lf_as_crlf(self.receive_lf_as_crlf);
+                config.set_allow_mcp(self.allow_mcp);
                 config
                     .set_login_script(self.login_script.clone())
                     .map_err(|problem| automation_problem(&problem))?;
@@ -6679,6 +6724,7 @@ impl ProtocolDraft {
                     .map_err(|reason| ConnectionProblem::new(ConnectionFormField::Group, reason))?;
                 config.set_jumps(self.jumps.iter().copied());
                 config.set_proxy(proxy()?);
+                config.set_allow_mcp(self.allow_mcp);
                 config
                     .set_login_script(self.login_script.clone())
                     .map_err(|problem| automation_problem(&problem))?;
@@ -7159,6 +7205,7 @@ Host a3
         numbers.set_delete_mode(Some("del"));
         numbers.set_enter_mode(Some("crlf"));
         numbers.set_transfer_protocol(TransferProtocol::Scp);
+        numbers.set_allow_mcp(true);
         numbers.set_connection(Some(
             HostConnection::new(Some(20), Some(5), Some(8)).expect("valid numbers"),
         ));
@@ -7198,14 +7245,17 @@ Host a3
         rdp.set_clipboard(false);
         rdp.set_drive_folder(Some(r"D:\Shared")).expect("a path");
         rdp.set_audio(true);
+        rdp.set_allow_mcp(true);
         rdp.set_remember_secret(true);
         let mut vnc = VncConfig::new("wall", "10.0.0.10").expect("valid");
         vnc.set_security(VncSecurity::EncryptedOnly);
         vnc.set_clipboard(false);
+        vnc.set_allow_mcp(true);
         vnc.set_proxy(Some(proxy));
         let mut telnet = TelnetConfig::new("switch", "10.0.0.11").expect("valid");
         telnet.set_jumps([hop.id()]);
         telnet.set_plaintext_confirmed(true);
+        telnet.set_allow_mcp(true);
         telnet.set_auto_reconnect(Some(shellune_core::AutoReconnectConfig {
             enabled: true,
             ..shellune_core::AutoReconnectConfig::default()
@@ -7217,6 +7267,7 @@ Host a3
         serial.set_flow(SerialFlow::Hardware);
         serial.set_local_echo(true);
         serial.set_receive_lf_as_crlf(true);
+        serial.set_allow_mcp(true);
         for (case, saved) in [
             ("RDP", ConnectionRecord::Rdp(rdp)),
             ("VNC", ConnectionRecord::Vnc(vnc)),
@@ -7254,6 +7305,25 @@ Host a3
         assert_eq!(reopened.backspace_mode(), BackspaceMode::Bs);
         assert_eq!(reopened.delete_mode(), DeleteMode::Del);
         assert_eq!(reopened.enter_mode(), EnterMode::CrLf);
+        assert!(!reopened.allow_mcp());
+        let mut mcp_form = reopened;
+        assert!(mcp_form.set_allow_mcp(true));
+        assert!(!mcp_form.set_allow_mcp(true));
+        mcp_form.set_text(HostField::Name, "mcp-box");
+        mcp_form.set_text(HostField::Address, "10.0.0.18");
+        mcp_form.set_text(HostField::User, "ops");
+        let mcp_host = mcp_form
+            .build(None)
+            .expect("the form builds")
+            .host()
+            .clone();
+        assert!(mcp_host.allow_mcp());
+        assert!(mcp_host.needs_format_v3());
+        assert!(HostDraft::edit(&mcp_host).allow_mcp());
+        let mut protocol = ProtocolDraft::create(ProtocolKind::Serial);
+        assert!(!protocol.allow_mcp());
+        assert!(protocol.set_allow_mcp(true));
+        assert!(!protocol.set_allow_mcp(true));
         let mut plain = HostDraft::create();
         plain.set_text(HostField::Name, "plain");
         plain.set_text(HostField::Address, "10.0.0.9");

@@ -30,7 +30,7 @@ use shellune_mcp::{
     MAX_EXECUTE_WAIT_TIMEOUT_SECS, MAX_LIST_SNIPPETS_LIMIT, MAX_MONITOR_PROCESSES_LIMIT,
     MAX_MONITOR_RUNTIME_LIMIT, McpAuditEvent, McpAuditObserver, McpAuditOutcome, McpBackendError,
     McpClientPreset, McpCommandBlock, McpCommandBlocksResponse, McpCpuCoreMetric, McpDiskIoMetric,
-    McpDiskMountMetric, McpHostSummary, McpMemoryMetric, McpMonitorContainerEntry,
+    McpDiskMountMetric, McpHostAccess, McpHostSummary, McpMemoryMetric, McpMonitorContainerEntry,
     McpMonitorContainerPort, McpMonitorMetricsResult, McpMonitorPortEntry, McpMonitorProcessEntry,
     McpMonitorProcessSort, McpMonitorProcessesResult, McpMonitorRuntimeQuery,
     McpMonitorRuntimeResult, McpMonitorServiceEntry, McpNetInterfaceMetric, McpNoteDetail,
@@ -2950,6 +2950,9 @@ impl ShelluneView {
 
     fn handle_mcp_backend_call(&mut self, call: McpBackendCall, cx: &mut Context<Self>) {
         match call {
+            McpBackendCall::HostAccess { reply } => {
+                let _ = reply.send(Ok(self.mcp_host_access()));
+            }
             McpBackendCall::ListHosts {
                 query,
                 group,
@@ -3107,6 +3110,95 @@ impl ShelluneView {
         }
     }
 
+    /// Builds the host-level MCP authorization snapshot from the current saved
+    /// hosts and workspace sessions (R6).
+    pub(crate) fn mcp_host_access(&self) -> McpHostAccess {
+        let known_host_ids = self
+            .book
+            .records()
+            .iter()
+            .map(|record| record.id().to_string())
+            .collect();
+        let allowed_host_ids = self
+            .book
+            .records()
+            .iter()
+            .filter(|record| record.allow_mcp())
+            .map(|record| record.id().to_string())
+            .collect();
+        let session_host_ids = self
+            .workspace
+            .sessions()
+            .items()
+            .iter()
+            .filter_map(|session| match session.kind() {
+                SessionKind::Local { .. } => None,
+                SessionKind::Remote { host }
+                | SessionKind::Serial { host }
+                | SessionKind::Telnet { host }
+                | SessionKind::Rdp { host }
+                | SessionKind::Vnc { host } => Some((session.id().to_string(), host.to_string())),
+            })
+            .collect();
+        McpHostAccess {
+            known_host_ids,
+            allowed_host_ids,
+            session_host_ids,
+        }
+    }
+
+    /// Checks whether the saved host that owns `session_id` permits MCP/AI use (R6).
+    pub(crate) fn mcp_session_authorization(
+        &self,
+        session_id: &str,
+    ) -> Result<(), McpBackendError> {
+        let Some(id) = parse_session_id(session_id) else {
+            return Ok(());
+        };
+        let Some(session) = self.workspace.session(id) else {
+            return Ok(());
+        };
+        let host_id = match session.kind() {
+            SessionKind::Local { .. } => return Ok(()),
+            SessionKind::Remote { host }
+            | SessionKind::Serial { host }
+            | SessionKind::Telnet { host }
+            | SessionKind::Rdp { host }
+            | SessionKind::Vnc { host } => *host,
+        };
+        if self
+            .book
+            .connection(host_id)
+            .is_some_and(|record| record.allow_mcp())
+        {
+            Ok(())
+        } else {
+            Err(McpBackendError::HostNotAuthorized {
+                host_id: host_id.to_string(),
+                session_id: Some(session_id.to_owned()),
+            })
+        }
+    }
+
+    /// Checks whether a saved host permits MCP/AI use; unknown ids pass through so
+    /// normal dispatch reports the existing not-found error (R6).
+    pub(crate) fn mcp_host_authorization(&self, host_id: &str) -> Result<(), McpBackendError> {
+        let Some(id) = parse_host_id(host_id) else {
+            return Ok(());
+        };
+        let Some(record) = self.book.connection(id) else {
+            return Ok(());
+        };
+        if record.allow_mcp() {
+            Ok(())
+        } else {
+            Err(McpBackendError::HostNotAuthorized {
+                host_id: host_id.to_owned(),
+                session_id: None,
+            })
+        }
+    }
+
     fn mcp_list_hosts(&self, query: Option<String>, group: Option<String>) -> Vec<McpHostSummary> {
         let q = query
             .as_deref()
@@ -3122,6 +3214,7 @@ impl ShelluneView {
         self.book
             .records()
             .iter()
+            .filter(|record| record.allow_mcp())
             .map(McpHostSummary::from_connection)
             .filter(|host| {
                 g.as_ref().is_none_or(|needle| {
@@ -3224,6 +3317,7 @@ impl ShelluneView {
         ),
         McpBackendError,
     > {
+        self.mcp_session_authorization(session_id)?;
         let Some(id) = parse_session_id(session_id) else {
             return Err(McpBackendError::SessionNotFound {
                 session_id: session_id.to_owned(),
@@ -3834,6 +3928,14 @@ impl ShelluneView {
 
     /// Preflights a saved host for `connect_host`, returning only desensitized metadata (R7, R11).
     fn mcp_preflight_connect_host(&self, host_id: &str) -> Result<McpHostSummary, McpBackendError> {
+        self.mcp_host_authorization(host_id)?;
+        self.mcp_preflight_connect_host_unchecked(host_id)
+    }
+
+    fn mcp_preflight_connect_host_unchecked(
+        &self,
+        host_id: &str,
+    ) -> Result<McpHostSummary, McpBackendError> {
         let Some(id) = parse_host_id(host_id) else {
             return Err(McpBackendError::HostNotFound {
                 host_id: host_id.to_owned(),
@@ -3857,7 +3959,7 @@ impl ShelluneView {
         &self,
         host_id: &str,
     ) -> Result<McpHostSummary, McpBackendError> {
-        self.mcp_preflight_connect_host(host_id)
+        self.mcp_preflight_connect_host_unchecked(host_id)
     }
 
     /// Opens a saved host connection via Shellune's native local Vault/auth UI
@@ -3869,6 +3971,10 @@ impl ShelluneView {
         reply: oneshot::Sender<Result<McpSessionSummary, McpBackendError>>,
         cx: &mut Context<Self>,
     ) {
+        if let Err(error) = self.mcp_host_authorization(host_id) {
+            let _ = reply.send(Err(error));
+            return;
+        }
         let Some(id) = parse_host_id(host_id) else {
             let _ = reply.send(Err(McpBackendError::HostNotFound {
                 host_id: host_id.to_owned(),

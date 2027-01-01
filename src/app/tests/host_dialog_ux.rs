@@ -299,6 +299,13 @@ async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut Tes
     scroll_wholly_into_view(vcx, "hosts.editor.body", "hosts.field.sftp_remote_dir");
     assert!(vcx.debug_bounds("hosts.group.sftp_dir").is_some());
     type_into(vcx, "hosts.field.sftp_remote_dir", "/srv/releases");
+    // Host-level MCP/AI authorization is offered in the existing Advanced section,
+    // defaults off and persists on the host record (R6).
+    click(vcx, "hosts.editor.tab.auth");
+    scroll_wholly_into_view(vcx, "hosts.editor.body", "hosts.group.mcp_access");
+    assert!(vcx.debug_bounds("hosts.group.mcp_access").is_some());
+    assert!(vcx.debug_bounds("hosts.editor.mcp_access.on").is_some());
+    click(vcx, "hosts.editor.mcp_access.on");
     click(vcx, "hosts.save");
     vcx.run_until_parked();
 
@@ -312,6 +319,8 @@ async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut Tes
     assert_eq!(saved.delete_mode(), Some("del"));
     assert_eq!(saved.enter_mode(), Some("crlf"));
     assert_eq!(saved.sftp_remote_dir(), Some("/srv/releases"));
+    assert!(saved.allow_mcp());
+    assert!(saved.needs_format_v3());
     let reloaded = HostStore::at(dir.path()).load().expect("reload hosts");
     assert_eq!(
         reloaded.host(id).and_then(HostConfig::notes),
@@ -337,6 +346,10 @@ async fn host_notes_and_colour_save_and_show_in_list_tabs_and_hover(cx: &mut Tes
     assert_eq!(
         reloaded.host(id).and_then(HostConfig::sftp_remote_dir),
         Some("/srv/releases")
+    );
+    assert!(
+        reloaded.host(id).is_some_and(HostConfig::allow_mcp),
+        "MCP authorization survives a reload"
     );
 
     redraw(vcx);

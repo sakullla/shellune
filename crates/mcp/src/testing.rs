@@ -11,8 +11,8 @@ use uuid::Uuid;
 use crate::approval::BoxFuture;
 use crate::backend::{
     AppendNoteResult, CreateNoteInput, ExecuteCommandOptions, ExecuteCommandResult,
-    InsertTerminalResult, McpBackend, McpCommandBlock, McpCommandBlocksResponse, McpHostSummary,
-    McpMonitorMetricsResult, McpMonitorProcessEntry, McpMonitorProcessSort,
+    InsertTerminalResult, McpBackend, McpCommandBlock, McpCommandBlocksResponse, McpHostAccess,
+    McpHostSummary, McpMonitorMetricsResult, McpMonitorProcessEntry, McpMonitorProcessSort,
     McpMonitorProcessesResult, McpMonitorRuntimeQuery, McpMonitorRuntimeResult, McpNoteDetail,
     McpNoteSearchResponse, McpNoteSummary, McpSessionSummary, McpSftpDeleteResult, McpSftpEntry,
     McpSftpListDirResult, McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult,
@@ -254,6 +254,42 @@ fn normalize_mock_dir(path: &str) -> String {
 }
 
 impl McpBackend for MockMcpBackend {
+    fn host_access(&self) -> BoxFuture<'_, Result<McpHostAccess, McpBackendError>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let guard = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let known_host_ids = guard
+                .hosts
+                .iter()
+                .map(|host| host.id().to_string())
+                .collect();
+            let allowed_host_ids = guard
+                .hosts
+                .iter()
+                .filter(|host| host.allow_mcp())
+                .map(|host| host.id().to_string())
+                .collect();
+            let session_host_ids = guard
+                .sessions
+                .values()
+                .filter_map(|session| {
+                    session
+                        .summary
+                        .host_id
+                        .clone()
+                        .map(|host| (session.summary.session_id.clone(), host))
+                })
+                .collect();
+            Ok(McpHostAccess {
+                known_host_ids,
+                allowed_host_ids,
+                session_host_ids,
+            })
+        })
+    }
+
     fn list_hosts(
         &self,
         query: Option<String>,
@@ -278,6 +314,7 @@ impl McpBackend for MockMcpBackend {
             let hosts = guard
                 .hosts
                 .iter()
+                .filter(|host| host.allow_mcp())
                 .map(McpHostSummary::from_connection)
                 .filter(|host| {
                     g.as_ref().is_none_or(|needle| {

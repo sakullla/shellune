@@ -19,6 +19,7 @@ use crate::backend::{
     DEFAULT_READ_MAX_LINES, MAX_LIST_SNIPPETS_LIMIT, MAX_SEARCH_NOTES_LIMIT, McpBackend,
     SearchNotesQuery, enforce_bounded_terminal_text,
 };
+use crate::error::McpBackendError;
 use crate::redact::redact_sensitive_text_with_secret;
 use crate::tools::{
     POLICY_DENIED_CODE, ToolCallOutcome, dispatch_tool_call, terminal_read_refusal,
@@ -49,6 +50,8 @@ const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 const MCP_RESOURCE_NOT_FOUND: i64 = -32002;
 /// The user's tool policy refused a `resources/read` or `prompts/get` request.
 const MCP_POLICY_DENIED: i64 = -32001;
+/// The target session's saved host has not authorized MCP/AI agent use (R6).
+const MCP_HOST_NOT_AUTHORIZED: i64 = -32003;
 
 /// Checks whether a client-supplied `MCP-Protocol-Version` header value is supported.
 #[must_use]
@@ -872,6 +875,53 @@ fn refuse_terminal_read(
     }))
 }
 
+/// Refuses a non-tool request that would read a session whose saved host has not
+/// authorized MCP/AI agent use (R6). Records a bounded audit event when refused.
+async fn refuse_unauthorized_session(
+    req_id: &Value,
+    session_id: &str,
+    caller: &str,
+    audit_name: &str,
+    target_summary: &str,
+    ctx: &DispatchContext,
+) -> Option<Value> {
+    let access = ctx.backend.host_access().await.ok()?;
+    let host_id = access.session_host(session_id)?;
+    if access.host_is_allowed(host_id) {
+        return None;
+    }
+    let error = McpBackendError::HostNotAuthorized {
+        host_id: host_id.to_owned(),
+        session_id: Some(session_id.to_owned()),
+    };
+    let message = error.to_string();
+    if let Some(observer) = ctx.audit_observer.as_deref() {
+        let token = ctx
+            .active_token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        observer(McpAuditEvent::build(
+            caller,
+            audit_name,
+            Some(target_summary),
+            McpAuditOutcome::Failed,
+            0,
+            Some(&message),
+            false,
+            Some(&token),
+        ));
+    }
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": req_id.clone(),
+        "error": {
+            "code": MCP_HOST_NOT_AUTHORIZED,
+            "message": message,
+            "data": { "code": error.code() }
+        }
+    }))
+}
+
 async fn handle_resource_read(
     req_id: Value,
     uri: &str,
@@ -922,6 +972,18 @@ async fn handle_resource_read(
                 && !session_id.is_empty()
                 && !session_id.contains('/')
             {
+                if let Some(refusal) = refuse_unauthorized_session(
+                    &req_id,
+                    session_id,
+                    caller,
+                    "resources/read",
+                    uri,
+                    ctx,
+                )
+                .await
+                {
+                    return refusal;
+                }
                 if let Some(refusal) = refuse_terminal_read(
                     &req_id,
                     &["read_terminal_output"],
@@ -1113,6 +1175,19 @@ async fn handle_prompt_get(
                     "prompt 'troubleshoot_session' requires argument 'session_id'",
                 );
             };
+            let prompt_target = format!("{name} session:{session_id}");
+            if let Some(refusal) = refuse_unauthorized_session(
+                &req_id,
+                &session_id,
+                caller,
+                "prompts/get",
+                &prompt_target,
+                ctx,
+            )
+            .await
+            {
+                return refusal;
+            }
             if let Some(refusal) = refuse_terminal_read(
                 &req_id,
                 &["read_terminal_output", "read_command_blocks"],
@@ -1205,6 +1280,19 @@ async fn handle_prompt_get(
                     "prompt 'diagnose_failed_command' requires argument 'session_id'",
                 );
             };
+            let prompt_target = format!("{name} session:{session_id}");
+            if let Some(refusal) = refuse_unauthorized_session(
+                &req_id,
+                &session_id,
+                caller,
+                "prompts/get",
+                &prompt_target,
+                ctx,
+            )
+            .await
+            {
+                return refusal;
+            }
             if let Some(refusal) = refuse_terminal_read(
                 &req_id,
                 &["read_command_blocks"],

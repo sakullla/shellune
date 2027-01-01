@@ -885,6 +885,7 @@ fn host_notes_colour_search_and_explicit_order_survive_a_restart() {
         .set_notes(Some("第一行\n第二行：核心库".to_owned()))
         .expect("notes");
     chinese.set_color(Some(TabAccent::Teal));
+    chinese.set_allow_mcp(true);
     let plain = host("web-01", "192.0.2.1", 22, "deploy", Some("Prod/Web"));
     let other = host("staging-box", "192.0.2.2", 22, "deploy", Some("Staging"));
     let mut book = HostBook::new();
@@ -902,6 +903,8 @@ fn host_notes_colour_search_and_explicit_order_survive_a_restart() {
     let saved = reloaded.host(chinese.id()).expect("saved Chinese host");
     assert_eq!(saved.notes(), Some("第一行\n第二行：核心库"));
     assert_eq!(saved.color(), Some(TabAccent::Teal));
+    assert!(saved.allow_mcp());
+    assert!(!reloaded.host(plain.id()).is_some_and(HostConfig::allow_mcp));
     let mut reordered = reloaded.clone();
     reordered
         .reorder_hosts(&[other.id(), chinese.id(), plain.id()])
@@ -923,9 +926,14 @@ fn host_notes_colour_search_and_explicit_order_survive_a_restart() {
     let object = legacy.as_object_mut().expect("object");
     object.remove("notes");
     object.remove("color");
+    object.remove("allow_mcp");
     let legacy_host: HostConfig = serde_json::from_value(legacy).expect("legacy reads");
     assert_eq!(legacy_host.notes(), None);
     assert_eq!(legacy_host.color(), None);
+    assert!(
+        !legacy_host.allow_mcp(),
+        "old host files load with MCP use unauthorized"
+    );
 
     // Multi-keyword AND search, offline pinyin (full and initials) and exact mode.
     assert!(host_matches(&chinese, "bei"));

@@ -32,13 +32,13 @@ use shellune_mcp::{
     ActiveMcpSession, AppendNoteResult, BoxFuture, CreateNoteInput, ExecuteCommandOptions,
     ExecuteCommandResult, InsertTerminalResult, MAX_SFTP_LIST_LIMIT, MAX_SFTP_READ_MAX_BYTES,
     McpAuditEvent, McpAuditOutcome, McpBackend, McpBackendError, McpClientPreset,
-    McpCommandBlocksResponse, McpHostSummary, McpMonitorMetricsResult, McpMonitorProcessSort,
-    McpMonitorProcessesResult, McpMonitorRuntimeQuery, McpMonitorRuntimeResult, McpNoteDetail,
-    McpNoteSearchResponse, McpSessionSummary, McpSftpDeleteResult, McpSftpEntry,
-    McpSftpListDirResult, McpSftpReadFileResult, McpSftpRenameResult, McpSftpTransferResult,
-    McpSftpWriteFileResult, McpSnippetListResponse, McpWriteRequest, PendingApproval,
-    ReadableTerminalOutput, SearchNotesQuery, TerminalSessionPreflight, TokenEmbedMode,
-    UpdateNoteInput, redact_sensitive_text_with_secret,
+    McpCommandBlocksResponse, McpHostAccess, McpHostSummary, McpMonitorMetricsResult,
+    McpMonitorProcessSort, McpMonitorProcessesResult, McpMonitorRuntimeQuery,
+    McpMonitorRuntimeResult, McpNoteDetail, McpNoteSearchResponse, McpSessionSummary,
+    McpSftpDeleteResult, McpSftpEntry, McpSftpListDirResult, McpSftpReadFileResult,
+    McpSftpRenameResult, McpSftpTransferResult, McpSftpWriteFileResult, McpSnippetListResponse,
+    McpWriteRequest, PendingApproval, ReadableTerminalOutput, SearchNotesQuery,
+    TerminalSessionPreflight, TokenEmbedMode, UpdateNoteInput, redact_sensitive_text_with_secret,
 };
 use shellune_ssh::SharedSshTransport;
 use shellune_storage::{
@@ -176,6 +176,9 @@ impl QueuedMcpCall {
 
 /// One backend RPC dispatched from the Tokio MCP server onto the GPUI window.
 pub enum McpBackendCall {
+    HostAccess {
+        reply: oneshot::Sender<Result<McpHostAccess, McpBackendError>>,
+    },
     ListHosts {
         query: Option<String>,
         group: Option<String>,
@@ -658,6 +661,13 @@ impl GpuiMcpBackend {
 }
 
 impl McpBackend for GpuiMcpBackend {
+    fn host_access(&self) -> BoxFuture<'_, Result<McpHostAccess, McpBackendError>> {
+        let queue = Arc::clone(&self.queue);
+        Box::pin(Self::call(queue, |reply| McpBackendCall::HostAccess {
+            reply,
+        }))
+    }
+
     fn list_hosts(
         &self,
         query: Option<String>,

@@ -4470,6 +4470,82 @@ impl ShelluneView {
             )
     }
 
+    /// Per-host MCP/AI agent authorization switch, off by default (R6).
+    fn host_mcp_access_section(
+        &self,
+        draft: &HostDraft,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
+        let enabled = draft.allow_mcp();
+        let row = self.host_switch(
+            HostSwitch::Mcp,
+            enabled,
+            [
+                (false, "off", ux.host_mcp_access_off),
+                (true, "on", ux.host_mcp_access_on),
+            ],
+            window,
+            cx,
+            |view, value, _| {
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.allow_mcp() != value
+                {
+                    draft.set_allow_mcp(value);
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
+        self.host_switch_section(ux.host_mcp_access_label, row)
+            .debug_selector(|| "hosts.group.mcp_access".to_owned())
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(ux.host_mcp_access_note),
+            )
+    }
+
+    /// Per-host MCP/AI agent authorization switch on a non-SSH connection form (R6).
+    fn protocol_mcp_access_section(
+        &self,
+        draft: &crate::app::hosts::ProtocolDraft,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
+        let enabled = draft.allow_mcp();
+        let row = self.host_switch(
+            HostSwitch::Mcp,
+            enabled,
+            [
+                (false, "off", ux.host_mcp_access_off),
+                (true, "on", ux.host_mcp_access_on),
+            ],
+            window,
+            cx,
+            |view, value, _| {
+                if let Some(draft) = view.hosts.protocol_draft_mut()
+                    && draft.allow_mcp() != value
+                {
+                    draft.set_allow_mcp(value);
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
+        self.host_switch_section(ux.host_mcp_access_label, row)
+            .debug_selector(|| "connection.group.mcp_access".to_owned())
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(ux.host_mcp_access_note),
+            )
+    }
+
     /// Per-host optional automatic reconnect override (R10).
     fn ssh_auto_reconnect_section(
         &self,
@@ -5241,7 +5317,8 @@ impl ShelluneView {
             + usize::from(draft.color().is_some());
         let auth_count = usize::from(draft.security_profile().is_some())
             + usize::from(draft.forward_agent())
-            + usize::from(draft.x11() != X11Forwarding::Off);
+            + usize::from(draft.x11() != X11Forwarding::Off)
+            + usize::from(draft.allow_mcp());
         let network_count = draft.jumps().len()
             + usize::from(draft.proxy().is_set())
             + usize::from(!draft.text(HostField::ProxyCommand).trim().is_empty())
@@ -5347,7 +5424,9 @@ impl ShelluneView {
                 .child(self.host_rule())
                 .child(self.agent_forward_section(&draft, window, strings, cx))
                 .child(self.host_rule())
-                .child(self.x11_section(&draft, window, strings, cx)),
+                .child(self.x11_section(&draft, window, strings, cx))
+                .child(self.host_rule())
+                .child(self.host_mcp_access_section(&draft, window, cx)),
             HostEditorTab::NetworkJump => page
                 .child(
                     group(ux.host_group_route)
@@ -5566,6 +5645,7 @@ impl ShelluneView {
                 usize::from(draft.certificate() != RdpCertificatePolicy::default())
                     + usize::from(!draft.clipboard())
                     + usize::from(draft.audio())
+                    + usize::from(draft.allow_mcp())
                     + usize::from(
                         !draft
                             .text(ConnectionFormField::DriveFolder)
@@ -5577,6 +5657,7 @@ impl ShelluneView {
                 usize::from(draft.security() != VncSecurity::default())
                     + usize::from(!draft.clipboard())
                     + usize::from(draft.audio())
+                    + usize::from(draft.allow_mcp())
             }
             ProtocolKind::Serial => {
                 usize::from(draft.parity() != SerialParity::default())
@@ -5584,12 +5665,15 @@ impl ShelluneView {
                     + usize::from(draft.flow() != SerialFlow::default())
                     + usize::from(draft.local_echo())
                     + usize::from(draft.receive_lf_as_crlf())
+                    + usize::from(draft.allow_mcp())
             }
-            _ => 0,
+            _ => usize::from(draft.allow_mcp()),
         };
         let general_count = usize::from(!draft.text(ConnectionFormField::Group).trim().is_empty())
             + self.current_draft_tags(false).len();
-        let network_count = usize::from(draft.proxy().is_set()) + draft.jumps().len();
+        let network_count = usize::from(draft.proxy().is_set())
+            + draft.jumps().len()
+            + usize::from(protocol == ProtocolKind::Telnet && draft.allow_mcp());
         let automation_count = draft.login_script().len() + draft.triggers().len();
 
         let pages = available_tabs
@@ -6496,6 +6580,9 @@ impl ShelluneView {
                 if has_options {
                     page = options;
                 }
+                page = page
+                    .child(self.host_rule())
+                    .child(self.protocol_mcp_access_section(&draft, window, cx));
             }
             ConnectionEditorTab::Network => {
                 if let Some(mut proxy_group) = proxy_group {
@@ -6504,6 +6591,11 @@ impl ShelluneView {
                             proxy_group.child(self.telnet_jump_section(&draft, window, cx));
                     }
                     page = proxy_group;
+                }
+                if draft.protocol() == ProtocolKind::Telnet {
+                    page = page
+                        .child(self.host_rule())
+                        .child(self.protocol_mcp_access_section(&draft, window, cx));
                 }
             }
             ConnectionEditorTab::Automation => {

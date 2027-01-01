@@ -13335,6 +13335,7 @@ impl ShelluneView {
                 visible.push(controls.switch_stop(HostSwitch::Profile));
                 visible.push(controls.switch_stop(HostSwitch::Agent));
                 visible.push(controls.switch_stop(HostSwitch::X11));
+                visible.push(controls.switch_stop(HostSwitch::Mcp));
             }
             host_dialog::HostEditorTab::NetworkJump => {
                 if !draft.jumps().is_empty() {
@@ -13385,6 +13386,8 @@ impl ShelluneView {
 
     /// The Tab stops of the open form of a non-SSH connection in the active tab (R3).
     pub(super) fn protocol_dialog_tab_stops(&self) -> Vec<TabStop> {
+        use host_dialog::HostSwitch;
+
         let (Some(fields), Some(draft)) =
             (self.protocol_fields.as_ref(), self.hosts.protocol_draft())
         else {
@@ -13433,8 +13436,12 @@ impl ShelluneView {
                         visible.push(TabStop::Field(entity.clone()));
                     }
                 }
+                visible.push(controls.switch_stop(HostSwitch::Mcp));
             }
             host_dialog::ConnectionEditorTab::Network => {
+                if draft.protocol() == ProtocolKind::Telnet {
+                    visible.push(controls.switch_stop(HostSwitch::Mcp));
+                }
                 if draft.fields().contains(&ConnectionFormField::ProxyHost) {
                     visible.push(TabStop::Control(self.proxy_kind_focus.clone()));
                     if draft.proxy().is_set() {

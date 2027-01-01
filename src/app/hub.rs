@@ -1115,6 +1115,14 @@ impl AppHub {
             })
             .unwrap_or_else(|| windows[0].1);
 
+        // Host-level MCP authorization is enforced at the hub dispatch boundary too,
+        // so every window's backend path refuses unauthorized hosts and sessions before
+        // touching terminal, file, monitor or connection state (R6).
+        if let Err(error) = authorize_mcp_call(&windows, primary, &call, cx) {
+            reply_mcp_error(call, error);
+            return;
+        }
+
         match call {
             McpBackendCall::ListSessions { reply } => {
                 let mut combined = Vec::new();
@@ -1282,6 +1290,71 @@ impl AppHub {
     }
 }
 
+/// Extracts the session and saved-host targets of one backend call for the hub's
+/// unified MCP authorization gate (R6).
+fn mcp_call_authorization_targets(call: &McpBackendCall) -> (Option<String>, Option<String>) {
+    match call {
+        McpBackendCall::ReadTerminalOutputWithState { session_id, .. }
+        | McpBackendCall::ReadCommandBlocks { session_id, .. }
+        | McpBackendCall::PreflightTerminalSessionInfo { session_id, .. }
+        | McpBackendCall::InsertTerminalText { session_id, .. }
+        | McpBackendCall::ExecuteTerminalCommand { session_id, .. }
+        | McpBackendCall::ResolveSftpTransport { session_id, .. }
+        | McpBackendCall::ReadMonitorMetrics { session_id, .. }
+        | McpBackendCall::ListMonitorProcesses { session_id, .. }
+        | McpBackendCall::ListMonitorRuntime { session_id, .. } => (Some(session_id.clone()), None),
+        McpBackendCall::PreflightConnectHost { host_id, .. } => (None, Some(host_id.clone())),
+        McpBackendCall::ConnectHost { reviewed, .. } => (None, Some(reviewed.id.clone())),
+        McpBackendCall::SearchNotes { query, .. } => match &query.scope_filter {
+            Some(shellune_core::NoteScope::Host { host_id }) => (None, Some(host_id.to_string())),
+            _ => (None, None),
+        },
+        McpBackendCall::CreateNote { input, .. } => match &input.scope {
+            shellune_core::NoteScope::Host { host_id } => (None, Some(host_id.to_string())),
+            _ => (None, None),
+        },
+        McpBackendCall::HostAccess { .. }
+        | McpBackendCall::ListHosts { .. }
+        | McpBackendCall::ListSessions { .. }
+        | McpBackendCall::GetNote { .. }
+        | McpBackendCall::IsNotesEnabled { .. }
+        | McpBackendCall::ListSnippets { .. }
+        | McpBackendCall::PreflightNotesEnabled { .. }
+        | McpBackendCall::PreflightAppendNote { .. }
+        | McpBackendCall::PreflightUpdateNote { .. }
+        | McpBackendCall::UpdateNote { .. }
+        | McpBackendCall::AppendNote { .. } => (None, None),
+    }
+}
+
+fn authorize_mcp_call(
+    windows: &[(
+        WindowId,
+        WindowHandle<ShelluneView>,
+        Option<SavedWindowBounds>,
+    )],
+    primary: WindowHandle<ShelluneView>,
+    call: &McpBackendCall,
+    cx: &App,
+) -> Result<(), McpBackendError> {
+    let (session_id, host_id) = mcp_call_authorization_targets(call);
+    if let Some(session_id) = session_id {
+        let owner = find_session_owner(windows, &session_id, cx).unwrap_or(primary);
+        if let Ok(Err(error)) =
+            owner.read_with(cx, |view, _| view.mcp_session_authorization(&session_id))
+        {
+            return Err(error);
+        }
+    }
+    if let Some(host_id) = host_id
+        && let Ok(Err(error)) =
+            primary.read_with(cx, |view, _| view.mcp_host_authorization(&host_id))
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn find_session_owner(
     windows: &[(
         WindowId,
@@ -1310,6 +1383,9 @@ fn mcp_window_closed_error() -> McpBackendError {
 
 pub(super) fn reply_mcp_error(call: McpBackendCall, err: McpBackendError) {
     match call {
+        McpBackendCall::HostAccess { reply } => {
+            let _ = reply.send(Err(err));
+        }
         McpBackendCall::ListHosts { reply, .. } => {
             let _ = reply.send(Err(err));
         }
