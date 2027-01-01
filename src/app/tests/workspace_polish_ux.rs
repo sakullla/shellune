@@ -1053,10 +1053,15 @@ async fn one_sidebar_switches_pages_and_lists_the_categories_of_each(cx: &mut Te
     assert_eq!(destination_of(&view, cx), Destination::Sessions);
     assert!(cx.debug_bounds("sessions.page").is_some());
     assert!(cx.debug_bounds("row.0").is_some());
+    assert!(
+        cx.debug_bounds("session.header.rule").is_none(),
+        "the sessions workspace page shares the head's surface without a hairline"
+    );
 
     // The sessions page owns its keys: typing, arrows, Enter and Delete never reach
     // the hidden hosts search or list (R7).
     let tabs_before = cx.update(|_, app| view.read(app).open_tabs());
+    let hosts_cursor_before = cx.update(|_, app| view.read(app).hosts_cursor());
     cx.simulate_keystrokes("x");
     settle(cx);
     assert_eq!(
@@ -1074,6 +1079,11 @@ async fn one_sidebar_switches_pages_and_lists_the_categories_of_each(cx: &mut Te
         cx.update(|_, app| view.read(app).open_tabs()),
         tabs_before,
         "keys on the sessions page never open or switch hosts"
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).hosts_cursor()),
+        hosts_cursor_before,
+        "keys on the sessions page never move the hidden hosts cursor"
     );
 
     // The page filters by name and by host/address, and shows a clearable no-match state.

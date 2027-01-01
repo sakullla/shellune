@@ -305,6 +305,7 @@ impl ShelluneView {
             || matches!(
                 destination,
                 Destination::Settings
+                    | Destination::Sessions
                     | Destination::Ai
                     | Destination::Notes
                     | Destination::Monitor
@@ -327,7 +328,8 @@ impl ShelluneView {
                         .right_0()
                         .bottom_0()
                         .h(px(components::HAIRLINE_WIDTH))
-                        .bg(theme::swatch(palette::BORDER_SUBTLE)),
+                        .bg(theme::swatch(palette::BORDER_SUBTLE))
+                        .debug_selector(|| "session.header.rule".to_owned()),
                 )
             })
             .child(self.top_bar(window, cx))
