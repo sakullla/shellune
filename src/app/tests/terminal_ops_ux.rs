@@ -148,6 +148,9 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
     sbook
         .set_send_options(sid, SnippetSendMode::LineByLine, Some(300))
         .expect("set line-by-line");
+    sbook
+        .set_shortcut(sid, Some("alt-k"))
+        .expect("terminal shortcut");
     SnippetStore::at(&dir.path)
         .save(&sbook)
         .expect("save snippets");
@@ -318,7 +321,149 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
         vcx.debug_bounds("snippet.editor").is_none(),
         "the prefilled snippet saves"
     );
+
     the_delete_question_of_a_command_fits_a_small_window(vcx, &view);
+    vcx.simulate_resize(tall_window());
+    vcx.update(|_, app| {
+        use crate::app::theme::{UiDensity, Zoom};
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_locale(Locale::English);
+            view.set_ui_density_for_test(UiDensity::Regular, cx);
+            view.set_zoom_for_test(Zoom::Regular, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    // T4/R3: the list row carries the complete multi-line command as its hover preview,
+    // shows the bound shortcut, and saving rejects built-in or snippet collisions.
+    let tip = vcx
+        .update(|_, app| view.read(app).snippet_row_tooltip_for_test(sid))
+        .expect("the seeded snippet has a tooltip");
+    assert!(
+        tip.contains("echo one\necho two\necho three"),
+        "hover preview shows the whole multi-line command: {tip:?}"
+    );
+    assert!(vcx.debug_bounds("snippet.shortcut.0").is_some());
+    click(vcx, "snippet.row.1");
+    click(vcx, "snippet.edit.1");
+    assert!(vcx.debug_bounds("snippet.editor").is_some());
+    type_into(vcx, "snippet.editor.shortcut", "alt-shift-f");
+    click(vcx, "snippet.editor.save");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("snippet.editor").is_some()
+            && vcx.debug_bounds("snippet.editor.limit").is_some(),
+        "a built-in shortcut collision is refused with a message"
+    );
+    clear_field(vcx, "snippet.editor.shortcut", 11);
+    type_into(vcx, "snippet.editor.shortcut", "alt-k");
+    click(vcx, "snippet.editor.save");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("snippet.editor").is_some(),
+        "another snippet's shortcut is refused"
+    );
+    clear_field(vcx, "snippet.editor.shortcut", 5);
+    type_into(vcx, "snippet.editor.shortcut", "alt-j");
+    click(vcx, "snippet.editor.save");
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("snippet.editor").is_none(),
+        "a free shortcut saves"
+    );
+    let stored = SnippetStore::at(&dir.path).load().expect("saved snippets");
+    assert!(
+        stored
+            .snippets()
+            .iter()
+            .any(|snippet| snippet.body() == "echo from composer"
+                && snippet.shortcut() == Some("alt-j")),
+        "the shortcut is persisted in snippets.json"
+    );
+
+    // The shortcut runs only while the terminal is visible: terminal page sends,
+    // settings and hosts pages ignore the key.
+    click(vcx, "snippets.dialog.close");
+    vcx.run_until_parked();
+    // The composer from the R2 check above still had the keyboard; close it so the
+    // terminal context owns the key again.
+    vcx.update(|window, app| {
+        let pane = view
+            .read(app)
+            .pane_for_test(session_a)
+            .expect("pane")
+            .clone();
+        if pane.read(app).composer_open() {
+            pane.update(app, |pane, cx| pane.toggle_composer(window, cx));
+        }
+    });
+    vcx.run_until_parked();
+    let before = session_sent_bytes(vcx, &view, session_a);
+    press_key(vcx, "alt-j");
+    if vcx.debug_bounds("terminal.paste").is_some() {
+        click(vcx, "terminal.paste.confirm");
+        vcx.run_until_parked();
+    }
+    let sent = String::from_utf8_lossy(&session_sent_bytes(vcx, &view, session_a)[before.len()..])
+        .into_owned();
+    assert!(
+        sent.contains("echo from composer"),
+        "shortcut ran: {sent:?}"
+    );
+    vcx.dispatch_action(crate::app::actions::GoToSettings);
+    vcx.run_until_parked();
+    let before = session_sent_bytes(vcx, &view, session_a);
+    press_key(vcx, "alt-j");
+    assert_eq!(
+        session_sent_bytes(vcx, &view, session_a),
+        before,
+        "settings page must not trigger a terminal shortcut"
+    );
+    vcx.dispatch_action(crate::app::actions::GoToHosts);
+    vcx.run_until_parked();
+    let before = session_sent_bytes(vcx, &view, session_a);
+    press_key(vcx, "alt-j");
+    assert_eq!(
+        session_sent_bytes(vcx, &view, session_a),
+        before,
+        "hosts page must not trigger a terminal shortcut"
+    );
+
+    // T4/R3: export writes JSON including the shortcut; import merges text and skips
+    // commands already in the library.
+    let export_path = dir.path.join("snippets-export.json");
+    vcx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.export_snippets_to_path(
+                &export_path,
+                shellune_storage::SnippetExportFormat::Json,
+                cx,
+            )
+            .expect("export snippets");
+        });
+    });
+    let exported = std::fs::read_to_string(&export_path).expect("exported json");
+    assert!(exported.contains("\"shortcut\": \"alt-k\""), "{exported}");
+    let import_path = dir.path.join("snippets-import.txt");
+    std::fs::write(&import_path, "echo from composer\nbrand new command\n").expect("import file");
+    let report = vcx
+        .update(|_, app| {
+            view.update(app, |view, cx| {
+                view.import_snippets_from_path(&import_path, cx)
+            })
+        })
+        .expect("import snippets");
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.skipped, 1);
+    let library = vcx.update(|_, app| view.read(app).snippets().snippets().to_vec());
+    assert!(
+        library
+            .iter()
+            .any(|snippet| snippet.body() == "brand new command")
+    );
 }
 
 /// The question before a saved command is deleted, with both of its answers, is in view as

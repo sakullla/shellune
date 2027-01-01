@@ -88,6 +88,7 @@ mod portable;
 mod preferences;
 mod security;
 pub mod session_logs;
+mod snippet_io;
 mod snippets;
 mod ssh_config;
 mod store;
@@ -182,6 +183,10 @@ pub use preferences::{
 pub use security::{
     DEFAULT_IDLE_LOCK_MINUTES, FILE_NAME as SECURITY_FILE_NAME, LockPolicy, SecurityProblem,
     SecuritySettings, SecurityStore,
+};
+pub use snippet_io::{
+    SnippetExportFormat, SnippetImportReport, export_snippets_json, export_snippets_text,
+    export_snippets_to_path, import_snippets, import_snippets_from_path,
 };
 pub use snippets::{FILE_NAME as SNIPPETS_FILE_NAME, SnippetStore};
 pub use ssh_config::{

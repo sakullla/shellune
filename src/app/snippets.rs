@@ -18,11 +18,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gpui::{Entity, ScrollStrategy, UniformListScrollHandle};
 
+use std::path::Path;
+
 use shellune_core::{
     GroupPath, GroupPathError, Snippet, SnippetBook, SnippetId, SnippetProblem, SnippetSendMode,
     Template, TemplateError, TemplatePart, TemplateVariable,
 };
-use shellune_storage::SnippetStore;
+use shellune_storage::{SnippetExportFormat, SnippetImportReport, SnippetStore};
 
 use crate::app::copy::{self, Locale};
 use crate::app::text_area::TextArea;
@@ -43,6 +45,8 @@ pub fn body_for_terminal(body: &str) -> &str {
 pub enum SnippetSaveError {
     /// The name or the body cannot be used. Nothing was written.
     Problem(SnippetProblem),
+    /// An imported file could not be parsed. Nothing was changed.
+    Format(String),
     /// The file could not be read or written. Nothing was changed.
     Write(String),
 }
@@ -57,6 +61,10 @@ impl SnippetSaveError {
     pub fn text(&self, locale: Locale) -> String {
         match self {
             Self::Problem(problem) => copy::snippet_problem_text(problem, locale),
+            Self::Format(reason) => copy::fill(
+                copy::snippet_vars_for(locale).import_failed,
+                &[("reason", reason)],
+            ),
             Self::Write(reason) => {
                 let ux = copy::ux_for(locale);
                 copy::fill(ux.snippet_save_failed_detail, &[("reason", reason)])
@@ -336,6 +344,27 @@ impl SnippetLibrary {
         self.book.get(id)
     }
 
+    /// The snippet that already uses `shortcut`, ignoring an edited record (T4).
+    #[must_use]
+    pub fn shortcut_owner(&self, shortcut: &str, excluding: Option<SnippetId>) -> Option<&Snippet> {
+        self.snippets().iter().find(|snippet| {
+            Some(snippet.id()) != excluding
+                && snippet
+                    .shortcut()
+                    .is_some_and(|own| own.eq_ignore_ascii_case(shortcut))
+        })
+    }
+
+    /// The snippet bound to a canonical shortcut, if any (T4).
+    #[must_use]
+    pub fn snippet_with_shortcut(&self, shortcut: &str) -> Option<&Snippet> {
+        self.snippets().iter().find(|snippet| {
+            snippet
+                .shortcut()
+                .is_some_and(|own| own.eq_ignore_ascii_case(shortcut))
+        })
+    }
+
     /// Whether the file can be written at all.
     ///
     /// False only while the file that is there could not be read: writing an empty library
@@ -382,14 +411,23 @@ impl SnippetLibrary {
         tags: &[String],
         folder: Option<GroupPath>,
     ) -> Result<SnippetId, SnippetSaveError> {
-        self.create_with_options(name, body, tags, folder, SnippetSendMode::AllAtOnce, None)
+        self.create_with_options(
+            name,
+            body,
+            tags,
+            folder,
+            SnippetSendMode::AllAtOnce,
+            None,
+            None,
+        )
     }
 
-    /// Adds a command with tags, folder, and segmented send options in one write (R2, R6).
+    /// Adds a command with tags, folder, segmented send options and shortcut in one write (R2, R6, T4).
     ///
     /// # Errors
     ///
     /// Returns [`SnippetSaveError`] when any field is invalid or the file could not be written.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_with_options(
         &mut self,
         name: &str,
@@ -398,6 +436,7 @@ impl SnippetLibrary {
         folder: Option<GroupPath>,
         send_mode: SnippetSendMode,
         line_delay_ms: Option<u32>,
+        shortcut: Option<&str>,
     ) -> Result<SnippetId, SnippetSaveError> {
         let mut next = self.book.clone();
         let id = next.create(name, body).map_err(SnippetSaveError::Problem)?;
@@ -405,11 +444,13 @@ impl SnippetLibrary {
             .map_err(SnippetSaveError::Problem)?;
         next.set_send_options(id, send_mode, line_delay_ms)
             .map_err(SnippetSaveError::Problem)?;
+        next.set_shortcut(id, shortcut)
+            .map_err(SnippetSaveError::Problem)?;
         self.commit(next)?;
         Ok(id)
     }
 
-    /// Changes one command's name, body, tags, folder, and segmented send options in one write (R2, R6).
+    /// Changes one command's name, body, tags, folder, send options and shortcut in one write (R2, R6, T4).
     ///
     /// # Errors
     ///
@@ -425,6 +466,7 @@ impl SnippetLibrary {
         folder: Option<GroupPath>,
         send_mode: SnippetSendMode,
         line_delay_ms: Option<u32>,
+        shortcut: Option<&str>,
     ) -> Result<(), SnippetSaveError> {
         let mut next = self.book.clone();
         next.replace(id, name, body)
@@ -433,7 +475,40 @@ impl SnippetLibrary {
             .map_err(SnippetSaveError::Problem)?;
         next.set_send_options(id, send_mode, line_delay_ms)
             .map_err(SnippetSaveError::Problem)?;
+        next.set_shortcut(id, shortcut)
+            .map_err(SnippetSaveError::Problem)?;
         self.commit(next)
+    }
+
+    /// Reads a JSON or text file and merges its commands into the library (T4/R3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnippetSaveError::Format`] for an unreadable or invalid file, or
+    /// [`SnippetSaveError::Write`] when the merged library cannot be written.
+    pub fn import_snippets_from_path(
+        &mut self,
+        path: &Path,
+    ) -> Result<SnippetImportReport, SnippetSaveError> {
+        let (next, report) = shellune_storage::import_snippets_from_path(self.book(), path)
+            .map_err(SnippetSaveError::Format)?;
+        if report.imported > 0 {
+            self.commit(next)?;
+        }
+        Ok(report)
+    }
+
+    /// Writes the library to `path` as JSON or one command per line (T4/R3).
+    ///
+    /// # Errors
+    ///
+    /// Returns the serialisation or filesystem error.
+    pub fn export_snippets_to_path(
+        &self,
+        path: &Path,
+        format: SnippetExportFormat,
+    ) -> Result<(), String> {
+        shellune_storage::export_snippets_to_path(self.book(), path, format)
     }
 
     /// Removes one command. Returns whether there was one to remove.
@@ -493,6 +568,7 @@ pub struct CommandDraft {
     pub folder: String,
     pub send_mode: SnippetSendMode,
     pub line_delay: String,
+    pub shortcut: String,
 }
 
 impl From<&Snippet> for CommandDraft {
@@ -510,6 +586,7 @@ impl From<&Snippet> for CommandDraft {
                 .line_delay_ms_option()
                 .map(|n| n.to_string())
                 .unwrap_or_default(),
+            shortcut: snippet.shortcut().unwrap_or_default().to_owned(),
         }
     }
 }
@@ -525,6 +602,7 @@ pub struct SnippetEditor {
     pub send_mode: SnippetSendMode,
     pub mode_focus: gpui::FocusHandle,
     pub line_delay: Entity<TextField>,
+    pub shortcut: Entity<TextField>,
     pub problem: Option<String>,
     pub discarding: bool,
 }
@@ -540,6 +618,7 @@ impl SnippetEditor {
             || initial.body != self.body.read(cx).text()
             || initial.tags != self.tags.read(cx).text()
             || initial.folder != self.folder.read(cx).text()
+            || initial.shortcut != self.shortcut.read(cx).text()
             || initial.send_mode != self.send_mode
             || self.send_mode == SnippetSendMode::LineByLine
                 && initial.line_delay != self.line_delay.read(cx).text()
@@ -562,6 +641,7 @@ impl SnippetEditor {
         if self.send_mode == SnippetSendMode::LineByLine {
             order.push(self.line_delay.read(cx).focus_handle().clone());
         }
+        order.push(self.shortcut.read(cx).focus_handle().clone());
         order
     }
 }
@@ -800,6 +880,31 @@ pub fn body_preview(body: &str, max_chars: usize) -> String {
         }
     }
     preview
+}
+
+/// The hover preview of one command row or picker result: name, folder, shortcut
+/// and the complete multi-line body, plus any keys the row adds (T4/R3).
+#[must_use]
+pub fn command_tooltip(snippet: &Snippet, keys: Option<&str>) -> String {
+    let mut tip = snippet.name().to_owned();
+    if let Some(folder) = snippet.folder() {
+        tip.push_str("  ");
+        tip.push_str(&folder.to_canonical());
+    }
+    if let Some(shortcut) = snippet.shortcut() {
+        tip.push('\n');
+        tip.push_str(&crate::app::keymap::keystroke_label(
+            shortcut,
+            crate::app::nav::Platform::current(),
+        ));
+    }
+    tip.push('\n');
+    tip.push_str(snippet.body());
+    if let Some(keys) = keys {
+        tip.push('\n');
+        tip.push_str(keys);
+    }
+    tip
 }
 
 /// Whether `snippet` carries `tag`, compared without regard to case (R2).

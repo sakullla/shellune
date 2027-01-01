@@ -146,11 +146,13 @@ pub use session::{
 pub use shell::{LocalShell, LocalShellKind, ShellEnvVar};
 pub use snippet::{
     MAX_SNIPPET_BODY_CHARS, MAX_SNIPPET_LINE_DELAY_MS, MAX_SNIPPET_NAME_CHARS,
-    MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS, SNIPPETS_FORMAT_VERSION, SNIPPETS_MAX_FORMAT_VERSION,
-    SNIPPETS_V2_FORMAT_VERSION, Snippet, SnippetBook, SnippetId, SnippetProblem, SnippetSendMode,
-    Template, TemplateError, TemplateErrorKind, TemplatePart, TemplateVariable,
-    check_body as check_snippet_body, check_line_delay_ms as check_snippet_line_delay_ms,
-    check_name as check_snippet_name, normalize_tags as normalize_snippet_tags, parse_template,
+    MAX_SNIPPET_SHORTCUT_CHARS, MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS, SNIPPETS_FORMAT_VERSION,
+    SNIPPETS_MAX_FORMAT_VERSION, SNIPPETS_V2_FORMAT_VERSION, SNIPPETS_V3_FORMAT_VERSION, Snippet,
+    SnippetBook, SnippetId, SnippetProblem, SnippetSendMode, Template, TemplateError,
+    TemplateErrorKind, TemplatePart, TemplateVariable, check_body as check_snippet_body,
+    check_line_delay_ms as check_snippet_line_delay_ms, check_name as check_snippet_name,
+    check_shortcut as check_snippet_shortcut, normalize_tags as normalize_snippet_tags,
+    parse_template,
 };
 pub use syntax::{SyntaxKind, SyntaxSpan, highlight_code};
 pub use task::{

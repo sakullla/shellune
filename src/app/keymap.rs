@@ -1096,6 +1096,25 @@ pub fn is_bindable(keystroke: &str) -> bool {
     parsed.key == "escape" && !modifiers.shift
 }
 
+/// Normalises a shortcut typed for a saved command (T4/R3), using the same
+/// keystroke parser and bindability rules as the keymap.
+///
+/// Only F1–F12 and Alt combinations are accepted so assigning a snippet shortcut
+/// cannot take a plain key away from the terminal program.
+#[must_use]
+pub fn normalize_snippet_shortcut(keystroke: &str) -> Option<String> {
+    let parsed = Keystroke::parse(keystroke).ok()?;
+    let normalized = canonical(keystroke)?;
+    if !is_bindable(&normalized) {
+        return None;
+    }
+    let key = parsed.key.to_ascii_lowercase();
+    if !parsed.modifiers.alt && !is_function_key(&key) {
+        return None;
+    }
+    Some(normalized)
+}
+
 /// Cached default keystroke lists for one platform, computed once per process so
 /// per-frame checks (`is_default`, `custom_count`, `overrides`) do not allocate
 /// temporary vectors for all catalogue actions on every render.
@@ -1442,6 +1461,20 @@ impl Keymap {
             }
         }
         None
+    }
+
+    /// The built-in action whose binding would collide with a snippet shortcut
+    /// (T4/R3). Only contexts that can hold while a terminal is focused collide.
+    #[must_use]
+    pub fn snippet_shortcut_conflict(&self, keystroke: &str) -> Option<&'static ActionSpec> {
+        let normalized = canonical(keystroke).unwrap_or_else(|| keystroke.to_owned());
+        ACTIONS.iter().find(|spec| {
+            spec.context.overlaps(Context::Terminal)
+                && self
+                    .keystrokes(spec.id)
+                    .iter()
+                    .any(|bound| bound == &normalized)
+        })
     }
 
     /// The first pair of actions that answer the same key in overlapping contexts.

@@ -7655,6 +7655,40 @@ snippet_var_strings! {
     picker_no_match: "No shortcut command matches.", "没有匹配的快捷命令。";
     /// Button: open the manager
     picker_manage: "Manage commands…", "管理命令…";
+    /// Editor field: terminal-only shortcut (T4)
+    field_shortcut: "Shortcut", "快捷键";
+    /// Placeholder of the shortcut field
+    shortcut_placeholder: "e.g. Alt+K or F5", "例如 Alt+K 或 F5";
+    /// Hint for the shortcut field
+    shortcut_hint: "F1–F12 or an Alt combination. Runs only while a terminal is visible.",
+        "F1–F12 或 Alt 组合；仅在终端可见时触发。";
+    /// Shortcut refused by the keymap rules
+    shortcut_invalid: "Use F1–F12 or an Alt combination.", "请使用 F1–F12 或 Alt 组合。";
+    /// Shortcut conflicts with a built-in action
+    shortcut_builtin_conflict: "Already used by {name}.", "已被「{name}」使用。";
+    /// Shortcut conflicts with another shortcut command
+    shortcut_snippet_conflict: "Already used by shortcut command “{name}”.",
+        "已被快捷命令「{name}」使用。";
+    /// Shortcut conflict reported by the library
+    shortcut_taken: "This shortcut is already used by another shortcut command.",
+        "该快捷键已被其他快捷命令使用。";
+    /// Footer button: import JSON or text commands
+    import: "Import…", "导入…";
+    /// Footer button: export JSON
+    export_json: "Export JSON", "导出 JSON";
+    /// Footer button: export one command per line
+    export_text: "Export text", "导出文本";
+    /// Import summary without failed records
+    import_done: "Imported {imported}, skipped {skipped}", "已导入 {imported} 条，跳过 {skipped} 条";
+    /// Import summary with failed records
+    import_done_errors: "Imported {imported}, skipped {skipped}, {failed} failed",
+        "已导入 {imported} 条，跳过 {skipped} 条，{failed} 条失败";
+    /// Import failure
+    import_failed: "Could not import commands: {reason}", "无法导入快捷命令：{reason}";
+    /// Export success summary
+    export_done: "Exported {count} commands", "已导出 {count} 条快捷命令";
+    /// Export failure
+    export_failed: "Could not export commands: {reason}", "无法导出快捷命令：{reason}";
 }
 
 /// The shortcut command strings of one language (R2).
@@ -11356,6 +11390,10 @@ pub fn snippet_problem_text(problem: &SnippetProblem, locale: Locale) -> String 
             Locale::English => format!("Line delay cannot exceed {max} ms."),
             Locale::Chinese => format!("行间延迟不能超过 {max} 毫秒。"),
         },
+        SnippetProblem::InvalidShortcut { .. } => {
+            snippet_vars_for(locale).shortcut_invalid.to_owned()
+        }
+        SnippetProblem::ShortcutTaken { .. } => snippet_vars_for(locale).shortcut_taken.to_owned(),
     }
 }
 

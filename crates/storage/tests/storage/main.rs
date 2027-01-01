@@ -3,6 +3,7 @@
 mod hosts;
 mod import_sources;
 mod portable;
+mod snippets;
 mod ssh_config;
 mod vault;
 mod workspace;

@@ -494,6 +494,9 @@ impl ShelluneView {
             .map(|f| f.to_canonical())
             .or_else(|| snippet.tags().first().map(|tag| format!("#{tag}")));
         let variables = crate::app::snippets::template_variables(snippet.body()).len();
+        let shortcut_label = snippet.shortcut().map(|shortcut| {
+            crate::app::keymap::keystroke_label(shortcut, crate::app::nav::Platform::current())
+        });
         let name = div()
             .flex()
             .w_full()
@@ -525,6 +528,16 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .child(SharedString::from(path))
             }))
+            .when_some(shortcut_label, |row, label| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(move || format!("snippet.shortcut.{index}"))
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::ACCENT))
+                        .child(SharedString::from(label)),
+                )
+            })
             .when(variables > 0, |row| {
                 row.child(
                     div()
@@ -539,15 +552,7 @@ impl ShelluneView {
         } else {
             components::ControlState::Resting
         };
-        let mut tip = snippet.name().to_owned();
-        if let Some(folder) = snippet.folder() {
-            tip.push_str("  ");
-            tip.push_str(&folder.to_canonical());
-        }
-        if let Some(keys) = keys {
-            tip.push('\n');
-            tip.push_str(keys);
-        }
+        let tip = crate::app::snippets::command_tooltip(snippet, keys);
         components::list_row_frame(state, metrics)
             .h(command_row_height(metrics))
             .cursor_pointer()
@@ -604,6 +609,9 @@ impl ShelluneView {
         let strings = copy::snippet_vars_for(self.workspace.locale());
         let ux = copy::ux();
         let favorite = self.snippets.favorite(id);
+        let shortcut_chip = snippet.shortcut().map(|shortcut| {
+            crate::app::keymap::keystroke_label(shortcut, crate::app::nav::Platform::current())
+        });
         let title = div()
             .flex()
             .items_center()
@@ -623,6 +631,16 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(SharedString::from(snippet.name().to_owned())),
             )
+            .when_some(shortcut_chip, |title, label| {
+                title.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(move || format!("snippet.detail.shortcut.{index}"))
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::ACCENT))
+                        .child(SharedString::from(label)),
+                )
+            })
             .child(self.row_icon_button(
                 format!("snippet.favorite.{index}").into(),
                 if favorite {

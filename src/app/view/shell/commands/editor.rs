@@ -1,10 +1,13 @@
 //! A fresh draft per opening. Validate in the visual order of the form
 //! and only mark the save complete after the library accepts the change.
 
+use std::path::Path;
+
 use super::*;
 use crate::app::snippets::{self, CommandDraft, SnippetEditor};
 use crate::app::text_area::{MarkdownFormat, TextArea};
 use shellune_core::{SnippetProblem, SnippetSendMode};
+use shellune_storage::SnippetExportFormat;
 
 const BODY_HEIGHT: f32 = 134.;
 
@@ -53,6 +56,8 @@ impl ShelluneView {
         let line_delay = cx.new(|cx| {
             TextField::with_text(ops.snippet_line_delay_placeholder, &initial.line_delay, cx)
         });
+        let shortcut =
+            cx.new(|cx| TextField::with_text(labels.shortcut_placeholder, &initial.shortcut, cx));
         let body = cx.new(|cx| {
             let mut area = TextArea::new(&initial.body, metrics.scale(BODY_HEIGHT), cx);
             area.set_placeholder(ux.snippet_body_placeholder, cx);
@@ -66,7 +71,7 @@ impl ShelluneView {
         if duplicate {
             name.update(cx, |field, cx| field.select_all(cx));
         }
-        for field in [&name, &tags, &folder, &line_delay] {
+        for field in [&name, &tags, &folder, &line_delay, &shortcut] {
             cx.observe(field, |view, _, cx| view.command_editor_updated(cx))
                 .detach();
         }
@@ -81,6 +86,7 @@ impl ShelluneView {
             tags,
             folder,
             line_delay,
+            shortcut,
             send_mode: initial.send_mode,
             mode_focus: cx.focus_handle(),
             initial,
@@ -99,6 +105,7 @@ impl ShelluneView {
                 &editor.tags,
                 &editor.folder,
                 &editor.line_delay,
+                &editor.shortcut,
             ]
             .iter()
             .any(|field| field.read(cx).is_invalid())
@@ -158,6 +165,7 @@ impl ShelluneView {
                 &editor.tags,
                 &editor.folder,
                 &editor.line_delay,
+                &editor.shortcut,
             ]
             .iter()
             .any(|f| f.read(cx).is_composing())
@@ -276,6 +284,32 @@ impl ShelluneView {
         let body = editor.body.read(cx).text().to_owned();
         let tags = snippets::parse_tags(editor.tags.read(cx).text());
         let mode = editor.send_mode;
+        let shortcut_raw = editor.shortcut.read(cx).text().trim().to_owned();
+        let shortcut_validation = if shortcut_raw.is_empty() {
+            Ok(None)
+        } else {
+            match crate::app::keymap::normalize_snippet_shortcut(&shortcut_raw) {
+                None => Err((Field::Shortcut, labels.shortcut_invalid.to_owned())),
+                Some(canonical) => {
+                    if let Some(action) = self.keymap.snippet_shortcut_conflict(&canonical) {
+                        Err((
+                            Field::Shortcut,
+                            copy::fill(
+                                labels.shortcut_builtin_conflict,
+                                &[("name", action.name(locale))],
+                            ),
+                        ))
+                    } else if let Some(other) = self.snippets.shortcut_owner(&canonical, id) {
+                        Err((
+                            Field::Shortcut,
+                            copy::fill(labels.shortcut_snippet_conflict, &[("name", other.name())]),
+                        ))
+                    } else {
+                        Ok(Some(canonical))
+                    }
+                }
+            }
+        };
 
         let validation = snippets::draft_problem(&name, &body).map(|problem| {
             let target = if matches!(
@@ -312,7 +346,8 @@ impl ShelluneView {
             } else {
                 None
             };
-            Ok((tags, folder, delay))
+            let shortcut = shortcut_validation?;
+            Ok((tags, folder, delay, shortcut))
         })();
         let invalid = validated.as_ref().err().map(|(field, _)| *field);
         for (target, field) in [
@@ -320,6 +355,7 @@ impl ShelluneView {
             (Field::Tags, &editor.tags),
             (Field::Folder, &editor.folder),
             (Field::Delay, &editor.line_delay),
+            (Field::Shortcut, &editor.shortcut),
         ] {
             let rejected = invalid == Some(target);
             field.update(cx, |field, cx| field.set_invalid(rejected, cx));
@@ -333,7 +369,7 @@ impl ShelluneView {
         if invalid == Some(Field::Body) {
             self.snippet_focus_pending = Some(editor.body.read(cx).focus_handle().clone());
         }
-        let (tags, folder, delay) = match validated {
+        let (tags, folder, delay, shortcut) = match validated {
             Ok(values) => values,
             Err((_, reason)) => {
                 editor.problem = Some(reason);
@@ -344,11 +380,26 @@ impl ShelluneView {
         let saved = match id {
             Some(id) => self
                 .snippets
-                .replace_with_options(id, &name, &body, &tags, folder, mode, delay)
+                .replace_with_options(
+                    id,
+                    &name,
+                    &body,
+                    &tags,
+                    folder,
+                    mode,
+                    delay,
+                    shortcut.as_deref(),
+                )
                 .map(|()| id),
-            None => self
-                .snippets
-                .create_with_options(&name, &body, &tags, folder, mode, delay),
+            None => self.snippets.create_with_options(
+                &name,
+                &body,
+                &tags,
+                folder,
+                mode,
+                delay,
+                shortcut.as_deref(),
+            ),
         };
         match saved {
             Ok(id) => {
@@ -372,6 +423,7 @@ enum Field {
     Tags,
     Folder,
     Delay,
+    Shortcut,
 }
 
 impl ShelluneView {
@@ -609,7 +661,19 @@ impl ShelluneView {
                     components::FORM_FIELD_MIN_WIDTH,
                     metrics,
                 ))
-            });
+            })
+            .child(components::form_field(
+                labels.field_shortcut,
+                div()
+                    .h(metrics.control_height())
+                    .id("snippet.shortcut")
+                    .tooltip(components::tooltip(labels.shortcut_hint))
+                    .debug_selector(|| "snippet.editor.shortcut".into())
+                    .child(editor.shortcut.clone()),
+                1.,
+                components::FORM_FIELD_MIN_WIDTH,
+                metrics,
+            ));
         div()
             .flex()
             .flex_col()
@@ -728,5 +792,180 @@ impl ShelluneView {
                 Self::close_snippet_editor,
             ))
             .child(save)
+    }
+
+    /// Runs a snippet's shortcut while a terminal is visible and no overlay owns
+    /// the keyboard (T4/R3). Returns whether the key was spent on a command.
+    pub(in crate::app::view) fn snippet_shortcut_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.is_held
+            || !self.shows_terminal(self.workspace.destination())
+            || self.has_blocking_modal(cx)
+            || self.palette_open()
+            || self.bottom_drawer_holds_focus(window, cx)
+        {
+            return false;
+        }
+        let Some(pane) = self.active_pane() else {
+            return false;
+        };
+        if pane.read(cx).composer_open() {
+            return false;
+        }
+        let Some(canonical) = crate::app::keymap::canonical(&event.keystroke.unparse()) else {
+            return false;
+        };
+        let Some(id) = self
+            .snippets
+            .snippet_with_shortcut(&canonical)
+            .map(Snippet::id)
+        else {
+            return false;
+        };
+        self.use_snippet(id, true, cx);
+        true
+    }
+
+    pub(in crate::app::view) fn import_snippets_dialog(&mut self, cx: &mut Context<Self>) {
+        if !self.snippets.can_write() {
+            return;
+        }
+        let answer =
+            crate::app::file_prompt::choose_paths(cx, crate::app::file_prompt::PathRequest::FILE);
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(paths)) = answer.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let _ = view.import_snippets_from_path(&path, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::app::view) fn export_snippets_dialog(
+        &mut self,
+        format: SnippetExportFormat,
+        cx: &mut Context<Self>,
+    ) {
+        let directory =
+            shellune_storage::home_directory().unwrap_or_else(|| std::path::PathBuf::from("."));
+        let name = match format {
+            SnippetExportFormat::Json => "snippets.json",
+            SnippetExportFormat::Text => "snippets.txt",
+        };
+        let answer = cx.prompt_for_new_path(&directory, Some(name));
+        cx.spawn(async move |this, cx| {
+            let chosen = match answer.await {
+                Ok(Ok(Some(path))) => Some(path),
+                _ => None,
+            };
+            if let Some(path) = chosen {
+                let _ = this.update(cx, |view, cx| {
+                    let _ = view.export_snippets_to_path(&path, format, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Reads a snippet export file and reports imported/skipped counts (T4/R3).
+    pub(crate) fn import_snippets_from_path(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<shellune_storage::SnippetImportReport, String> {
+        let locale = self.workspace.locale();
+        let labels = copy::snippet_vars_for(locale);
+        let report = match self.snippets.import_snippets_from_path(path) {
+            Ok(report) => report,
+            Err(error) => {
+                let text = error.text(locale);
+                self.toast(Tone::Danger, text.clone(), None, cx);
+                cx.notify();
+                return Err(text);
+            }
+        };
+        if report.imported > 0 {
+            self.snippet_panel.keep();
+            self.snippet_panel.reset_preview();
+            self.snippet_panel.reset_selection();
+            self.snippet_list_focus(cx);
+            self.note_data_changed(cx);
+        }
+        let imported = report.imported.to_string();
+        let skipped = report.skipped.to_string();
+        let failed = report.errors.len().to_string();
+        let summary = if report.errors.is_empty() {
+            copy::fill(
+                labels.import_done,
+                &[
+                    ("imported", imported.as_str()),
+                    ("skipped", skipped.as_str()),
+                ],
+            )
+        } else {
+            copy::fill(
+                labels.import_done_errors,
+                &[
+                    ("imported", imported.as_str()),
+                    ("skipped", skipped.as_str()),
+                    ("failed", failed.as_str()),
+                ],
+            )
+        };
+        let tone = if report.imported > 0 || report.errors.is_empty() {
+            Tone::Positive
+        } else {
+            Tone::Warning
+        };
+        self.toast(tone, summary, report.errors.first().cloned(), cx);
+        cx.notify();
+        Ok(report)
+    }
+
+    /// Writes the current library to `path` and reports the result (T4/R3).
+    pub(crate) fn export_snippets_to_path(
+        &mut self,
+        path: &Path,
+        format: SnippetExportFormat,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let locale = self.workspace.locale();
+        let labels = copy::snippet_vars_for(locale);
+        match self.snippets.export_snippets_to_path(path, format) {
+            Ok(()) => {
+                let count = self.snippets.snippets().len().to_string();
+                self.toast(
+                    Tone::Positive,
+                    copy::fill(labels.export_done, &[("count", count.as_str())]),
+                    None,
+                    cx,
+                );
+                cx.notify();
+                Ok(())
+            }
+            Err(reason) => {
+                let text = copy::fill(labels.export_failed, &[("reason", reason.as_str())]);
+                self.toast(Tone::Danger, text.clone(), None, cx);
+                cx.notify();
+                Err(text)
+            }
+        }
+    }
+
+    /// The tooltip a snippet row carries, for the hover-preview test (T4/R3).
+    #[cfg(test)]
+    pub(crate) fn snippet_row_tooltip_for_test(&self, id: SnippetId) -> Option<String> {
+        self.snippets
+            .get(id)
+            .map(|snippet| snippets::command_tooltip(snippet, None))
     }
 }

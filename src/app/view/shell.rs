@@ -3793,7 +3793,41 @@ impl ShelluneView {
                 key("n")
             )));
             let ghost = count > 0;
-            components::modal_footer(metrics).child(new_button.when(ghost, |button| {
+            let mut footer = components::modal_footer(metrics).child(self.text_button(
+                "snippets.import".into(),
+                labels.import,
+                Variant::Ghost,
+                cx,
+                |this, cx| this.import_snippets_dialog(cx),
+            ));
+            if count > 0 {
+                footer = footer
+                    .child(self.text_button(
+                        "snippets.export.json".into(),
+                        labels.export_json,
+                        Variant::Ghost,
+                        cx,
+                        |this, cx| {
+                            this.export_snippets_dialog(
+                                shellune_storage::SnippetExportFormat::Json,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(self.text_button(
+                        "snippets.export.text".into(),
+                        labels.export_text,
+                        Variant::Ghost,
+                        cx,
+                        |this, cx| {
+                            this.export_snippets_dialog(
+                                shellune_storage::SnippetExportFormat::Text,
+                                cx,
+                            )
+                        },
+                    ));
+            }
+            footer.child(new_button.when(ghost, |button| {
                 button.mr(-components::button_inset(
                     components::ButtonSize::Compact,
                     metrics,

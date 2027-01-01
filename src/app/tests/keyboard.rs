@@ -41,6 +41,36 @@ fn the_tab_and_palette_shortcuts_reach_past_a_terminal() {
             );
         }
     }
+    // T4/R3: snippet shortcuts share the keymap's normalisation and conflict rules.
+    for platform in [Platform::Windows, Platform::MacOs, Platform::Linux] {
+        let map = Keymap::defaults(platform);
+        assert_eq!(
+            crate::app::keymap::normalize_snippet_shortcut("alt-k"),
+            Some("alt-k".to_owned())
+        );
+        assert_eq!(
+            crate::app::keymap::normalize_snippet_shortcut("f5"),
+            Some("f5".to_owned())
+        );
+        assert_eq!(
+            crate::app::keymap::normalize_snippet_shortcut("ctrl-k"),
+            None
+        );
+        assert_eq!(crate::app::keymap::normalize_snippet_shortcut("k"), None);
+        assert!(
+            map.snippet_shortcut_conflict("alt-shift-f").is_some(),
+            "view.focus already owns alt-shift-f on {platform:?}"
+        );
+        assert!(map.snippet_shortcut_conflict("alt-k").is_none());
+    }
+    let mut remapped = Keymap::defaults(Platform::Windows);
+    remapped
+        .set("session.reconnect", "alt-j")
+        .expect("a free combination");
+    assert!(remapped.snippet_shortcut_conflict("alt-j").is_some());
+    remapped.unbind("session.reconnect");
+    assert!(remapped.snippet_shortcut_conflict("alt-j").is_none());
+
     // Ctrl+W, Ctrl+P, and Ctrl+K are shell keys on Windows and Linux; Ctrl+K may only
     // bind OutsideTerminal (`Shellune && !Terminal`) so terminals keep Ctrl+K (R10).
     for platform in [Platform::Windows, Platform::Linux] {

@@ -32147,6 +32147,10 @@ impl Render for ShelluneView {
                     cx.stop_propagation();
                     return;
                 }
+                if !mcp_banner_focused && this.snippet_shortcut_key(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.home_group_key(event, window, cx) || this.hosts_key(event, window, cx) {
                     cx.stop_propagation();
                 }

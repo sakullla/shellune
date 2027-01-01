@@ -34,13 +34,20 @@ pub const SNIPPETS_FORMAT_VERSION: u32 = 1;
 /// segmented send options) is written as.
 pub const SNIPPETS_V2_FORMAT_VERSION: u32 = 2;
 
-/// The newest format this build reads and writes: a library whose records carry
-/// segmented send options (`send_mode` / `line_delay_ms`, R6).
-pub const SNIPPETS_MAX_FORMAT_VERSION: u32 = 3;
+/// The format a library whose records carry segmented send options
+/// (`send_mode` / `line_delay_ms`, R6) but no shortcut is written as.
+pub const SNIPPETS_V3_FORMAT_VERSION: u32 = 3;
+
+/// The newest format this build reads and writes: a library whose records carry a
+/// shortcut (`shortcut`, T4/R3).
+pub const SNIPPETS_MAX_FORMAT_VERSION: u32 = 4;
 
 /// Maximum allowed inter-line delay when sending a snippet line by line, in
 /// milliseconds (10 seconds, R6).
 pub const MAX_SNIPPET_LINE_DELAY_MS: u32 = 10_000;
+
+/// The longest shortcut string a snippet can carry, in characters.
+pub const MAX_SNIPPET_SHORTCUT_CHARS: usize = 32;
 
 /// How a multi-line snippet is sent to a terminal session (R6).
 #[derive(
@@ -123,6 +130,16 @@ pub enum SnippetProblem {
         /// Maximum allowed delay in milliseconds.
         max: u32,
     },
+    /// The shortcut is not an F1–F12 key or an Alt combination (T4).
+    InvalidShortcut {
+        /// The refused value as written.
+        shortcut: String,
+    },
+    /// Another snippet already uses this shortcut (T4).
+    ShortcutTaken {
+        /// The contesting keystroke.
+        shortcut: String,
+    },
 }
 
 impl fmt::Display for SnippetProblem {
@@ -159,6 +176,14 @@ impl fmt::Display for SnippetProblem {
                     "the line delay cannot exceed {max} milliseconds; lower it and save again"
                 )
             }
+            Self::InvalidShortcut { shortcut } => write!(
+                formatter,
+                "the shortcut {shortcut} is not allowed; use F1-F12 or an Alt combination"
+            ),
+            Self::ShortcutTaken { shortcut } => write!(
+                formatter,
+                "another saved command already uses the shortcut {shortcut}"
+            ),
         }
     }
 }
@@ -228,6 +253,9 @@ pub struct Snippet {
     /// Optional delay in milliseconds between lines when sending line-by-line (0..=10,000, R6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     line_delay_ms: Option<u32>,
+    /// Optional terminal-only shortcut, canonicalised by the window's keymap rules (T4/R3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shortcut: Option<String>,
 }
 
 impl Snippet {
@@ -250,6 +278,7 @@ impl Snippet {
             folder: None,
             send_mode: None,
             line_delay_ms: None,
+            shortcut: None,
         })
     }
 
@@ -283,6 +312,12 @@ impl Snippet {
         self.line_delay_ms
     }
 
+    /// The shortcut that runs this command while a terminal is visible, if bound (T4/R3).
+    #[must_use]
+    pub fn shortcut(&self) -> Option<&str> {
+        self.shortcut.as_deref()
+    }
+
     /// Whether the record uses a field only a format 2 library holds.
     #[must_use]
     pub fn needs_format_v2(&self) -> bool {
@@ -293,6 +328,12 @@ impl Snippet {
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
         self.send_mode.is_some() || self.line_delay_ms.is_some()
+    }
+
+    /// Whether the record uses a field only a format 4 library holds (T4).
+    #[must_use]
+    pub fn needs_format_v4(&self) -> bool {
+        self.shortcut.is_some()
     }
 
     /// The variables the body asks for, in the order they first appear.
@@ -428,6 +469,62 @@ pub fn check_line_delay_ms(delay_ms: u32) -> Result<(), SnippetProblem> {
     Ok(())
 }
 
+/// Checks a shortcut stored on a snippet (T4/R3).
+///
+/// The window's keymap normalises keystrokes before they reach the library; this
+/// check keeps a hand-edited library from carrying a plain key that would intercept
+/// terminal input. Only a bare function key (F1–F12) or an Alt combination is
+/// accepted, in the canonical lowercase form `keymap::canonical` writes.
+///
+/// # Errors
+///
+/// Returns [`SnippetProblem::InvalidShortcut`] when `shortcut` is empty, too long,
+/// has whitespace/control characters or uppercase letters, has malformed modifiers,
+/// or is neither a function key nor an Alt combination.
+pub fn check_shortcut(shortcut: &str) -> Result<(), SnippetProblem> {
+    let invalid = || SnippetProblem::InvalidShortcut {
+        shortcut: shortcut.to_owned(),
+    };
+    if shortcut.is_empty()
+        || shortcut.chars().count() > MAX_SNIPPET_SHORTCUT_CHARS
+        || shortcut
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c.is_ascii_uppercase())
+    {
+        return Err(invalid());
+    }
+    let is_modifier = |token: &str| matches!(token, "fn" | "ctrl" | "alt" | "cmd" | "shift");
+    let tokens: Vec<&str> = shortcut.split('-').collect();
+    let mut split = 0;
+    while split + 1 < tokens.len() && is_modifier(tokens[split]) {
+        split += 1;
+    }
+    let modifiers = &tokens[..split];
+    let key = tokens[split..].join("-");
+    const ORDER: [&str; 5] = ["fn", "ctrl", "alt", "cmd", "shift"];
+    let mut next_rank = 0;
+    for modifier in modifiers {
+        let Some(rank) = ORDER.iter().position(|known| known == modifier) else {
+            return Err(invalid());
+        };
+        if rank < next_rank {
+            return Err(invalid());
+        }
+        next_rank = rank + 1;
+    }
+    if key.is_empty() {
+        return Err(invalid());
+    }
+    let is_function_key = matches!(
+        key.as_str(),
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12"
+    );
+    if !is_function_key && !modifiers.contains(&"alt") {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// A versioned library of saved commands.
 ///
 /// The book is the file's content and nothing else: it holds no selection, no draft and
@@ -490,13 +587,16 @@ impl SnippetBook {
         self.version
     }
 
-    /// The format version this library is written as: 3 when any record carries
-    /// segmented send options (`send_mode` / `line_delay_ms`), 2 when any record
-    /// carries tags or a folder, 1 otherwise (R6, R7).
+    /// The format version this library is written as: 4 when any record carries a
+    /// shortcut, 3 when any record carries segmented send options (`send_mode` /
+    /// `line_delay_ms`), 2 when any record carries tags or a folder, 1 otherwise
+    /// (R6, R7, T4).
     #[must_use]
     pub fn effective_version(&self) -> u32 {
-        if self.snippets.iter().any(Snippet::needs_format_v3) {
+        if self.snippets.iter().any(Snippet::needs_format_v4) {
             SNIPPETS_MAX_FORMAT_VERSION
+        } else if self.snippets.iter().any(Snippet::needs_format_v3) {
+            SNIPPETS_V3_FORMAT_VERSION
         } else if self.snippets.iter().any(Snippet::needs_format_v2) {
             SNIPPETS_V2_FORMAT_VERSION
         } else {
@@ -657,6 +757,43 @@ impl SnippetBook {
         Ok(())
     }
 
+    /// Binds, changes or clears the terminal-only shortcut of one record (T4/R3).
+    ///
+    /// A shortcut is unique across the library; an empty or blank value clears it so
+    /// records without one keep the older file format byte-for-byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnippetProblem::InvalidShortcut`] when the value is not an F1–F12
+    /// key or an Alt combination, [`SnippetProblem::ShortcutTaken`] when another
+    /// snippet already uses it, or [`SnippetProblem::Unknown`] when `id` is gone.
+    pub fn set_shortcut(
+        &mut self,
+        id: SnippetId,
+        shortcut: Option<&str>,
+    ) -> Result<(), SnippetProblem> {
+        let normalized = shortcut.map(str::trim).filter(|value| !value.is_empty());
+        if let Some(shortcut) = normalized {
+            check_shortcut(shortcut)?;
+            if self.snippets.iter().any(|other| {
+                other.id != id
+                    && other
+                        .shortcut
+                        .as_deref()
+                        .is_some_and(|own| own.eq_ignore_ascii_case(shortcut))
+            }) {
+                return Err(SnippetProblem::ShortcutTaken {
+                    shortcut: shortcut.to_owned(),
+                });
+            }
+        }
+        let Some(snippet) = self.snippets.iter_mut().find(|snippet| snippet.id == id) else {
+            return Err(SnippetProblem::Unknown { id });
+        };
+        snippet.shortcut = normalized.map(str::to_owned);
+        Ok(())
+    }
+
     /// Removes one record, returning what was removed.
     pub fn remove(&mut self, id: SnippetId) -> Option<Snippet> {
         let index = self.snippets.iter().position(|snippet| snippet.id == id)?;
@@ -680,6 +817,7 @@ impl SnippetBook {
             ));
         }
         let mut seen = std::collections::HashSet::new();
+        let mut shortcuts = std::collections::HashSet::new();
         for snippet in &self.snippets {
             check_name(&snippet.name).map_err(|problem| {
                 format!(
@@ -712,6 +850,19 @@ impl SnippetBook {
                         snippet.id
                     )
                 })?;
+            }
+            if let Some(shortcut) = &snippet.shortcut {
+                check_shortcut(shortcut).map_err(|problem| {
+                    format!(
+                        "the saved command {} has an unusable shortcut: {problem}",
+                        snippet.id
+                    )
+                })?;
+                if !shortcuts.insert(shortcut.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "two saved commands share the shortcut {shortcut}; the library was not loaded"
+                    ));
+                }
             }
             if !seen.insert(snippet.id) {
                 return Err(format!(
@@ -1037,20 +1188,52 @@ mod tests {
 
         book.set_send_options(id, SnippetSendMode::LineByLine, Some(300))
             .expect("valid send options");
-        assert_eq!(book.effective_version(), SNIPPETS_MAX_FORMAT_VERSION);
+        assert_eq!(book.effective_version(), SNIPPETS_V3_FORMAT_VERSION);
         let v3 = serde_json::to_string(&book).expect("encodes v3");
         assert!(v3.starts_with(r#"{"version":3,"#), "{v3}");
         assert!(v3.contains(r#""send_mode":"line_by_line""#), "{v3}");
         assert!(v3.contains(r#""line_delay_ms":300"#), "{v3}");
 
-        let back: SnippetBook = serde_json::from_str(&v3).expect("decodes v3");
+        // A shortcut upgrades the library to format 4 while older records still read.
+        assert_eq!(
+            book.set_shortcut(id, Some("ctrl-k")),
+            Err(SnippetProblem::InvalidShortcut {
+                shortcut: "ctrl-k".to_owned()
+            })
+        );
+        assert_eq!(
+            book.set_shortcut(id, Some("k")),
+            Err(SnippetProblem::InvalidShortcut {
+                shortcut: "k".to_owned()
+            })
+        );
+        book.set_shortcut(id, Some("alt-k"))
+            .expect("valid shortcut");
+        assert_eq!(book.effective_version(), SNIPPETS_MAX_FORMAT_VERSION);
+        let v4 = serde_json::to_string(&book).expect("encodes v4");
+        assert!(v4.starts_with(r#"{"version":4,"#), "{v4}");
+        assert!(v4.contains(r#""shortcut":"alt-k""#), "{v4}");
+        let back: SnippetBook = serde_json::from_str(&v4).expect("decodes v4");
         assert_eq!(back.validate(), Ok(()));
         assert_eq!(back, book);
         let saved = back.get(id).expect("snippet");
         assert_eq!(saved.send_mode(), SnippetSendMode::LineByLine);
         assert_eq!(saved.line_delay_ms(), 300);
+        assert_eq!(saved.shortcut(), Some("alt-k"));
 
-        // Clearing back to AllAtOnce reverts cleanly to format 1 bytes.
+        // Another snippet cannot take the same shortcut.
+        let other = book.create("other", "ls").expect("second");
+        assert_eq!(
+            book.set_shortcut(other, Some("alt-k")),
+            Err(SnippetProblem::ShortcutTaken {
+                shortcut: "alt-k".to_owned()
+            })
+        );
+        book.remove(other);
+
+        // Clearing shortcut and send options reverts cleanly to format 1 bytes.
+        book.set_shortcut(id, None).expect("shortcut cleared");
+        assert_eq!(book.effective_version(), SNIPPETS_V3_FORMAT_VERSION);
         book.set_send_options(id, SnippetSendMode::AllAtOnce, None)
             .expect("cleared");
         assert_eq!(book.effective_version(), SNIPPETS_FORMAT_VERSION);
@@ -1063,6 +1246,23 @@ mod tests {
         );
         let bad: SnippetBook = serde_json::from_str(bad_delay).expect("decodes");
         assert!(bad.validate().is_err());
+
+        // Stored shortcut with a plain key and duplicate shortcuts fail validate().
+        for bad_shortcut in [
+            concat!(
+                r#"{"version":4,"snippets":[{"id":"6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e","#,
+                r#""name":"a","body":"ls","shortcut":"k"}]}"#
+            ),
+            concat!(
+                r#"{"version":4,"snippets":[{"id":"6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e","#,
+                r#""name":"a","body":"ls","shortcut":"alt-k"},"#,
+                r#"{"id":"7f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e","#,
+                r#""name":"b","body":"pwd","shortcut":"alt-k"}]}"#
+            ),
+        ] {
+            let bad: SnippetBook = serde_json::from_str(bad_shortcut).expect("decodes");
+            assert!(bad.validate().is_err(), "{bad_shortcut}");
+        }
     }
 
     fn values(pairs: &[(&str, &str)]) -> HashMap<String, String> {
